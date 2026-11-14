@@ -54,6 +54,9 @@ function fakeDb(seed: Array<Partial<Row> & { username: string }>) {
     if (failNext && sql.includes(failNext)) { failNext = null; throw new Error('connection terminated'); }
     const out = (rs: any[]) => ({ rows: rs.map((r) => ({ ...r })), rowCount: rs.length });
     if (/^\s*(BEGIN|COMMIT|ROLLBACK)/.test(sql)) return out([]);
+    // 2026-11-14 (lane online-fold) - a lookup with no own row asks whether a master merge was
+    // folded (accountMerge.followFoldedMaster): no master merge was ever folded in these tests.
+    if (/FROM master_merge_folds/.test(sql)) return out([]);
     if (sql.includes("pg_input_is_valid(users.stats::text, 'jsonb')") && /SELECT \* FROM users WHERE/.test(sql)) {
       return out(rows.filter((r) => {
         const s = parseStatsColumn(r.stats);

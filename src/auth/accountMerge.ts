@@ -69,6 +69,14 @@ export const MERGE_START_DELAY_MS = 20_000;
 /** A login never waits longer than this for the boot operations. */
 export const IDENTITY_GATE_MAX_WAIT_MS = 240_000;
 const INT4_MAX = 2_147_483_647;
+/**
+ * 2026-11-14 (duplicate accounts build, lane online-fold; L3-6 / L5-4) - the
+ * record of every MASTER merge folded into the local rows
+ * (auth/masterMergeFold.ts, POST /api/internal/master-merge).
+ */
+export const MASTER_MERGE_FOLDS_TABLE = 'master_merge_folds';
+/** Longest chain of folded master merges a lookup follows (cycle-safe either way). */
+export const MAX_FOLD_FOLLOW = 6;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Row helpers (pure)
@@ -116,6 +124,15 @@ export function isMergedTombstone(rawStats: unknown): boolean {
  */
 export function identityStampPatch(rawStats: unknown, stamp: Record<string, string | undefined>): Record<string, string> | null {
   const existing = parseStatsColumn(rawStats);
+  // 2026-11-14 (lane online-fold) - a row OWNED by another master is never
+  // re-stamped. A sign-in by a merged-away master account can now resolve to
+  // the KEEPER's row (findLocalUserByMasterId follows a folded master merge);
+  // stamping the signer's masterUserId there would re-key the keeper's row away
+  // from him, and his own next sign-in would create a fresh row. Every row found
+  // by its own master id (the only case before) is unchanged.
+  const owner = existing.masterUserId == null ? '' : String(existing.masterUserId);
+  const signer = stamp.masterUserId == null ? '' : String(stamp.masterUserId);
+  if (owner && signer && owner !== signer) return null;
   const patch: Record<string, string> = {};
   for (const [k, v] of Object.entries(stamp)) {
     if (v == null || v === '') continue;
@@ -237,10 +254,14 @@ export interface MergePlan {
  * Fold a master's rows into one. PURE: no I/O, deterministic for a given input
  * (`nowIso` is passed in). The caller applies it inside one transaction and
  * re-checks the totals there.
+ * `opts.survivorId` (2026-11-14, lane online-fold): the row that must survive
+ * (a master-merge fold keeps the KEEPER's row, where his live session is);
+ * without it, or when it names no row, the pickSurvivor rule (the boot merge).
  */
-export function planAccountMerge(masterUserId: string, rows: LocalUserRow[], nowIso: string): MergePlan {
+export function planAccountMerge(masterUserId: string, rows: LocalUserRow[], nowIso: string, opts: { survivorId?: number } = {}): MergePlan {
   if (rows.length < 2) throw new Error('planAccountMerge: need 2+ rows');
-  const survivorRow = pickSurvivor(rows);
+  const named = opts.survivorId == null ? undefined : rows.find((r) => Number(r.id) === Number(opts.survivorId));
+  const survivorRow = named || pickSurvivor(rows);
   // Others newest-activity first, so "first non-empty" prefers recent data.
   const others = rows.filter((r) => r.id !== survivorRow.id)
     .sort((a, b) => num(parseStatsColumn(b.stats).lastHandAt) - num(parseStatsColumn(a.stats).lastHandAt) || a.id - b.id);
@@ -383,7 +404,51 @@ export function masterRowSql(param: string): string {
                 THEN ((users.stats::text)::jsonb ? 'mergedInto') END, false)`;
 }
 
-export const identityResolverStats = { lookups: 0, found: 0, splitSeen: 0, errors: 0, retried: 0, failed: 0, lockWaits: 0 };
+export const identityResolverStats = { lookups: 0, found: 0, splitSeen: 0, errors: 0, retried: 0, failed: 0, lockWaits: 0, foldFollowed: 0 };
+
+/**
+ * 2026-11-14 (duplicate accounts build, lane online-fold; L3-6 / L5-4) - a
+ * master account with NO live row of its own that a master merge FOLDED into
+ * another one (auth/masterMergeFold.ts) resolves to the keeper's row, so a
+ * sign-in by the merged-away account never creates a fresh 50,000-chip row (two
+ * rows for one person again). Only status 'folded' is followed: the master
+ * refuses to undo a merge whose fold is done, so such a record never goes stale
+ * (a 'nothing_to_fold' merge can be undone, so it is never followed). Bounded,
+ * cycle-safe. The table is missing until the first boot that creates it: 42P01
+ * = nothing to follow. Any other error is THROWN to the caller's retry (a DB
+ * error is never "no row"). The returned row carries a NON-enumerable
+ * `foldedFromMasterUserId` (the id that was looked up).
+ */
+async function followFoldedMaster(pool: Pool, masterUserId: string): Promise<any | null> {
+  let cur = masterUserId;
+  const seen = new Set<string>([cur]);
+  for (let hop = 0; hop < MAX_FOLD_FOLLOW; hop++) {
+    let next: string | null = null;
+    try {
+      const { rows } = await pool.query(
+        `SELECT COALESCE(target_master_id, keeper_master_id) AS next FROM ${MASTER_MERGE_FOLDS_TABLE}
+          WHERE loser_master_id = $1 AND status = 'folded' ORDER BY created_at DESC LIMIT 1`,
+        [cur],
+      );
+      next = rows[0]?.next ? String(rows[0].next) : null;
+    } catch (e: any) {
+      if (e?.code === '42P01') return null;
+      throw e;
+    }
+    if (!next || seen.has(next)) return null;
+    seen.add(next);
+    const { rows } = await pool.query(`SELECT * FROM users WHERE ${masterRowSql('$1')} LIMIT 10`, [next]);
+    if (rows.length) {
+      const row = rows.length > 1 ? pickSurvivor(rows) : rows[0];
+      Object.defineProperty(row, 'foldedFromMasterUserId', { value: masterUserId, enumerable: false });
+      identityResolverStats.foldFollowed++;
+      console.warn(`[identity] ${JSON.stringify({ event: 'master_fold_followed', masterUserId, keeperMasterUserId: next, localUserId: row.id })}`);
+      return row;
+    }
+    cur = next;
+  }
+  return null;
+}
 
 /** Thrown when the master lookup could not be answered (DB error after retries). */
 export class MasterLookupError extends Error {
@@ -416,7 +481,8 @@ export async function findLocalUserByMasterId(pool: Pool, masterUserId: string):
     }
     try {
       const { rows } = await pool.query(`SELECT * FROM users WHERE ${masterRowSql('$1')} LIMIT 10`, [String(masterUserId)]);
-      if (!rows.length) return null;
+      // 2026-11-14 (lane online-fold) - no own row: a folded master merge leads to the keeper's.
+      if (!rows.length) return await followFoldedMaster(pool, String(masterUserId));
       identityResolverStats.found++;
       if (rows.length > 1) {
         identityResolverStats.splitSeen++;
@@ -640,11 +706,19 @@ export const REPOINT_SPECS: Array<{ table: string; col: string; unique: string[]
   { table: 'online_promotions', col: 'created_by', unique: null },
   { table: 'referral_reward_grants', col: 'referrerid', unique: null },
   { table: 'referral_reward_grants', col: 'refereeid', unique: [] },
+  // 2026-11-14 (lane online-fold) - the R2 economy ledgers (2026-10-11,
+  // economy/schema.ts) hold a FOREIGN KEY to users: without them every
+  // master-merge fold refused ("unhandled foreign keys"). An achievement / a
+  // season's premium pass both rows hold stays the survivor's; the loser's copy
+  // is archived. user_chip_wins is SUMMED per day (SPECIAL_COLUMNS).
+  { table: 'user_achievements', col: 'user_id', unique: ['ach_id'] },
+  { table: 'user_battle_pass_premium', col: 'user_id', unique: ['season_id'] },
 ];
 const SPECIAL_COLUMNS = [
   { table: 'prediction_wallets', col: 'user_id' },
   { table: 'friendships', col: 'user_lo' },
   { table: 'friendships', col: 'user_hi' },
+  { table: 'user_chip_wins', col: 'user_id' },
 ];
 
 const IDENT = /^[a-z_][a-z0-9_]*$/;
@@ -653,7 +727,7 @@ function q(id: string): string {
   return `"${id}"`;
 }
 
-async function existingColumns(client: PoolClient): Promise<Set<string>> {
+export async function existingColumns(client: PoolClient): Promise<Set<string>> {
   const { rows } = await client.query(
     `SELECT table_name || '.' || column_name AS tc FROM information_schema.columns WHERE table_schema = 'public'`
   );
@@ -689,9 +763,9 @@ async function archiveAndDelete(
   return del.rowCount || 0;
 }
 
-interface RepointResult { moved: Record<string, number>; archived: number }
+export interface RepointResult { moved: Record<string, number>; archived: number }
 
-async function repointChildRows(
+export async function repointChildRows(
   client: PoolClient, cols: Set<string>, master: string, survivor: number, loser: number,
 ): Promise<RepointResult> {
   const moved: Record<string, number> = {};
@@ -748,10 +822,26 @@ async function repointChildRows(
       }
     }
   }
+
+  // user_chip_wins (2026-11-14, lane online-fold): one row per (user, day). A
+  // day both rows hold is SUMMED into the survivor's row (won, hands) and the
+  // loser's copy archived; the other days are re-pointed.
+  if (['user_id', 'day', 'won', 'hands'].every((c) => cols.has(`user_chip_wins.${c}`))) {
+    await client.query(
+      `UPDATE user_chip_wins k SET won = k.won + l.won, hands = k.hands + l.hands
+         FROM user_chip_wins l WHERE k.user_id = $2 AND l.user_id = $1 AND k.day = l.day`,
+      [loser, survivor],
+    );
+    archived += await archiveAndDelete(client, 'user_chip_wins',
+      `t.user_id = $1 AND EXISTS (SELECT 1 FROM user_chip_wins s WHERE s.user_id = $2 AND s.day = t.day)`,
+      [loser, survivor], ctx);
+    const upd = await client.query(`UPDATE user_chip_wins SET user_id = $2 WHERE user_id = $1`, [loser, survivor]);
+    if (upd.rowCount) moved['user_chip_wins.user_id'] = upd.rowCount;
+  }
   return { moved, archived };
 }
 
-async function countChildRows(client: PoolClient, cols: Set<string>, ids: number[]): Promise<number> {
+export async function countChildRows(client: PoolClient, cols: Set<string>, ids: number[]): Promise<number> {
   let total = 0;
   const seen = new Set<string>();
   for (const s of [...REPOINT_SPECS, ...SPECIAL_COLUMNS]) {
@@ -792,6 +882,54 @@ export async function splitMasters(pool: Pool | PoolClient): Promise<Array<{ mas
   return rows.map((r: any) => ({ master: String(r.master), ids: (r.ids as any[]).map(Number) }));
 }
 
+/**
+ * Write a plan's users rows, inside the caller's transaction (extracted
+ * 2026-11-14 from mergeOneMaster, unchanged, so the master-merge fold
+ * (auth/masterMergeFold.ts) writes the very same statements):
+ *   1. retire the losers FIRST (frees their usernames; zeroes balances while
+ *      their stats still carry no mergedInto, so the redirect trigger is not
+ *      involved in the merge's own writes);
+ *   2. the survivor takes everything.
+ */
+export async function writeMergePlan(client: PoolClient, plan: MergePlan): Promise<void> {
+  for (const t of plan.tombstones) {
+    await client.query(
+      `UPDATE users SET username = $2, stats = $3, token_version = $4,
+              chips = 0, stars = 0, scratch_cards_available = 0, hands_since_last_scratch = 0,
+              level = 1, xp = 0, achievements = '[]', banned = TRUE, is_admin = FALSE
+        WHERE id = $1`,
+      [t.id, t.username, t.stats, t.token_version],
+    );
+  }
+  const s = plan.survivor;
+  await client.query(
+    `UPDATE users SET chips = $2, stars = $3, scratch_cards_available = $4, hands_since_last_scratch = $5,
+            level = $6, xp = $7, achievements = $8, stats = $9, login_streak = $10,
+            last_login_claim_date = $11::date, is_admin = $12, banned = $13,
+            customization = $14::jsonb, preferences = $15::jsonb, display_name = $16,
+            created_at = COALESCE($17::timestamptz, created_at)
+      WHERE id = $1`,
+    [plan.survivorId, s.chips, s.stars, s.scratch_cards_available, s.hands_since_last_scratch,
+      s.level, s.xp, s.achievements, s.stats, s.login_streak, s.last_login_claim_date, s.is_admin, s.banned,
+      s.customization == null ? null : (typeof s.customization === 'string' ? s.customization : JSON.stringify(s.customization)),
+      s.preferences == null ? null : (typeof s.preferences === 'string' ? s.preferences : JSON.stringify(s.preferences)),
+      s.display_name, s.created_at],
+  );
+}
+
+/**
+ * Hand history keeps the newest 100 per player (authManager.recordHand prunes
+ * the rest on the next hand, unarchived). The merged history beyond that is
+ * ARCHIVED instead of silently dropped later (review 2026-10-10). Returns the
+ * rows archived. (Extracted 2026-11-14 from mergeOneMaster, unchanged.)
+ */
+export async function archiveHandHistoryBeyondLimit(client: PoolClient, cols: Set<string>, master: string, survivorId: number): Promise<number> {
+  if (!(cols.has('user_hand_history.user_id') && cols.has('user_hand_history.created_at'))) return 0;
+  return archiveAndDelete(client, 'user_hand_history',
+    `t.user_id = $1 AND t.id NOT IN (SELECT id FROM user_hand_history WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)`,
+    [survivorId], { master, survivor: survivorId, loser: survivorId });
+}
+
 async function mergeOneMaster(
   pool: Pool, cols: Set<string>, master: string, ids: number[], nowIso: string, audit: AuditFn,
 ): Promise<{ ok: true; plan: MergePlan; archived: number; repointed: Record<string, number> } | { ok: false; reason: string }> {
@@ -826,33 +964,8 @@ async function mergeOneMaster(
       return { ...rest, stats: parseStatsColumn(r.stats), achievements: parseAchievements(r.achievements) };
     });
 
-    // 1. Retire the losers FIRST (frees their usernames; zeroes balances while
-    //    their stats still carry no mergedInto, so the redirect trigger is not
-    //    involved in the merge's own writes).
-    for (const t of plan.tombstones) {
-      await client.query(
-        `UPDATE users SET username = $2, stats = $3, token_version = $4,
-                chips = 0, stars = 0, scratch_cards_available = 0, hands_since_last_scratch = 0,
-                level = 1, xp = 0, achievements = '[]', banned = TRUE, is_admin = FALSE
-          WHERE id = $1`,
-        [t.id, t.username, t.stats, t.token_version],
-      );
-    }
-    // 2. The survivor takes everything.
-    const s = plan.survivor;
-    await client.query(
-      `UPDATE users SET chips = $2, stars = $3, scratch_cards_available = $4, hands_since_last_scratch = $5,
-              level = $6, xp = $7, achievements = $8, stats = $9, login_streak = $10,
-              last_login_claim_date = $11::date, is_admin = $12, banned = $13,
-              customization = $14::jsonb, preferences = $15::jsonb, display_name = $16,
-              created_at = COALESCE($17::timestamptz, created_at)
-        WHERE id = $1`,
-      [plan.survivorId, s.chips, s.stars, s.scratch_cards_available, s.hands_since_last_scratch,
-        s.level, s.xp, s.achievements, s.stats, s.login_streak, s.last_login_claim_date, s.is_admin, s.banned,
-        s.customization == null ? null : (typeof s.customization === 'string' ? s.customization : JSON.stringify(s.customization)),
-        s.preferences == null ? null : (typeof s.preferences === 'string' ? s.preferences : JSON.stringify(s.preferences)),
-        s.display_name, s.created_at],
-    );
+    // 1. Retire the losers FIRST, 2. the survivor takes everything (writeMergePlan).
+    await writeMergePlan(client, plan);
     // 3. Child rows.
     const repointed: Record<string, number> = {};
     let archived = 0;
@@ -861,14 +974,7 @@ async function mergeOneMaster(
       archived += r.archived;
       for (const [k, v] of Object.entries(r.moved)) repointed[k] = (repointed[k] || 0) + v;
     }
-    // Hand history keeps the newest 100 per player (authManager.recordHand prunes
-    // the rest on the next hand, unarchived). The merged history beyond that is
-    // ARCHIVED here instead of silently dropped later (review 2026-10-10).
-    if (cols.has('user_hand_history.user_id') && cols.has('user_hand_history.created_at')) {
-      archived += await archiveAndDelete(client, 'user_hand_history',
-        `t.user_id = $1 AND t.id NOT IN (SELECT id FROM user_hand_history WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)`,
-        [plan.survivorId], { master, survivor: plan.survivorId, loser: plan.survivorId });
-    }
+    archived += await archiveHandHistoryBeyondLimit(client, cols, master, plan.survivorId);
 
     // 4. Invariants — abort the group on any mismatch.
     const { rows: after } = await client.query(
