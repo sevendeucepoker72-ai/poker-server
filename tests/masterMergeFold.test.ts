@@ -21,7 +21,7 @@ import {
 } from '../src/auth/masterMergeFold';
 import {
   planAccountMerge, identityStampPatch, findLocalUserByMasterId, ensureMergeTables, installMergedCreditRedirect,
-  runAccountMerge, identityResolverStats, REPOINT_SPECS, type LocalUserRow,
+  runAccountMerge, identityResolverStats, REPOINT_SPECS, writeMergePlan, type LocalUserRow,
 } from '../src/auth/accountMerge';
 import { initEconomyTables } from '../src/economy/schema';
 import { planBackfill } from '../scripts/backfill-master-merges';
@@ -176,6 +176,30 @@ describe('the plan for a fold of TWO master accounts', () => {
     expect(t.mergedFromMasterUserId).toBe(L);
     expect(t.masterMergeId).toBe(MERGE1);
     expect(t.masterUserId).toBeUndefined();
+  });
+});
+
+describe('writeMergePlan - the fold credits the survivor with ADDITIVE SQL (chip rules)', () => {
+  const keeper = row({ id: 10, chips: 100, stars: 1, stats: JSON.stringify({ masterUserId: K }) });
+  const loser = row({ id: 20, chips: 900, stars: 2, scratch_cards_available: 3, stats: JSON.stringify({ masterUserId: L }) });
+  const plan = planAccountMerge(K, [keeper, loser], '2026-11-14T00:00:00.000Z', { survivorId: 10 });
+  const capture = () => {
+    const calls: Array<{ sql: string; params: unknown[] }> = [];
+    return { calls, client: { query: async (sql: string, params: unknown[]) => { calls.push({ sql: sql.replace(/\s+/g, ' '), params }); return { rows: [], rowCount: 1 }; } } as any };
+  };
+  it('additive: chips = chips + the retired rows; the tombstone is zeroed first', async () => {
+    const c = capture();
+    await writeMergePlan(c.client, plan, { additive: { chips: 900, stars: 2, scratch: 3 } });
+    expect(c.calls[0].sql).toContain('chips = 0');
+    expect(c.calls[0].params[0]).toBe(20);
+    expect(c.calls[1].sql).toContain('chips = chips + $2, stars = COALESCE(stars, 0) + $3, scratch_cards_available = COALESCE(scratch_cards_available, 0) + $4');
+    expect(c.calls[1].params.slice(0, 4)).toEqual([10, 900, 2, 3]);
+  });
+  it('the boot merge (no option) keeps its absolute totals', async () => {
+    const c = capture();
+    await writeMergePlan(c.client, plan);
+    expect(c.calls[1].sql).toContain('SET chips = $2, stars = $3, scratch_cards_available = $4,');
+    expect(c.calls[1].params.slice(0, 4)).toEqual([10, 1000, 3, 3]);
   });
 });
 

@@ -890,8 +890,15 @@ export async function splitMasters(pool: Pool | PoolClient): Promise<Array<{ mas
  *      their stats still carry no mergedInto, so the redirect trigger is not
  *      involved in the merge's own writes);
  *   2. the survivor takes everything.
+ * `opts.additive` (the master-merge fold): the survivor's chips / stars /
+ * scratch cards are written as ADDITIVE SQL (`chips = chips + <the retired
+ * rows' balances>`) instead of the plan's absolute totals - the same result
+ * under the transaction's row locks, in the form the chip rules ask for.
  */
-export async function writeMergePlan(client: PoolClient, plan: MergePlan): Promise<void> {
+export async function writeMergePlan(
+  client: PoolClient, plan: MergePlan,
+  opts: { additive?: { chips: number; stars: number; scratch: number } } = {},
+): Promise<void> {
   for (const t of plan.tombstones) {
     await client.query(
       `UPDATE users SET username = $2, stats = $3, token_version = $4,
@@ -902,14 +909,20 @@ export async function writeMergePlan(client: PoolClient, plan: MergePlan): Promi
     );
   }
   const s = plan.survivor;
+  const add = opts.additive;
+  const balances = add
+    ? `chips = chips + $2, stars = COALESCE(stars, 0) + $3, scratch_cards_available = COALESCE(scratch_cards_available, 0) + $4`
+    : `chips = $2, stars = $3, scratch_cards_available = $4`;
   await client.query(
-    `UPDATE users SET chips = $2, stars = $3, scratch_cards_available = $4, hands_since_last_scratch = $5,
+    `UPDATE users SET ${balances}, hands_since_last_scratch = $5,
             level = $6, xp = $7, achievements = $8, stats = $9, login_streak = $10,
             last_login_claim_date = $11::date, is_admin = $12, banned = $13,
             customization = $14::jsonb, preferences = $15::jsonb, display_name = $16,
             created_at = COALESCE($17::timestamptz, created_at)
       WHERE id = $1`,
-    [plan.survivorId, s.chips, s.stars, s.scratch_cards_available, s.hands_since_last_scratch,
+    [plan.survivorId,
+      add ? add.chips : s.chips, add ? add.stars : s.stars, add ? add.scratch : s.scratch_cards_available,
+      s.hands_since_last_scratch,
       s.level, s.xp, s.achievements, s.stats, s.login_streak, s.last_login_claim_date, s.is_admin, s.banned,
       s.customization == null ? null : (typeof s.customization === 'string' ? s.customization : JSON.stringify(s.customization)),
       s.preferences == null ? null : (typeof s.preferences === 'string' ? s.preferences : JSON.stringify(s.preferences)),

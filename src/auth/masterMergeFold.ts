@@ -485,7 +485,17 @@ export async function runMasterMergeFoldTx(
     const walletBefore = await walletSum();
     const before = allRows.map((r) => snapshot(r));
 
-    await writeMergePlan(client, plan);
+    // Chip rules: the survivor is credited with ADDITIVE SQL (chips = chips + the
+    // retired rows' balances), every row locked FOR UPDATE above; the totals
+    // are asserted below.
+    const retiredRows = allRows.filter((r) => Number(r.id) !== plan.survivorId);
+    await writeMergePlan(client, plan, {
+      additive: {
+        chips: retiredRows.reduce((s, r) => s + num(r.chips), 0),
+        stars: retiredRows.reduce((s, r) => s + num(r.stars), 0),
+        scratch: retiredRows.reduce((s, r) => s + num(r.scratch_cards_available), 0),
+      },
+    });
     const repointed: Record<string, number> = {};
     let archived = 0;
     for (const loser of plan.loserIds) {
