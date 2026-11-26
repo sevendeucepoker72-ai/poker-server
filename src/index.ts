@@ -104,6 +104,9 @@ import {
 // /users/:id/me (service shape) and the per-action .online admin decision (DEC-21 (a)).
 import { fetchMasterMe, masterMe } from './auth/masterMe';
 import { createOnlineAdmin, stillAdminFromMe, ADMIN_FROM_WEBSITE_ERROR, type OnlineAdminDecision } from './auth/onlineAdmin';
+// 2026-11-26 (ON-3) - the website account status of every linked row (users.master_status).
+import { ensureMasterStatusColumns, startMasterStatusSweep, masterAccountStatusStats } from './auth/masterStatus';
+import { setListableMasterStatusFilter, listableMasterStatusFilterOn } from './social/publicIdentity';
 import {
   createPlayStatusClient, createAssertPlayable, resolveSessionMasterId, masterIdFromStats,
   resolveGuestPlayEnabled, guestRegisterRefusal, partitionSuspendedRegistrants,
@@ -1322,6 +1325,9 @@ const DURABLE_AUDIT_ACTIONS = new Set([
   // website: the local mirror cleared for a row whose master is no longer a site admin, and a
   // refused "Make Admin" (adminToggleAdmin no longer writes). Privilege changes: rare, durable.
   'ADMIN_SYNC_REVOKED', 'ADMIN_TOGGLE_ADMIN_REFUSED',
+  // 2026-11-26 (ON-3, DEC-8 (a)) - a .online row whose website account was DELETED is
+  // anonymised once (kept for audit): an identity mutation, rare.
+  'ONLINE_ACCOUNT_ANONYMISED',
   // 2026-10-11 (.online R2, item 1) — one row per shutdown / crash flush: what it
   // cashed out and refunded (each credit's own durable row is in prize_payouts).
   'SHUTDOWN_FLUSH',
@@ -3316,6 +3322,13 @@ app.get('/api/health', async (_req, res) => {
         ...masterMergeFoldStats,
         keyConfigured: String(process.env.MASTER_MERGE_FOLD_KEY || '').trim().length >= MIN_FOLD_KEY_LENGTH,
         bypassKeyConfigured: !!process.env.AUTH_SERVER_BYPASS_KEY,
+      })),
+      // 2026-11-26 (ON-3, DEC-8 (a)) - the website account-status sweep (users.master_status).
+      // columnReady:false = the ALTER failed / not proven: LISTABLE keeps the old rule (no
+      // 42703); failOpen counts batches the master did not answer (404 = route not live yet).
+      masterAccountStatus: healthSection('masterAccountStatus', () => ({
+        ...masterAccountStatusStats,
+        listableFilterOn: listableMasterStatusFilterOn(),
       })),
       // 2026-11-26 (ON-2, DEC-21 (a)) - the per-action .online admin decision. Counts only.
       // fromMaster:false = the ONLINE_ADMIN_FROM_MASTER=0 kill switch (legacy local column).
@@ -33123,6 +33136,26 @@ initDB().then(async () => {
     await ensureMasterMergeFoldTable(getPool());
   } catch (e: any) {
     console.error('[master-merge-fold] ensureMasterMergeFoldTable failed (folds refuse until a boot succeeds):', e?.message || e);
+  }
+  // 2026-11-26 (players/profiles build, ON-3, owner DEC-8 (a)) - .online keeps each linked
+  // row's WEBSITE account status (users.master_status) and the public lists follow it. The
+  // LISTABLE clause is switched on only after the column is PROVEN to exist; the sweep
+  // (POST <master>/internal/account-status, X-Internal-Token) starts 60 s after boot, then
+  // every MASTER_STATUS_SWEEP_MS (default 30 min, 0 = off). Fails open on any error.
+  try {
+    const statusReady = await ensureMasterStatusColumns(getPool());
+    masterAccountStatusStats.columnReady = statusReady;
+    setListableMasterStatusFilter(statusReady);
+    if (statusReady) {
+      startMasterStatusSweep({
+        pool: getPool(),
+        baseUrl: () => process.env.MASTER_API_URL || 'https://poker-prod-api-azeg4kcklq-uc.a.run.app/poker-api',
+        token: () => process.env.INTERNAL_NOTIFY_TOKEN || '',
+        audit: (actor, action, details) => auditLog(actor, action, details),
+      });
+    }
+  } catch (e: any) {
+    console.error('[master-status] boot setup failed (lists keep the old rule):', e?.message || e);
   }
 
   // 2026-10-24 (owner) — one-time refund of the all-in insurance clawbacks

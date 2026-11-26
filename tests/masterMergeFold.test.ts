@@ -469,6 +469,11 @@ function strictDb(users: Array<Partial<FRow> & { id: number; stats: string }>, r
       rows.push(r);
       return out([r]);
     }
+    // 2026-11-26 (ON-3): the re-key asks whether users.master_status exists (clearMasterStatusOnRekey).
+    // This fake schema predates the column: the probe answers without it, so no status write follows.
+    if (s === "SELECT table_name || '.' || column_name AS tc FROM information_schema.columns WHERE table_schema = 'public'") {
+      return out([{ tc: 'users.id' }, { tc: 'users.stats' }]);
+    }
     throw new Error(`strictDb: unhandled statement: ${s.slice(0, 160)}`);
   }
   const client = { query, release: () => {} };
@@ -1011,6 +1016,28 @@ describeDb('the fold on Postgres (PGlite)', () => {
     expect(Number((await findLocalUserByMasterId(pool, K)).id)).toBe(loserId);
     expect(await count('SELECT count(*)::int AS n FROM users')).toBe(users);
     expect(audits[0]).toMatchObject({ action: 'MASTER_MERGE_FOLD', details: { rekeyed: true, chipsMoved: 7777 } });
+  });
+
+  it('2026-11-26 (ON-3, online C1 x C3): a RE-KEY clears the website status the sweep gave the archived loser (one row and the split case)', async () => {
+    await pool.query('ALTER TABLE users ADD COLUMN master_status TEXT');
+    await pool.query('ALTER TABLE users ADD COLUMN master_status_at TIMESTAMPTZ');
+    const loserId = await insertUser({ username: `m:${L}`, chips: 7777, master_status: 'archived', stats: JSON.stringify({ masterUserId: L }) });
+    const a = await fold(body1);
+    expect(a.body).toMatchObject({ status: 'folded', rekeyed: true, keeperLocalId: loserId });
+    const r = await user(loserId);
+    expect(r.master_status).toBeNull();
+    expect(r.master_status_at).not.toBeNull();
+    // the split case (two loser rows, no keeper row): the survivor is re-keyed and listed again
+    const l1 = await insertUser({ username: 'sl1', chips: 10, master_status: 'archived', stats: JSON.stringify({ masterUserId: J }) });
+    const l2 = await insertUser({ username: 'sl2', chips: 20, master_status: 'archived', stats: JSON.stringify({ masterUserId: J }) });
+    archived['99999999-9999-4999-8999-999999999999'] = false;
+    const b = await fold({ mergeId: 'audit:77', loserMasterId: J, keeperMasterId: '99999999-9999-4999-8999-999999999999', mergedAt: '2026-11-14T12:00:00Z' });
+    expect(b.body).toMatchObject({ status: 'folded', rekeyed: true });
+    const survivor = Number(b.body.keeperLocalId);
+    expect([l1, l2]).toContain(survivor);
+    expect((await user(survivor)).master_status).toBeNull();
+    const tomb = survivor === l1 ? l2 : l1;
+    expect((await user(tomb)).master_status).toBe('archived');   // a tombstone keeps what it had
   });
 
   it('409 player_seated while either account is at a table - nothing changes', async () => {

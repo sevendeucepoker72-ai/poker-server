@@ -54,7 +54,46 @@ export function escapeLikePattern(text: string): string {
  * banned, not an admin, not an account-merge tombstone, not a retired
  * (carried-over) guest row. TEXT-safe on users.stats (it is TEXT in prod).
  */
-export const LISTABLE_USER_SQL =
+const LISTABLE_BASE_SQL =
   `COALESCE(banned, FALSE) = FALSE AND COALESCE(is_admin, FALSE) = FALSE`
   + ` AND position('"mergedInto"' in COALESCE(stats::text, '')) = 0`
   + ` AND position('"claimedBy"' in COALESCE(stats::text, '')) = 0`;
+
+/**
+ * 2026-11-26 (players/profiles build, ON-3; owner DEC-8 (a)) - a row whose WEBSITE
+ * account is closed or archived (users.master_status, kept by the sweep in
+ * auth/masterStatus.ts) is not listed. Unqualified column, like the clauses
+ * above (the one JOIN, economyDb.chipsWonStandings, joins user_chip_wins, which
+ * has no such column). Games-suspended players stay listed (DEC-8).
+ */
+export const MASTER_STATUS_LISTABLE_SQL = ` AND master_status IS NULL`;
+
+/**
+ * The predicate in force. A live binding: it gains MASTER_STATUS_LISTABLE_SQL
+ * only after the boot DDL PROVED the column exists (setListableMasterStatusFilter),
+ * so a failed ALTER can never make every leaderboard / search query fail with
+ * 42703 (fail safe: lists keep the old rule for that boot; /api/health says so).
+ */
+export let LISTABLE_USER_SQL = LISTABLE_BASE_SQL;
+
+const listableListeners: Array<() => void> = [];
+let masterStatusFilterOn = false;
+
+/** A module that builds its own predicate FROM LISTABLE_USER_SQL (economyDb RANKABLE) re-builds on a change. */
+export function onListableUserSqlChange(fn: () => void): void {
+  listableListeners.push(fn);
+}
+
+/** Turn the master_status clause on (boot, after the column probe) or off. */
+export function setListableMasterStatusFilter(on: boolean): void {
+  if (masterStatusFilterOn === on) return;
+  masterStatusFilterOn = on;
+  LISTABLE_USER_SQL = LISTABLE_BASE_SQL + (on ? MASTER_STATUS_LISTABLE_SQL : '');
+  for (const fn of listableListeners) {
+    try { fn(); } catch { /* a listener never blocks the switch */ }
+  }
+}
+
+export function listableMasterStatusFilterOn(): boolean {
+  return masterStatusFilterOn;
+}

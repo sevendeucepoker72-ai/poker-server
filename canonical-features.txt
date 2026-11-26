@@ -2703,3 +2703,11 @@ admin_from_website
 admin_check_unavailable
 ONLINE_ADMIN_FROM_MASTER
 healthSection('onlineAdmin'
+# 2026-11-26 (players/profiles build, ON-3; owner DEC-8 (a)) - .online keeps each linked row's WEBSITE account
+# status (users.master_status) from the master's POST /internal/account-status (src/auth/masterStatus.ts); LISTABLE
+# hides archived / deleted rows once the column is proven; a deleted row is anonymised once (kept for audit).
+/internal/account-status
+ONLINE_ACCOUNT_ANONYMISED
+AND master_status IS NULL
+MASTER_STATUS_SWEEP_MS
+healthSection('masterAccountStatus'

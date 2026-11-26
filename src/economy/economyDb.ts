@@ -24,7 +24,7 @@
  */
 import { getPool } from '../auth/authManager';
 import { parseStatsColumn } from '../auth/loginIdentity';
-import { LISTABLE_USER_SQL, publicDisplayName } from '../social/publicIdentity';
+import { LISTABLE_USER_SQL, publicDisplayName, onListableUserSqlChange } from '../social/publicIdentity';
 // ./schema also installs the BIGINT → number result parser at import time.
 import { PUBLIC_ID_SQL } from './schema';
 import {
@@ -813,8 +813,14 @@ export async function recordChipWins(userId: number, dayKey: string, net: number
  * (not banned / admin / merge tombstone / retired guest) and not a GUEST row
  * (a GuestNNNN username with no master account stamp).
  */
-export const RANKABLE_USER_SQL = `${LISTABLE_USER_SQL}`
-  + ` AND NOT (username ~ '^Guest[0-9]+$' AND position('"masterUserId"' in COALESCE(stats::text, '')) = 0)`;
+function buildRankableUserSql(): string {
+  return `${LISTABLE_USER_SQL}`
+    + ` AND NOT (username ~ '^Guest[0-9]+$' AND position('"masterUserId"' in COALESCE(stats::text, '')) = 0)`;
+}
+// 2026-11-26 (ON-3) - a live binding, re-built when LISTABLE_USER_SQL gains the
+// master_status clause at boot (publicIdentity.setListableMasterStatusFilter).
+export let RANKABLE_USER_SQL = buildRankableUserSql();
+onListableUserSqlChange(() => { RANKABLE_USER_SQL = buildRankableUserSql(); });
 
 export interface ChipsWonRow {
   userId: number;

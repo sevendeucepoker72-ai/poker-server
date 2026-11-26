@@ -280,6 +280,20 @@ export async function fetchMasterArchived(
 
 type Queryable = Pick<Pool, 'query'> | Pick<PoolClient, 'query'>;
 
+/**
+ * 2026-11-26 (players/profiles build, ON-3; contract online C1 x C3) - a row RE-KEYED to
+ * the keeper sheds the loser's website status (users.master_status, kept by the
+ * auth/masterStatus.ts sweep, which may have marked it 'archived' because the loser's
+ * master account is archived): master_status = NULL, master_status_at = NOW(), in the
+ * fold's own transaction. A tombstone keeps whatever it had (banned + mergedInto: already
+ * unlisted). The fold never READS master_status. No-op while the column does not exist.
+ */
+export async function clearMasterStatusOnRekey(client: Pick<PoolClient, 'query'>, rowId: number, cols?: Set<string>): Promise<void> {
+  const have = cols ?? await existingColumns(client as PoolClient);
+  if (!have.has('users.master_status') || !have.has('users.master_status_at')) return;
+  await client.query('UPDATE users SET master_status = NULL, master_status_at = NOW() WHERE id = $1', [rowId]);
+}
+
 export async function ensureMasterMergeFoldTable(pool: Pick<Pool, 'query'>): Promise<void> {
   await pool.query(`CREATE TABLE IF NOT EXISTS ${MASTER_MERGE_FOLDS_TABLE} (
     merge_id TEXT PRIMARY KEY,
@@ -493,6 +507,10 @@ export async function runMasterMergeFoldTx(
         `UPDATE users SET stats = $2, token_version = COALESCE(token_version, 0) + 1, is_admin = FALSE WHERE id = $1`,
         [row.id, JSON.stringify(stats)],
       );
+      // 2026-11-26 (ON-3, contract online C1 x C3): the row now belongs to the KEEPER, whose
+      // website account is live - the status sweep may already have hidden it as the archived
+      // loser's ('archived'). Cleared in the same transaction. Only when the column exists.
+      await clearMasterStatusOnRekey(client, Number(row.id));
       const t = (await liveRowIds(client, T)).filter((id) => id === Number(row.id));
       const l = await liveRowIds(client, L);
       if (t.length !== 1 || l.length !== 0) throw new Error(`rekey invariant failed: target ${t.length} loser ${l.length}`);
@@ -556,6 +574,8 @@ export async function runMasterMergeFoldTx(
       for (const [k, v] of Object.entries(r.moved)) repointed[k] = (repointed[k] || 0) + v;
     }
     archived += await archiveHandHistoryBeyondLimit(client, cols, T, plan.survivorId);
+    // 2026-11-26 (ON-3): no keeper row = one loser row is RE-KEYED to the keeper (see above).
+    if (keeperRows.length === 0) await clearMasterStatusOnRekey(client, plan.survivorId, cols);
 
     // Invariants - abort (roll back) on any mismatch.
     const { rows: after } = await client.query(
