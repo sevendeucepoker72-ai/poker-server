@@ -18,9 +18,11 @@
  *   403 { success:false, error:'forbidden' }   wrong / missing key; ALWAYS when the
  *                                              env is unset or shorter than 32 chars
  *   400 { success:false, error:'bad_request' }
- *   409 { success:false, error:'player_seated' }       either account is seated,
- *                                              holds a reserved seat or is in a
- *                                              tournament (the master retries later)
+ *   409 { success:false, error:'player_seated' }       either account is seated
+ *                                              (a reserved seat too) or alive in a
+ *                                              RUNNING tournament (the master
+ *                                              retries later); a registration alone
+ *                                              never makes it wait (refix)
  *   409 { success:false, error:'loser_not_archived' }  the master's own record of
  *                                              the loser (GET /users/:id/me with
  *                                              X-Auth-Server-Key) is not archived:
@@ -48,8 +50,8 @@
  * keeper (stats.masterUserId), token_version + 1 and is_admin cleared: no fresh
  * 50,000-chip row is ever created for him.
  * A keeper that was itself merged away later (a chain L -> K -> J) is followed to
- * the end of the chain: through a recorded fold of K, and through a recorded
- * nothing_to_fold of K only while the master still reports K archived.
+ * the end of the chain through a recorded fold / nothing_to_fold of K, only while
+ * the master still reports K archived (refix: a folded K can be restored too).
  *
  * IDEMPOTENT per mergeId: master_merge_folds(merge_id PRIMARY KEY, ...). A repeat
  * of a fold answers the stored result with status 'already_folded'. A
@@ -58,11 +60,18 @@
  * per-master sign-in lock (withMasterLock) of every master it touches, so a
  * sign-in can never create a row in the middle of it.
  *
- * NO UNFOLD. The master refuses to undo a merge whose fold is done (409
+ * NO UNFOLD. The master refuses to undo a LOGGED merge whose fold is done (409
  * merge_online_folded), marks a fold that is not done 'cancelled' and never
  * retries it. The archived check here is the backstop for a race between an
- * undo and a running fold. That is also why findLocalUserByMasterId may follow a
- * 'folded' record forever (accountMerge.followFoldedMaster).
+ * undo and a running fold. But a folded loser CAN come back on the master
+ * without asking this server (refix 2026-11-14, review P1): Undo of a merge from
+ * before the build (no merge log), the Users-page Unarchive, or an Undo after a
+ * fold whose master call timed out. So a 'folded' record is followed - by a
+ * sign-in (accountMerge.followFoldedMaster) and by a later fold's chain here -
+ * only while the master still reports that loser archived. A restored loser gets
+ * a row of his own; his old progress stays with the keeper (split by hand).
+ * The answer is sent right after COMMIT; the session end / re-read / wallet push
+ * run detached (afterFold), so they never push it past the master's 8 s timeout.
  */
 
 import crypto from 'crypto';
@@ -81,6 +90,14 @@ export const MASTER_MERGE_FOLD_AUDIT_ACTION = 'MASTER_MERGE_FOLD';
 export const MIN_FOLD_KEY_LENGTH = 32;
 /** Longest chain of later merges a fold follows to find the keeper's current account. */
 export const MAX_FOLD_CHAIN = 6;
+/**
+ * Refix 2026-11-14 (review P3): a fold never STARTS its transaction later than
+ * this after the request arrived. The master gives up at 8 s (onlineMergeFold
+ * TIMEOUT_MS) and records 'failed', which allows an Undo; a fold committing
+ * after that is exactly the undo-after-fold case. Too late = 500 fold_failed
+ * (nothing written; the master's retry finds a warm master).
+ */
+export const FOLD_START_DEADLINE_MS = 5000;
 const DESCRIPTIVE_IDENTITY_KEYS = ['masterUsername', 'masterDisplayName', 'masterPhone'];
 const FOLD_LOCK_KEY = 'poker-server:master_merge_fold';
 
@@ -306,38 +323,55 @@ export async function storedFold(db: Queryable, mergeId: string): Promise<Stored
 /**
  * The master account the keeper's .online progress lives under now: the keeper
  * itself, unless it has no live row AND a later merge of the keeper was
- * recorded here - a fold (always followed: the master never undoes a done fold)
- * or a nothing_to_fold (followed only while the master still reports the keeper
- * archived: that merge could have been undone). Bounded, cycle-safe.
+ * recorded here (a fold or a nothing_to_fold) AND the master still reports the
+ * keeper archived. Refix 2026-11-14 (review P1): a 'folded' hop is asked too -
+ * the master can restore a folded account (legacy-merge Undo, Unarchive, an Undo
+ * after a timed-out fold call); a restored keeper is the target himself.
+ * Bounded, cycle-safe.
+ * `targetRecord` = `<merge_id>:<status>` of the target's own latest record that
+ * this walk read and did NOT follow (null when it read none): the fold's
+ * transaction refuses when the target has no live row and its latest record is
+ * a different one (a merge of the target folded meanwhile: keeper_chain_moved).
  */
 export async function resolveKeeperTarget(
   db: Queryable, keeperMasterId: string, loserMasterId: string,
   askArchived: (masterId: string) => Promise<MasterArchivedAnswer>,
-): Promise<{ ok: true; target: string; hops: string[] } | { ok: false; reason: string }> {
+): Promise<{ ok: true; target: string; hops: string[]; targetRecord: string | null } | { ok: false; reason: string }> {
   let cur = keeperMasterId;
   const seen = new Set<string>([loserMasterId, keeperMasterId]);
   const hops: string[] = [];
+  let targetRecord: string | null = null;
   for (let i = 0; i < MAX_FOLD_CHAIN; i++) {
     if ((await liveRowIds(db, cur)).length > 0) break;
     const { rows } = await db.query(
-      `SELECT COALESCE(target_master_id, keeper_master_id) AS next, status FROM ${MASTER_MERGE_FOLDS_TABLE}
+      `SELECT COALESCE(target_master_id, keeper_master_id) AS next, status, merge_id FROM ${MASTER_MERGE_FOLDS_TABLE}
         WHERE loser_master_id = $1 ORDER BY created_at DESC LIMIT 1`,
       [cur],
     );
     const rec = rows[0];
     if (!rec || !rec.next) break;
-    if (rec.status !== 'folded') {
-      const a = await askArchived(cur);
-      if (a.archived === null) return { ok: false, reason: `keeper_chain_unknown:${a.reason}` };
-      if (a.archived !== true) break;
-    }
+    targetRecord = `${rec.merge_id}:${rec.status}`;
+    const a = await askArchived(cur);
+    if (a.archived === null) return { ok: false, reason: `keeper_chain_unknown:${a.reason}` };
+    if (a.archived !== true) break;
     const next = String(rec.next);
     if (seen.has(next)) break;
     seen.add(next);
     hops.push(next);
     cur = next;
+    targetRecord = null;
   }
-  return { ok: true, target: cur, hops };
+  return { ok: true, target: cur, hops, targetRecord };
+}
+
+/** `<merge_id>:<status>` of the latest master-merge record whose loser is `masterId`, or null. */
+async function latestRecordOf(db: Queryable, masterId: string): Promise<string | null> {
+  const { rows } = await db.query(
+    `SELECT merge_id, status FROM ${MASTER_MERGE_FOLDS_TABLE}
+      WHERE loser_master_id = $1 ORDER BY created_at DESC LIMIT 1`,
+    [masterId],
+  );
+  return rows[0] ? `${rows[0].merge_id}:${rows[0].status}` : null;
 }
 
 export interface FoldResult {
@@ -384,10 +418,14 @@ async function upsertFoldRecord(
  * The fold itself: ONE transaction, serialized with every other fold, every
  * involved row locked. Throws on an unexpected DB error or a failed invariant
  * (rolled back; the caller answers fold_failed). A planned refusal (int4
- * overflow, an unknown foreign key to users) is { kind:'refused' }.
+ * overflow, an unknown foreign key to users, keeper_chain_moved) is
+ * { kind:'refused' }.
+ * `opts.targetRecord`: resolveKeeperTarget's `targetRecord` (what it read of the
+ * target's own merge records when it chose the target).
  */
 export async function runMasterMergeFoldTx(
   pool: Pick<Pool, 'connect'>, req: FoldRequest, targetMasterId: string, nowIso: string,
+  opts: { targetRecord?: string | null } = {},
 ): Promise<FoldTxOutcome> {
   const client = await (pool as Pool).connect();
   const L = req.loserMasterId;
@@ -418,6 +456,20 @@ export async function runMasterMergeFoldTx(
       await upsertFoldRecord(client, req, T, 'nothing_to_fold', result);
       await client.query('COMMIT');
       return { kind: 'done', result };
+    }
+
+    // Refix 2026-11-14 (review P3): the target was chosen BEFORE this fold's locks.
+    // A merge of the target recorded meanwhile (a concurrent fold K -> J turned K's
+    // row into a tombstone while this fold L -> K waited for lock K) must not get
+    // L's row re-keyed to K, an account merged away: L's progress would sit on a
+    // row only an archived account could reach. Refused (500 fold_failed, retried);
+    // the master's retry resolves the chain again (to J).
+    if (keeperRows.length === 0) {
+      const latest = await latestRecordOf(client, T);
+      if (latest !== null && latest !== (opts.targetRecord ?? null)) {
+        await client.query('ROLLBACK');
+        return { kind: 'refused', reason: 'keeper_chain_moved' };
+      }
     }
 
     const loserIds = loserRows.map((r) => Number(r.id));
@@ -570,9 +622,11 @@ export interface MasterMergeFoldDeps {
   chipAlertThreshold: number;
   /** Sign-ins wait for the boot account ops; a fold must not run before them either. */
   gateOpen?: () => boolean;
-  /** After COMMIT: end sessions on retired rows, re-read live progress. Never awaited by the answer's correctness. */
+  /** After COMMIT: end sessions on retired rows, re-read live progress. Runs detached: the answer never waits for it. */
   afterFold?: (r: FoldResult, req: FoldRequest) => Promise<void> | void;
   now?: () => Date;
+  /** Milliseconds clock for FOLD_START_DEADLINE_MS (defaults to Date.now). */
+  clock?: () => number;
   log?: (line: string) => void;
   /** Per-master sign-in lock (defaults to accountMerge.withMasterLock). */
   lock?: <T>(masterId: string, fn: () => Promise<T>) => Promise<T>;
@@ -605,6 +659,8 @@ export async function handleMasterMergeFold(
 ): Promise<FoldHttpAnswer> {
   const log = deps.log || ((l: string) => console.warn(l));
   const ev = (event: string, extra: Record<string, unknown> = {}) => log(`[master-merge-fold] ${JSON.stringify({ event, ...extra })}`);
+  const clock = deps.clock || Date.now;
+  const startedAt = clock();
   masterMergeFoldStats.requests++;
   const expected = String(deps.foldKey() || '').trim();
   if (expected.length < MIN_FOLD_KEY_LENGTH) {
@@ -661,19 +717,26 @@ export async function handleMasterMergeFold(
     }
     const target = tgt.target;
     const lock = deps.lock || withMasterLock;
-    const tx: FoldTxOutcome | { kind: 'busy'; reason: string } = await withMasterLocks(
+    const tx: FoldTxOutcome | { kind: 'busy'; reason: string } | { kind: 'late'; ms: number } = await withMasterLocks(
       lock, [req.loserMasterId, req.keeperMasterId, target],
-      async (): Promise<FoldTxOutcome | { kind: 'busy'; reason: string }> => {
+      async (): Promise<FoldTxOutcome | { kind: 'busy'; reason: string } | { kind: 'late'; ms: number }> => {
         const localIds = [...(await liveRowIds(deps.pool, req.loserMasterId)), ...(await liveRowIds(deps.pool, target))];
         const busy = deps.busyReason(localIds, [req.loserMasterId, req.keeperMasterId, target]);
         if (busy) return { kind: 'busy', reason: busy };
-        return runMasterMergeFoldTx(deps.pool, req, target, (deps.now ? deps.now() : new Date()).toISOString());
+        const elapsed = clock() - startedAt;
+        if (elapsed > FOLD_START_DEADLINE_MS) return { kind: 'late', ms: elapsed };
+        return runMasterMergeFoldTx(deps.pool, req, target, (deps.now ? deps.now() : new Date()).toISOString(), { targetRecord: tgt.targetRecord });
       },
     );
     if (tx.kind === 'busy') {
       masterMergeFoldStats.seated++;
       ev('fold_waits_player_seated', { ...ids, reason: tx.reason });
       return answer(409, { success: false, error: 'player_seated' });
+    }
+    if (tx.kind === 'late') {
+      masterMergeFoldStats.failed++;
+      ev('fold_failed', { ...ids, reason: 'start_deadline', elapsedMs: tx.ms });
+      return answer(500, { success: false, error: 'fold_failed' });
     }
     if (tx.kind === 'refused') {
       masterMergeFoldStats.failed++;
@@ -706,8 +769,14 @@ export async function handleMasterMergeFold(
     }
     if (r.bannedByFold) ev('fold_carried_local_ban', { ...ids, keeperLocalId: r.keeperLocalId });
     ev('fold_done', { ...ids, targetMasterId: target, keeperLocalId: r.keeperLocalId, rekeyed: r.rekeyed, chipsMoved: r.chipsMoved });
+    // Refix 2026-11-14 (review P3): the post-COMMIT work runs DETACHED. Awaited, the
+    // re-reads could push the answer past the master's 8 s timeout after the fold had
+    // committed: the master then recorded 'failed', which allows an Undo.
     if (deps.afterFold) {
-      try { await deps.afterFold(r, req); } catch (e: any) { ev('fold_after_failed', { ...ids, error: String(e?.message || e).slice(0, 120) }); }
+      const after = deps.afterFold;
+      void Promise.resolve()
+        .then(() => after(r, req))
+        .catch((e: any) => ev('fold_after_failed', { ...ids, error: String(e?.message || e).slice(0, 120) }));
     }
     return answer(200, okBody(r));
   } catch (e: any) {

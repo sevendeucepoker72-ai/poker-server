@@ -17,17 +17,27 @@ import { fnSrc, load, SRC } from './helpers/indexSource';
 import {
   foldKeyMatches, parseFoldRequest, canonicalMasterId, canonicalMergeId, fetchMasterArchived, handleMasterMergeFold,
   adaptPlanForMasterFold, ensureMasterMergeFoldTable, masterMergeFoldStats, MIN_FOLD_KEY_LENGTH,
-  type MasterMergeFoldDeps, type MasterArchivedAnswer,
+  resolveKeeperTarget, runMasterMergeFoldTx, FOLD_START_DEADLINE_MS,
+  type MasterMergeFoldDeps, type MasterArchivedAnswer, type FoldRequest,
 } from '../src/auth/masterMergeFold';
 import {
   planAccountMerge, identityStampPatch, findLocalUserByMasterId, ensureMergeTables, installMergedCreditRedirect,
-  runAccountMerge, identityResolverStats, REPOINT_SPECS, writeMergePlan, type LocalUserRow,
+  runAccountMerge, identityResolverStats, REPOINT_SPECS, writeMergePlan, withMasterLock,
+  configureFoldFollow, FoldFollowUnverifiedError, MasterLookupError,
+  type LocalUserRow, type FoldFollowConfig,
 } from '../src/auth/accountMerge';
+import { parseStatsColumn } from '../src/auth/loginIdentity';
+import { createOrAdoptMasterRow } from '../src/auth/masterRow';
+import { accountDisplayName } from '../src/auth/displayName';
 import { initEconomyTables } from '../src/economy/schema';
 import { planBackfill } from '../scripts/backfill-master-merges';
 
 // The module logs every refusal / fold ([master-merge-fold], [identity], [AntiCheat]); keep the output readable.
-beforeAll(() => { jest.spyOn(console, 'warn').mockImplementation(() => {}); jest.spyOn(console, 'log').mockImplementation(() => {}); });
+beforeAll(() => {
+  jest.spyOn(console, 'warn').mockImplementation(() => {});
+  jest.spyOn(console, 'log').mockImplementation(() => {});
+  jest.spyOn(console, 'error').mockImplementation(() => {}); // a refused fold follow is logged loudly by design
+});
 afterAll(() => { jest.restoreAllMocks(); });
 
 const KEY = 'k'.repeat(40);
@@ -311,23 +321,36 @@ describe('index.ts wiring', () => {
       expect(w.busy([12], [])).toBeNull();
       expect(w.busy([11], [])).toBe('seated'); // left mid-hand: the pot is credited at the hand's end
     });
-    it('a tournament registration / an alive entrant (by local id or master id) and a qualifier registrant', () => {
+    it('an ALIVE entrant of a RUNNING tournament (by local id or master id) and a qualifier being seated', () => {
       const w = world();
       const tm = w.scope.tournamentManager as any;
       tm.tournaments.set('a', { status: 'running', players: [{ userId: 7, eliminated: true }] });
       tm.tournaments.set('b', { status: 'finished', players: [{ userId: 7, eliminated: false }] });
       expect(w.busy([7], [L])).toBeNull();
-      tm.tournaments.set('c', { status: 'registering', players: [{ masterUserId: L, eliminated: false }] });
-      expect(w.busy([7], [L])).toBe('tournament');
-      tm.tournaments.clear();
       tm.tournaments.set('d', { status: 'running', players: [{ userId: 7, eliminated: false }] });
       expect(w.busy([7], [])).toBe('tournament');
       tm.tournaments.clear();
+      tm.tournaments.set('e', { status: 'running', players: [{ masterUserId: L, eliminated: false }] });
+      expect(w.busy([], [L])).toBe('tournament'); // a qualifier entrant: master id only
+      tm.tournaments.clear();
       const q = w.scope.qualifierTournaments as Map<string, any>;
-      q.set('q1', { status: 'finished', players: [{ masterPlayerId: K }] });
-      expect(w.busy([], [K])).toBeNull();
-      q.set('q2', { status: 'registering', players: [{ masterPlayerId: K }] });
+      q.set('q3', { status: 'starting', players: [{ masterPlayerId: K }] });
       expect(w.busy([], [K])).toBe('tournament');
+    });
+    it('refix (review P2, contract 3.8 states only): a registration alone, a qualifier sign-up and an eliminated entrant never make the fold wait', () => {
+      const w = world();
+      const tm = w.scope.tournamentManager as any;
+      // a Sit & Go that may never fill, by local id and by master id
+      tm.tournaments.set('c', { status: 'registering', players: [{ userId: 7, eliminated: false }, { masterUserId: L, eliminated: false }] });
+      expect(w.busy([7], [L])).toBeNull();
+      const q = w.scope.qualifierTournaments as Map<string, any>;
+      // the 3 h sign-up before a weekly qualifier
+      q.set('q2', { status: 'registering', players: [{ masterPlayerId: K, localUserId: 8 }] });
+      expect(w.busy([8], [K])).toBeNull();
+      // a running qualifier: its registrant list still holds the busted players
+      q.set('q2', { status: 'running', players: [{ masterPlayerId: K, localUserId: 8 }] });
+      tm.tournaments.set('qt', { status: 'running', players: [{ masterUserId: K, eliminated: true }] });
+      expect(w.busy([8], [K])).toBeNull();
     });
   });
 
@@ -355,6 +378,392 @@ describe('index.ts wiring', () => {
     const { exports: after2 } = load(fnSrc('async function afterMasterMergeFold('), { ...scope, authSessions: s2 }, 'afterMasterMergeFold');
     await after2({ mergeId: MERGE1, status: 'folded', keeperLocalId: 30, loserLocalId: 30, loserLocalIds: [30], retiredLocalIds: [], rekeyed: true, chipsMoved: 1, starsMoved: 0, scratchMoved: 0, levelAfter: 1, targetMasterId: K, bannedByFold: false });
     expect(Array.from(s2.keys())).toEqual(['keeperNow']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Refix 2026-11-14 (review P1 / P3): control flow on a STRICT fake database.
+// These run in `npm test` and CI (no PGlite needed). Every statement the code
+// sends must be one the fake knows, or the test fails.
+// ---------------------------------------------------------------------------
+
+const MERGE2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const X = '44444444-4444-4444-8444-444444444444';
+
+interface FRow {
+  id: number; username: string; display_name: string | null; stats: string; chips: number; stars: number; level: number;
+  is_admin: boolean; banned: boolean; token_version: number; scratch_cards_available: number;
+}
+interface FRec { merge_id: string; loser_master_id: string; keeper_master_id: string; target_master_id: string | null; status: string; result: any; seq: number }
+
+function strictDb(users: Array<Partial<FRow> & { id: number; stats: string }>, recs: Array<Omit<FRec, 'seq' | 'result'>> = []) {
+  const rows: FRow[] = users.map((u) => ({
+    username: `u${u.id}`, display_name: null, chips: 0, stars: 0, level: 1, is_admin: false, banned: false, token_version: 0, scratch_cards_available: 0, ...u,
+  }));
+  let seq = 0;
+  let nextId = Math.max(0, ...rows.map((r) => r.id)) + 1;
+  const folds: FRec[] = recs.map((r) => ({ ...r, result: {}, seq: ++seq }));
+  const log: Array<{ sql: string; params: any[] }> = [];
+  let connects = 0;
+  const ownerOf = (r: FRow): string | null => {
+    const s = parseStatsColumn(r.stats);
+    if (s.mergedInto != null && s.mergedInto !== '') return null;
+    return s.masterUserId == null ? null : String(s.masterUserId);
+  };
+  const latest = (m: string, status?: string) =>
+    folds.filter((f) => f.loser_master_id === m && (!status || f.status === status)).sort((a, b) => b.seq - a.seq)[0];
+  async function query(sql: string, p: any[] = []): Promise<{ rows: any[]; rowCount: number }> {
+    const s = sql.replace(/\s+/g, ' ').trim();
+    log.push({ sql: s, params: p });
+    const out = (rs: any[], n?: number) => ({ rows: rs.map((r) => ({ ...r })), rowCount: n ?? rs.length });
+    if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(s)) return out([]);
+    if (s === 'SELECT pg_advisory_xact_lock(hashtext($1))') return out([]);
+    if (s === 'SELECT status, loser_master_id, keeper_master_id, result FROM master_merge_folds WHERE merge_id = $1') {
+      const f = folds.find((x) => x.merge_id === p[0]);
+      return out(f ? [f] : []);
+    }
+    if (s === "SELECT COALESCE(target_master_id, keeper_master_id) AS next FROM master_merge_folds WHERE loser_master_id = $1 AND status = 'folded' ORDER BY created_at DESC LIMIT 1") {
+      const f = latest(p[0], 'folded');
+      return out(f ? [{ next: f.target_master_id ?? f.keeper_master_id }] : []);
+    }
+    if (s === 'SELECT COALESCE(target_master_id, keeper_master_id) AS next, status, merge_id FROM master_merge_folds WHERE loser_master_id = $1 ORDER BY created_at DESC LIMIT 1') {
+      const f = latest(p[0]);
+      return out(f ? [{ next: f.target_master_id ?? f.keeper_master_id, status: f.status, merge_id: f.merge_id }] : []);
+    }
+    if (s === 'SELECT merge_id, status FROM master_merge_folds WHERE loser_master_id = $1 ORDER BY created_at DESC LIMIT 1') {
+      const f = latest(p[0]);
+      return out(f ? [{ merge_id: f.merge_id, status: f.status }] : []);
+    }
+    if (s.startsWith('INSERT INTO master_merge_folds (merge_id, loser_master_id, keeper_master_id, target_master_id, status, result, merged_at)')
+      && s.includes("WHERE master_merge_folds.status <> 'folded'")) {
+      const [mergeId, loser, keeper, target, status, result] = p;
+      const f = folds.find((x) => x.merge_id === mergeId);
+      if (!f) folds.push({ merge_id: mergeId, loser_master_id: loser, keeper_master_id: keeper, target_master_id: target, status, result: JSON.parse(result), seq: ++seq });
+      else if (f.status !== 'folded') Object.assign(f, { status, result: JSON.parse(result), target_master_id: target });
+      return out([], 1);
+    }
+    if (s.includes("->> 'masterUserId' END) = $1") && s.includes("? 'mergedInto'")) {
+      const hits = rows.filter((r) => ownerOf(r) === String(p[0])).sort((a, b) => a.id - b.id);
+      if (/^SELECT id FROM users WHERE .* ORDER BY id$/.test(s)) return out(hits.map((r) => ({ id: r.id })));
+      if (/^SELECT \* FROM users WHERE .* ORDER BY id FOR UPDATE$/.test(s)) return out(hits);
+      if (/^SELECT \* FROM users WHERE .* LIMIT 10$/.test(s)) return out(hits.slice(0, 10));
+    }
+    if (s === 'UPDATE users SET stats = $2, token_version = COALESCE(token_version, 0) + 1, is_admin = FALSE WHERE id = $1') {
+      const r = rows.find((x) => x.id === p[0])!;
+      Object.assign(r, { stats: p[1], token_version: r.token_version + 1, is_admin: false });
+      return out([], 1);
+    }
+    if (s.startsWith('INSERT INTO account_merges (master_user_id, survivor_id, loser_ids, before, after, repointed, archived_rows)')) return out([], 1);
+    if (s === 'UPDATE users SET is_admin = TRUE WHERE id = $1') {
+      const r = rows.find((x) => x.id === p[0]); if (r) r.is_admin = true;
+      return out([], r ? 1 : 0);
+    }
+    if (s === 'UPDATE users SET display_name = $2 WHERE id = $1 AND display_name IS NULL') {
+      const r = rows.find((x) => x.id === p[0]); if (r && r.display_name == null) r.display_name = p[1];
+      return out([]);
+    }
+    if (s.startsWith('INSERT INTO users (username, display_name, password_hash, chips, level, xp, stats, is_admin)') && s.includes('ON CONFLICT DO NOTHING RETURNING *')) {
+      const [username, display, , chips, level, , stats, isAdmin] = p;
+      if (rows.some((r) => r.username.toLowerCase() === String(username).toLowerCase())) return out([]);
+      const r: FRow = { id: nextId++, username, display_name: display, stats, chips, stars: 0, level, is_admin: !!isAdmin, banned: false, token_version: 0, scratch_cards_available: 0 };
+      rows.push(r);
+      return out([r]);
+    }
+    throw new Error(`strictDb: unhandled statement: ${s.slice(0, 160)}`);
+  }
+  const client = { query, release: () => {} };
+  return {
+    pool: { query, connect: async () => { connects++; return client; } } as any,
+    rows, folds, log,
+    connects: () => connects,
+    byId: (id: number) => rows.find((r) => r.id === id)!,
+    writes: () => log.filter((l) => /^(UPDATE|INSERT|DELETE)/.test(l.sql)),
+  };
+}
+
+/** A fold-follow check answering from a map (default: archived), recording what it was asked. */
+function followCheck(answers: Record<string, boolean | null> = {}) {
+  const asked: string[] = [];
+  const stale: any[] = [];
+  const cfg: FoldFollowConfig = {
+    isArchived: async (m: string) => {
+      asked.push(m);
+      const v = Object.prototype.hasOwnProperty.call(answers, m) ? answers[m] : true;
+      return { archived: v, reason: v === null ? 'unreachable' : 'ok' };
+    },
+    onStale: (info) => { stale.push(info); },
+  };
+  return { cfg, asked, stale };
+}
+
+describe('refix P1 - a sign-in follows a folded master merge ONLY while the master reports it archived', () => {
+  // L was folded into K's row 10 (L's own row 20 is a tombstone now).
+  const folded = () => strictDb(
+    [
+      { id: 10, username: `m:${K}`, display_name: 'Pat', chips: 900, stats: JSON.stringify({ masterUserId: K }) },
+      { id: 20, username: `merged-20-m:${L}`, stats: JSON.stringify({ mergedInto: 10, mergedFromMasterUserId: L, masterMergeId: MERGE1 }), banned: true },
+    ],
+    [{ merge_id: MERGE1, loser_master_id: L, keeper_master_id: K, target_master_id: K, status: 'folded' }],
+  );
+  afterEach(() => configureFoldFollow(null));
+
+  it('archived: the keeper row (the master asked about L once)', async () => {
+    const db = folded();
+    const c = followCheck({ [L]: true });
+    const r = await findLocalUserByMasterId(db.pool, L, { foldFollow: c.cfg });
+    expect(Number(r.id)).toBe(10);
+    expect(r.foldedFromMasterUserId).toBe(L);
+    expect(c.asked).toEqual([L]);
+  });
+
+  it('restored on the master (legacy-merge Undo / Unarchive): NOT the keeper row - null, logged stale', async () => {
+    const db = folded();
+    const c = followCheck({ [L]: false });
+    const before = identityResolverStats.foldStale;
+    expect(await findLocalUserByMasterId(db.pool, L, { foldFollow: c.cfg })).toBeNull();
+    expect(identityResolverStats.foldStale).toBe(before + 1);
+    expect(c.stale).toEqual([{ masterUserId: L, activeMasterUserId: L, keeperMasterUserId: K, localUserId: 10 }]);
+  });
+
+  it('the master could not be asked (or no check configured): refused at once, never a guess, no DB retry', async () => {
+    const db = folded();
+    const c = followCheck({ [L]: null });
+    await expect(findLocalUserByMasterId(db.pool, L, { foldFollow: c.cfg })).rejects.toBeInstanceOf(FoldFollowUnverifiedError);
+    const ownLookups = db.log.filter((l) => /^SELECT \* FROM users WHERE .* LIMIT 10$/.test(l.sql) && l.params[0] === L).length;
+    expect(ownLookups).toBe(1);
+    const err = await findLocalUserByMasterId(db.pool, L, { foldFollow: null }).catch((e) => e);
+    expect(err).toBeInstanceOf(MasterLookupError); // every sign-in path already refuses (retryable) on this class
+    configureFoldFollow(null);
+    await expect(findLocalUserByMasterId(db.pool, L)).rejects.toBeInstanceOf(FoldFollowUnverifiedError);
+  });
+
+  it('a chain L -> K -> J is followed only while EVERY merged-away account on the way is archived', async () => {
+    const db = strictDb(
+      [{ id: 30, username: `m:${J}`, stats: JSON.stringify({ masterUserId: J }) }],
+      [
+        { merge_id: MERGE1, loser_master_id: L, keeper_master_id: K, target_master_id: K, status: 'folded' },
+        { merge_id: MERGE2, loser_master_id: K, keeper_master_id: J, target_master_id: J, status: 'folded' },
+      ],
+    );
+    const ok = followCheck();
+    expect(Number((await findLocalUserByMasterId(db.pool, L, { foldFollow: ok.cfg })).id)).toBe(30);
+    expect(ok.asked).toEqual([L, K]);
+    const kBack = followCheck({ [K]: false });
+    expect(await findLocalUserByMasterId(db.pool, L, { foldFollow: kBack.cfg })).toBeNull();
+  });
+
+  it('a normal sign-in (own row) or an id with no folded record never calls the master', async () => {
+    const db = folded();
+    const c = followCheck();
+    expect(Number((await findLocalUserByMasterId(db.pool, K, { foldFollow: c.cfg })).id)).toBe(10);
+    expect(await findLocalUserByMasterId(db.pool, J, { foldFollow: c.cfg })).toBeNull();
+    expect(c.asked).toEqual([]);
+  });
+
+  describe('through the REAL upsertOidcLocalUser (src/index.ts)', () => {
+    function realOidc(db: ReturnType<typeof strictDb>) {
+      const code = fnSrc('async function upsertOidcLocalUser(') + fnSrc('async function upsertOidcLocalUserLocked(');
+      const loaded = load(code, {
+        getPool: () => db.pool,
+        findLocalUserByMasterId, identityStampPatch, withMasterLock, parseStatsColumn, createOrAdoptMasterRow, accountDisplayName,
+        mergeUserStats: async () => { throw new Error('no stamp may be written on these rows'); },
+        DEFAULT_CHIPS: 50_000, DEFAULT_LEVEL: 1, DEFAULT_XP: 0,
+        Sentry: null,
+        console: { log() {}, warn() {}, error() {} },
+      }, '{ upsertOidcLocalUser }');
+      expect([...loaded.stubbed]).toEqual([]);
+      return (sub: string, isAdmin = false) => loaded.exports.upsertOidcLocalUser({ displayName: 'Pat B', sub, masterDisplayName: 'Pat B', isAdmin, via: 'oauthLogin' });
+    }
+
+    it('a RESTORED loser gets a row of his own; the keeper row is untouched', async () => {
+      const db = folded();
+      configureFoldFollow(followCheck({ [L]: false }).cfg);
+      const r = await realOidc(db)(L, true);
+      expect(r.ok).toBe(true);
+      expect(r.how).toBe('created');
+      expect(r.user.id).not.toBe(10);
+      expect(r.user.username).toBe(`m:${L}`);
+      expect(db.byId(10)).toMatchObject({ chips: 900, is_admin: false, stats: JSON.stringify({ masterUserId: K }) });
+    });
+
+    it('a restored loser whose row was RE-KEYED to the keeper: a suffixed new row, never the re-keyed one', async () => {
+      const db = strictDb(
+        [{ id: 40, username: `m:${L}`, chips: 7777, stats: JSON.stringify({ masterUserId: K, rekeyedFromMasterUserId: L }) }],
+        [{ merge_id: MERGE1, loser_master_id: L, keeper_master_id: K, target_master_id: K, status: 'folded' }],
+      );
+      configureFoldFollow(followCheck({ [L]: false }).cfg);
+      const r = await realOidc(db)(L);
+      expect(r.ok).toBe(true);
+      expect(r.user.id).not.toBe(40);
+      expect(r.user.username.startsWith(`m:${L}:`)).toBe(true);
+      expect(parseStatsColumn(db.byId(40).stats).masterUserId).toBe(K);
+    });
+
+    it('a merged-away (still archived) account with a valid token and an admin claim never makes the keeper row admin', async () => {
+      const db = folded();
+      configureFoldFollow(followCheck({ [L]: true }).cfg);
+      const r = await realOidc(db)(L, true);
+      expect(r.ok).toBe(true);
+      expect(r.user.id).toBe(10);
+      expect(db.byId(10).is_admin).toBe(false);
+      expect(db.log.some((l) => l.sql === 'UPDATE users SET is_admin = TRUE WHERE id = $1')).toBe(false);
+    });
+
+    it('the master cannot be asked: the sign-in is refused (retryable) and nothing is inserted', async () => {
+      const db = folded();
+      configureFoldFollow(followCheck({ [L]: null }).cfg);
+      const r = await realOidc(db)(L);
+      expect(r).toMatchObject({ ok: false, code: 'user_upsert_failed' });
+      expect(db.writes()).toEqual([]);
+    });
+  });
+});
+
+describe('refix P1 - a later fold asks the master about a FOLDED hop of the keeper chain too', () => {
+  const chain = () => strictDb(
+    [{ id: 30, username: `m:${J}`, stats: JSON.stringify({ masterUserId: J }) }],
+    [{ merge_id: MERGE2, loser_master_id: K, keeper_master_id: J, target_master_id: J, status: 'folded' }],
+  );
+  const ask = (answers: Record<string, boolean | null>) => {
+    const asked: string[] = [];
+    return {
+      asked,
+      fn: async (m: string): Promise<MasterArchivedAnswer> => {
+        asked.push(m);
+        const v = Object.prototype.hasOwnProperty.call(answers, m) ? answers[m] : true;
+        return { archived: v, reason: v === null ? 'unreachable' : 'ok' };
+      },
+    };
+  };
+  it('K restored on the master: the target is K itself (not the row K was folded into)', async () => {
+    const a = ask({ [K]: false });
+    const t = await resolveKeeperTarget(chain().pool, K, X, a.fn);
+    expect(t).toEqual({ ok: true, target: K, hops: [], targetRecord: `${MERGE2}:folded` });
+    expect(a.asked).toEqual([K]);
+  });
+  it('K still archived: followed to J', async () => {
+    const t = await resolveKeeperTarget(chain().pool, K, X, ask({ [K]: true }).fn);
+    expect(t).toEqual({ ok: true, target: J, hops: [J], targetRecord: null });
+  });
+  it('could not ask: fold_failed (retried), never a guess', async () => {
+    const t = await resolveKeeperTarget(chain().pool, K, X, ask({ [K]: null }).fn);
+    expect(t).toEqual({ ok: false, reason: 'keeper_chain_unknown:unreachable' });
+  });
+});
+
+describe('refix P3 - runMasterMergeFoldTx control flow (plain jest, runs in CI)', () => {
+  const req: FoldRequest = { mergeId: MERGE1, loserMasterId: L, keeperMasterId: K, mergedAt: '2026-11-14T10:00:00.000Z' };
+  const NOW = '2026-11-14T12:00:00.000Z';
+  const users = () => strictDb([{ id: 20, username: `m:${L}`, chips: 7777, stars: 3, level: 4, is_admin: true, stats: JSON.stringify({ masterUserId: L, masterUsername: 'old.slug' }) }]);
+  const userWrites = (db: ReturnType<typeof strictDb>) => db.writes().filter((w) => w.sql.startsWith('UPDATE users'));
+
+  it("a 'folded' record seen INSIDE the transaction: already_folded, ROLLBACK, nothing written", async () => {
+    const db = users();
+    db.folds.push({ merge_id: MERGE1, loser_master_id: L, keeper_master_id: K, target_master_id: K, status: 'folded', result: { keeperLocalId: 20, chipsMoved: 7777 }, seq: 99 });
+    const out = await runMasterMergeFoldTx(db.pool, req, K, NOW, { targetRecord: null });
+    expect(out).toMatchObject({ kind: 'done', result: { status: 'already_folded', keeperLocalId: 20, chipsMoved: 7777 } });
+    expect(db.writes()).toEqual([]);
+    expect(db.log[db.log.length - 1].sql).toBe('ROLLBACK');
+    expect(db.byId(20).stats).toBe(JSON.stringify({ masterUserId: L, masterUsername: 'old.slug' }));
+  });
+
+  it('no loser row: a nothing_to_fold record and COMMIT, no users write', async () => {
+    const db = strictDb([{ id: 10, username: `m:${K}`, stats: JSON.stringify({ masterUserId: K }) }]);
+    const out = await runMasterMergeFoldTx(db.pool, req, K, NOW, { targetRecord: null });
+    expect(out).toMatchObject({ kind: 'done', result: { status: 'nothing_to_fold', keeperLocalId: 10, chipsMoved: 0 } });
+    expect(userWrites(db)).toEqual([]);
+    expect(db.folds).toEqual([expect.objectContaining({ merge_id: MERGE1, status: 'nothing_to_fold', target_master_id: K })]);
+    expect(db.log[db.log.length - 1].sql).toBe('COMMIT');
+  });
+
+  it('one loser row, no keeper row: exactly the RE-KEY update (masterUserId = keeper, token_version + 1, is_admin FALSE) + a folded record', async () => {
+    const db = users();
+    const out = await runMasterMergeFoldTx(db.pool, req, K, NOW, { targetRecord: null });
+    expect(out).toMatchObject({ kind: 'done', result: { status: 'folded', rekeyed: true, keeperLocalId: 20, loserLocalId: 20, chipsMoved: 7777, starsMoved: 3 } });
+    const w = userWrites(db);
+    expect(w.map((x) => x.sql)).toEqual(['UPDATE users SET stats = $2, token_version = COALESCE(token_version, 0) + 1, is_admin = FALSE WHERE id = $1']);
+    expect(w[0].params[0]).toBe(20);
+    const s = JSON.parse(w[0].params[1]);
+    expect(s).toMatchObject({ masterUserId: K, rekeyedFromMasterUserId: L, masterMergeFoldIds: [MERGE1] });
+    expect(s.masterUsername).toBeUndefined();
+    expect(db.byId(20)).toMatchObject({ chips: 7777, is_admin: false, token_version: 1 });
+    expect(db.folds).toEqual([expect.objectContaining({ merge_id: MERGE1, status: 'folded', target_master_id: K })]);
+    expect(db.log[db.log.length - 1].sql).toBe('COMMIT');
+  });
+
+  it("the keeper's own merge was folded AFTER the chain was resolved: keeper_chain_moved, ROLLBACK, nothing written", async () => {
+    const db = users();
+    // K -> J committed while this fold waited for lock K: K has no live row any more.
+    db.folds.push({ merge_id: MERGE2, loser_master_id: K, keeper_master_id: J, target_master_id: J, status: 'folded', result: {}, seq: 5 });
+    const out = await runMasterMergeFoldTx(db.pool, req, K, NOW, { targetRecord: null });
+    expect(out).toEqual({ kind: 'refused', reason: 'keeper_chain_moved' });
+    expect(db.writes()).toEqual([]);
+    expect(db.log[db.log.length - 1].sql).toBe('ROLLBACK');
+    expect(parseStatsColumn(db.byId(20).stats).masterUserId).toBe(L);
+  });
+
+  it('...but a record the chain walk read and did not follow (K restored on the master) lets the re-key to K go on', async () => {
+    const db = users();
+    db.folds.push({ merge_id: MERGE2, loser_master_id: K, keeper_master_id: J, target_master_id: J, status: 'folded', result: {}, seq: 5 });
+    const out = await runMasterMergeFoldTx(db.pool, req, K, NOW, { targetRecord: `${MERGE2}:folded` });
+    expect(out).toMatchObject({ kind: 'done', result: { status: 'folded', rekeyed: true, targetMasterId: K } });
+  });
+});
+
+describe('refix P3 - the route', () => {
+  const body = { mergeId: MERGE1, loserMasterId: L, keeperMasterId: K, mergedAt: '2026-11-14T10:00:00Z' };
+  const h = { 'x-merge-fold-key': KEY };
+  const reKeyDb = () => strictDb([{ id: 20, username: `m:${L}`, chips: 50, stats: JSON.stringify({ masterUserId: L }) }]);
+
+  it('loser not archived: 409 and the fold transaction never opens', async () => {
+    const db = reKeyDb();
+    const a = await handleMasterMergeFold(fakeDeps({ pool: db.pool, askArchived: async () => ({ archived: false, reason: 'ok' }) }), h, body);
+    expect(a).toEqual({ status: 409, body: { success: false, error: 'loser_not_archived' } });
+    expect(db.connects()).toBe(0);
+    expect(db.writes()).toEqual([]);
+  });
+
+  it('answers 200 right after COMMIT: the post-COMMIT work runs detached (never past the master 8 s timeout)', async () => {
+    const db = reKeyDb();
+    let afterCalls = 0;
+    const deps = fakeDeps({ pool: db.pool, afterFold: () => { afterCalls++; return new Promise<void>(() => { /* never settles */ }); } });
+    const TIMEOUT = Symbol('timeout');
+    let timer: NodeJS.Timeout | undefined;
+    const a = await Promise.race([
+      handleMasterMergeFold(deps, h, body),
+      new Promise<typeof TIMEOUT>((r) => { timer = setTimeout(() => r(TIMEOUT), 3000); }),
+    ]);
+    clearTimeout(timer);
+    expect(a).not.toBe(TIMEOUT);
+    expect(a).toMatchObject({ status: 200, body: { success: true, status: 'folded', rekeyed: true, keeperLocalId: 20 } });
+    await new Promise((r) => setImmediate(r));
+    expect(afterCalls).toBe(1);
+  });
+
+  it('a fold that could only START its transaction after FOLD_START_DEADLINE_MS (slow master answers) folds nothing: 500, retried', async () => {
+    const db = reKeyDb();
+    let t = 0;
+    const lines: string[] = [];
+    // the second clock read (just before the transaction) is 6 s after the first: the archived check
+    // + the chain walk + the lock waits took longer than the deadline
+    const a = await handleMasterMergeFold(fakeDeps({ pool: db.pool, clock: () => (t += 6000), log: (l) => lines.push(l) }), h, body);
+    expect(FOLD_START_DEADLINE_MS).toBeLessThan(8000); // the master's own timeout (onlineMergeFold TIMEOUT_MS)
+    expect(a).toEqual({ status: 500, body: { success: false, error: 'fold_failed' } });
+    expect(db.connects()).toBe(0);
+    expect(db.writes()).toEqual([]);
+    expect(lines.some((l) => l.includes('"reason":"start_deadline"'))).toBe(true);
+    // in time: folds
+    const b = await handleMasterMergeFold(fakeDeps({ pool: db.pool, clock: () => 0 }), h, body);
+    expect(b).toMatchObject({ status: 200, body: { status: 'folded' } });
+  });
+
+  it('a post-COMMIT failure is logged, never turned into an error answer or an unhandled rejection', async () => {
+    const db = reKeyDb();
+    const lines: string[] = [];
+    const a = await handleMasterMergeFold(fakeDeps({ pool: db.pool, log: (l) => lines.push(l), afterFold: async () => { throw new Error('rehydrate down'); } }), h, body);
+    expect(a.status).toBe(200);
+    await new Promise((r) => setImmediate(r));
+    expect(lines.some((l) => l.includes('"event":"fold_after_failed"'))).toBe(true);
   });
 });
 
@@ -529,16 +938,54 @@ describeDb('the fold on Postgres (PGlite)', () => {
     expect(a).toEqual({ status: 400, body: { success: false, error: 'bad_request' } });
   });
 
+  /** The sign-in's fold-follow check, answering from the same `archived` map as the fold. */
+  const foldFollow = (): FoldFollowConfig => ({ isArchived: (m: string) => deps().askArchived(m) });
+
   it('findLocalUserByMasterId(keeper) after a fold finds the keeper row; the loser id follows the fold to it', async () => {
     const { keeperId } = await seedPair();
     await fold(body1);
-    expect(Number((await findLocalUserByMasterId(pool, K)).id)).toBe(keeperId);
+    expect(Number((await findLocalUserByMasterId(pool, K, { foldFollow: foldFollow() })).id)).toBe(keeperId);
     const before = identityResolverStats.foldFollowed;
-    const viaLoser = await findLocalUserByMasterId(pool, L);
+    const viaLoser = await findLocalUserByMasterId(pool, L, { foldFollow: foldFollow() });
     expect(Number(viaLoser.id)).toBe(keeperId);
     expect(viaLoser.foldedFromMasterUserId).toBe(L);
     expect(Object.keys(viaLoser)).not.toContain('foldedFromMasterUserId');
     expect(identityResolverStats.foldFollowed).toBe(before + 1);
+  });
+
+  it('refix P1: a loser the master RESTORED after the fold no longer resolves to the keeper row, and a fold INTO him targets him', async () => {
+    const { keeperId } = await seedPair();
+    await fold(body1);
+    archived[L] = false; // e.g. Users-page Unarchive, or Undo of a merge from before the build
+    expect(await findLocalUserByMasterId(pool, L, { foldFollow: foldFollow() })).toBeNull();
+    const xId = await insertUser({ username: `m:${X}`, chips: 333, stats: JSON.stringify({ masterUserId: X }) });
+    const a = await fold({ mergeId: MERGE2, loserMasterId: X, keeperMasterId: L, mergedAt: '2026-11-15T10:00:00Z' });
+    expect(a.body).toMatchObject({ status: 'folded', rekeyed: true, targetMasterId: L, keeperLocalId: xId });
+    expect(Number((await user(keeperId)).chips)).toBe(1_251_000); // the keeper row got nothing of X
+    expect(Number((await findLocalUserByMasterId(pool, L, { foldFollow: foldFollow() })).id)).toBe(xId);
+  });
+
+  it("refix P3: a keeper merged away WHILE a fold into him waited for its locks - refused (retried), then lands on the new keeper", async () => {
+    const jId = await insertUser({ username: `m:${J}`, chips: 10, stats: JSON.stringify({ masterUserId: J }) });
+    const kId = await insertUser({ username: `m:${K}`, chips: 20, stats: JSON.stringify({ masterUserId: K }) });
+    const lId = await insertUser({ username: `m:${L}`, chips: 30, stats: JSON.stringify({ masterUserId: L }) });
+    let otherFoldRan = false;
+    // Fold A (L -> K) resolves its target (K has a row), then - before it gets its locks - fold B (K -> J) commits.
+    const racingLock = async <T,>(id: string, fn: () => Promise<T>): Promise<T> => {
+      if (!otherFoldRan) {
+        otherFoldRan = true;
+        const b = await fold({ mergeId: 'audit:7', loserMasterId: K, keeperMasterId: J, mergedAt: '2026-11-14T11:00:00Z' });
+        expect(b.body).toMatchObject({ status: 'folded', keeperLocalId: jId });
+      }
+      return withMasterLock(id, fn);
+    };
+    const a1 = await fold(body1, { lock: racingLock });
+    expect(a1).toEqual({ status: 500, body: { success: false, error: 'fold_failed' } });
+    expect(JSON.parse((await user(lId)).stats).masterUserId).toBe(L); // not re-keyed to the archived K
+    const a2 = await fold(body1); // the master's retry
+    expect(a2.body).toMatchObject({ status: 'folded', targetMasterId: J, keeperLocalId: jId, chipsMoved: 30 });
+    expect(Number((await user(jId)).chips)).toBe(60);
+    expect(JSON.parse((await user(kId)).stats).mergedInto).toBe(jId);
   });
 
   it('a credit that still lands on the loser tombstone goes to the keeper (redirect trigger)', async () => {

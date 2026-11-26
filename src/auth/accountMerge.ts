@@ -404,24 +404,66 @@ export function masterRowSql(param: string): string {
                 THEN ((users.stats::text)::jsonb ? 'mergedInto') END, false)`;
 }
 
-export const identityResolverStats = { lookups: 0, found: 0, splitSeen: 0, errors: 0, retried: 0, failed: 0, lockWaits: 0, foldFollowed: 0 };
+export const identityResolverStats = {
+  lookups: 0, found: 0, splitSeen: 0, errors: 0, retried: 0, failed: 0, lockWaits: 0, foldFollowed: 0,
+  /** Refix 2026-11-14: a folded record NOT followed because the merged-away account is active again. */
+  foldStale: 0,
+  /** Refix 2026-11-14: a folded record the master could not confirm (sign-in refused, retryable). */
+  foldUnverified: 0,
+};
+
+/** The master's answer about one account: true / false = it said so; null = could not tell. */
+export interface FoldFollowArchivedAnswer { archived: boolean | null; reason: string }
+
+/**
+ * Refix 2026-11-14 (review P1, lane online-fold) - how a sign-in lookup confirms
+ * a folded master merge before it follows it. Set ONCE at boot by index.ts
+ * (`isArchived` = masterMergeFold.fetchMasterArchived: GET /users/:id/me with
+ * X-Auth-Server-Key). Unset = every follow is refused (fails closed).
+ */
+export interface FoldFollowConfig {
+  isArchived: (masterUserId: string) => Promise<FoldFollowArchivedAnswer>;
+  /** A folded record whose merged-away account is ACTIVE again on the master (ids only). */
+  onStale?: (info: { masterUserId: string; activeMasterUserId: string; keeperMasterUserId: string; localUserId: number }) => void;
+}
+
+let foldFollowConfig: FoldFollowConfig | null = null;
+
+/** index.ts calls this once at boot; tests set / clear it. */
+export function configureFoldFollow(cfg: FoldFollowConfig | null): void {
+  foldFollowConfig = cfg;
+}
 
 /**
  * 2026-11-14 (duplicate accounts build, lane online-fold; L3-6 / L5-4) - a
  * master account with NO live row of its own that a master merge FOLDED into
  * another one (auth/masterMergeFold.ts) resolves to the keeper's row, so a
  * sign-in by the merged-away account never creates a fresh 50,000-chip row (two
- * rows for one person again). Only status 'folded' is followed: the master
- * refuses to undo a merge whose fold is done, so such a record never goes stale
- * (a 'nothing_to_fold' merge can be undone, so it is never followed). Bounded,
- * cycle-safe. The table is missing until the first boot that creates it: 42P01
- * = nothing to follow. Any other error is THROWN to the caller's retry (a DB
- * error is never "no row"). The returned row carries a NON-enumerable
- * `foldedFromMasterUserId` (the id that was looked up).
+ * rows for one person again). Only status 'folded' is followed (a
+ * 'nothing_to_fold' merge moved nothing). Bounded, cycle-safe. The table is
+ * missing until the first boot that creates it: 42P01 = nothing to follow. Any
+ * other error is THROWN to the caller's retry (a DB error is never "no row").
+ * The returned row carries a NON-enumerable `foldedFromMasterUserId` (the id
+ * that was looked up).
+ *
+ * Refix 2026-11-14 (review P1): a folded record CAN go stale. The master brings
+ * a merged-away account back without asking this server: Undo of a merge from
+ * before the build (no merge log, so no fold check), the Users-page Unarchive,
+ * and an Undo after a fold whose master call timed out (recorded 'failed' there
+ * although it committed here). Following the record then put TWO active people
+ * on one row (the restored one played the keeper's chips, and an admin claim
+ * granted is_admin on it). So before a followed row is returned, the master must
+ * report EVERY merged-away account on the way still archived (one call per hop;
+ * only for an id with no row of its own and a folded record, never on a normal
+ * sign-in): archived -> follow; active again -> null (the restored account gets
+ * its own new row; `master_fold_stale` logged + onStale, so an admin can split
+ * the chips by hand); could not tell -> FoldFollowUnverifiedError (the sign-in
+ * is refused, retryable; never a guess either way).
  */
-async function followFoldedMaster(pool: Pool, masterUserId: string): Promise<any | null> {
+async function followFoldedMaster(pool: Pool, masterUserId: string, cfg: FoldFollowConfig | null): Promise<any | null> {
   let cur = masterUserId;
   const seen = new Set<string>([cur]);
+  const via: string[] = [];
   for (let hop = 0; hop < MAX_FOLD_FOLLOW; hop++) {
     let next: string | null = null;
     try {
@@ -437,9 +479,28 @@ async function followFoldedMaster(pool: Pool, masterUserId: string): Promise<any
     }
     if (!next || seen.has(next)) return null;
     seen.add(next);
+    via.push(cur);
     const { rows } = await pool.query(`SELECT * FROM users WHERE ${masterRowSql('$1')} LIMIT 10`, [next]);
     if (rows.length) {
       const row = rows.length > 1 ? pickSurvivor(rows) : rows[0];
+      for (const merged of via) {
+        let a: FoldFollowArchivedAnswer;
+        try {
+          a = cfg ? await cfg.isArchived(merged) : { archived: null, reason: 'not_configured' };
+        } catch {
+          a = { archived: null, reason: 'check_threw' };
+        }
+        if (a.archived === true) continue;
+        if (a.archived === false) {
+          identityResolverStats.foldStale++;
+          const info = { masterUserId, activeMasterUserId: merged, keeperMasterUserId: next, localUserId: Number(row.id) };
+          console.warn(`[identity] ${JSON.stringify({ event: 'master_fold_stale', ...info })}`);
+          try { cfg?.onStale?.(info); } catch { /* never blocks a sign-in */ }
+          return null;
+        }
+        identityResolverStats.foldUnverified++;
+        throw new FoldFollowUnverifiedError(`folded master merge of ${merged} not confirmed (${a.reason})`);
+      }
       Object.defineProperty(row, 'foldedFromMasterUserId', { value: masterUserId, enumerable: false });
       identityResolverStats.foldFollowed++;
       console.warn(`[identity] ${JSON.stringify({ event: 'master_fold_followed', masterUserId, keeperMasterUserId: next, localUserId: row.id })}`);
@@ -453,6 +514,15 @@ async function followFoldedMaster(pool: Pool, masterUserId: string): Promise<any
 /** Thrown when the master lookup could not be answered (DB error after retries). */
 export class MasterLookupError extends Error {
   constructor(message: string) { super(message); this.name = 'MasterLookupError'; }
+}
+
+/**
+ * Refix 2026-11-14 (review P1): a folded master merge the master could not
+ * confirm (unreachable, timeout, no `archived` field, or no check configured).
+ * The sign-in is refused at once (no DB retry: the database answered), retryable.
+ */
+export class FoldFollowUnverifiedError extends MasterLookupError {
+  constructor(message: string) { super(message); this.name = 'FoldFollowUnverifiedError'; }
 }
 
 const LOOKUP_RETRY_DELAYS_MS = [250, 750];
@@ -470,9 +540,13 @@ const LOOKUP_RETRY_DELAYS_MS = [250, 750];
  * A transient error is retried; if it persists this THROWS MasterLookupError
  * and the caller fails the sign-in (retryable) — it never inserts.
  */
-export async function findLocalUserByMasterId(pool: Pool, masterUserId: string): Promise<any | null> {
+export async function findLocalUserByMasterId(
+  pool: Pool, masterUserId: string,
+  opts: { foldFollow?: FoldFollowConfig | null } = {},
+): Promise<any | null> {
   if (!masterUserId) return null;
   identityResolverStats.lookups++;
+  const foldCfg = opts.foldFollow !== undefined ? opts.foldFollow : foldFollowConfig;
   let lastErr: unknown = null;
   for (let attempt = 0; attempt <= LOOKUP_RETRY_DELAYS_MS.length; attempt++) {
     if (attempt > 0) {
@@ -481,8 +555,9 @@ export async function findLocalUserByMasterId(pool: Pool, masterUserId: string):
     }
     try {
       const { rows } = await pool.query(`SELECT * FROM users WHERE ${masterRowSql('$1')} LIMIT 10`, [String(masterUserId)]);
-      // 2026-11-14 (lane online-fold) - no own row: a folded master merge leads to the keeper's.
-      if (!rows.length) return await followFoldedMaster(pool, String(masterUserId));
+      // 2026-11-14 (lane online-fold) - no own row: a folded master merge leads to the keeper's
+      // (refix: only while the master still reports the merged-away account archived).
+      if (!rows.length) return await followFoldedMaster(pool, String(masterUserId), foldCfg);
       identityResolverStats.found++;
       if (rows.length > 1) {
         identityResolverStats.splitSeen++;
@@ -491,6 +566,12 @@ export async function findLocalUserByMasterId(pool: Pool, masterUserId: string):
       }
       return rows[0];
     } catch (e: any) {
+      if (e instanceof FoldFollowUnverifiedError) {
+        // The database answered; the master did not. Refuse now (retryable), no DB retry.
+        identityResolverStats.failed++;
+        console.error(`[identity] master lookup refused (sign-in refused, never inserts): ${String(e.message).slice(0, 160)}`);
+        throw e;
+      }
       identityResolverStats.errors++;
       lastErr = e;
     }

@@ -91,6 +91,8 @@ import {
   withMasterLock, identityStampPatch, MasterLookupError,
   identityGateState, identityGateStats, identityResolverStats, bootAccountOps,
   MERGE_START_DELAY_MS, waitForPreviousInstanceGone,
+  // 2026-11-14 refix (review P1): a sign-in follows a folded master merge only while the master still reports it archived.
+  configureFoldFollow,
 } from './auth/accountMerge';
 // 2026-11-14 (duplicate accounts build, L3-6 / L5-4) - .online follows MASTER merges:
 // POST /api/internal/master-merge folds the merged-away master's local row into the keeper's.
@@ -743,7 +745,10 @@ async function upsertOidcLocalUserLocked(args: OidcUpsertArgs): Promise<LocalUse
   }
   if (byMaster) {
     try {
-      if (isAdmin && !byMaster.is_admin) {
+      // 2026-11-14 refix (lane online-fold, open issue 1): a row reached by FOLLOWING a folded
+      // master merge (findLocalUserByMasterId sets the non-enumerable foldedFromMasterUserId) is
+      // the KEEPER's - the signer is a merged-away account, so his admin claim grants nothing there.
+      if (isAdmin && !byMaster.is_admin && !byMaster.foldedFromMasterUserId) {
         await getPool().query('UPDATE users SET is_admin = TRUE WHERE id = $1', [byMaster.id]);
         byMaster.is_admin = true;
       }
@@ -1306,7 +1311,9 @@ const DURABLE_AUDIT_ACTIONS = new Set([
   'ACCOUNT_MERGE', 'GOODWILL_CHIP_GRANT', 'ACHIEVEMENT_BACKFILL',
   // 2026-11-14 (duplicate accounts build, L3-6 / L5-4) - a MASTER merge folded into
   // the local rows (POST /api/internal/master-merge): chip + identity mutation, rare.
-  'MASTER_MERGE_FOLD',
+  // MASTER_MERGE_FOLD_STALE (refix): a sign-in by a merged-away account the master
+  // restored after its fold - his old progress sits on the keeper's row (split by hand).
+  'MASTER_MERGE_FOLD', 'MASTER_MERGE_FOLD_STALE',
   // 2026-10-11 (.online R2, item 1) — one row per shutdown / crash flush: what it
   // cashed out and refunded (each credit's own durable row is in prize_payouts).
   'SHUTDOWN_FLUSH',
@@ -32857,10 +32864,15 @@ app.post('/api/tournament/simulate', (req, res) => {
 /**
  * Why a master-merge fold must wait (409 player_seated; the master retries every 15 min): either
  * account holds a seat (a live session's main or extra seat, a cash seat stamped user_<id>, a
- * reserved seat, a seat leaving after the hand) or is registered / alive in a tournament or a
- * qualifier. A seat's stack is the
- * account's money in play: folding under it would leave its cash-out to a tombstone (the redirect
- * trigger would still move it on, but the contract is to wait). Never awaits, never throws.
+ * reserved seat, a seat leaving after the hand) or is ALIVE in a RUNNING tournament (a qualifier's
+ * entrants are in its running tournament by master id; a qualifier being seated right now counts
+ * too). A seat's stack is the account's money in play: folding under it would leave its cash-out
+ * to a tombstone (the redirect trigger would still move it on, but the contract is to wait).
+ * Refix 2026-11-14 (review P2, deviation D7 withdrawn): exactly the contract's states. A
+ * registration alone (a Sit & Go that may never fill, the 3 h before a qualifier) and an entrant
+ * already eliminated no longer make the fold wait: the master gives up after 10 attempts, so
+ * waiting there stranded the loser's progress; a refund / prize credited to a retired row is moved
+ * to the keeper by the redirect trigger. Never awaits, never throws.
  */
 function localAccountsBusyForFold(localIds: number[], masterIds: string[]): string | null {
   const ids = new Set(localIds.filter((n) => Number.isInteger(n) && n > 0));
@@ -32884,18 +32896,16 @@ function localAccountsBusyForFold(localIds: number[], masterIds: string[]): stri
       if (seat && seat.state === 'occupied' && !seat.isAI && stamps.has(String(seat.playerId))) return 'seated';
     }
   }
-  for (const status of ['registering', 'running'] as const) {
-    for (const tid of tournamentManager.tournamentIdsWithStatus(status)) {
-      const t = tournamentManager.getTournament(tid);
-      if (!t) continue;
-      for (const p of t.players) {
-        if (status === 'running' && p.eliminated) continue;
-        if ((p.userId !== undefined && ids.has(p.userId)) || (p.masterUserId && masters.has(String(p.masterUserId)))) return 'tournament';
-      }
+  for (const tid of tournamentManager.tournamentIdsWithStatus('running')) {
+    const t = tournamentManager.getTournament(tid);
+    if (!t) continue;
+    for (const p of t.players) {
+      if (p.eliminated) continue;
+      if ((p.userId !== undefined && ids.has(p.userId)) || (p.masterUserId && masters.has(String(p.masterUserId)))) return 'tournament';
     }
   }
   for (const qt of qualifierTournaments.values()) {
-    if (qt.status === 'finished') continue;
+    if (qt.status !== 'starting') continue;
     for (const r of qt.players) {
       if ((r.localUserId !== undefined && ids.has(r.localUserId)) || (r.masterPlayerId && masters.has(String(r.masterPlayerId)))) return 'tournament';
     }
@@ -32945,6 +32955,20 @@ const masterMergeFoldDeps: MasterMergeFoldDeps = {
 app.post(MASTER_MERGE_FOLD_ROUTE, async (req, res) => {
   const out = await handleMasterMergeFold(masterMergeFoldDeps, (req.headers || {}) as Record<string, unknown>, req.body);
   res.status(out.status).json(out.body);
+});
+// 2026-11-14 refix (review P1) - a sign-in by a master id with no row of its own follows a
+// FOLDED master merge to the keeper's row only while the master still reports every merged-away
+// account on the way archived (accountMerge.followFoldedMaster). The master can bring one back
+// without asking this server (Undo of a merge from before the build, the Users-page Unarchive, an
+// Undo after a timed-out fold call): that account then gets a row of its own, never the keeper's.
+// One /me call per hop, only on that rare path; could not ask = the sign-in is refused (retryable).
+configureFoldFollow({
+  isArchived: (masterId: string) => fetchMasterArchived(masterId, {
+    baseUrl: process.env.MASTER_API_URL || 'https://poker-prod-api-azeg4kcklq-uc.a.run.app/poker-api',
+    bypassKey: process.env.AUTH_SERVER_BYPASS_KEY || '',
+    timeoutMs: 3000,
+  }),
+  onStale: (info) => auditLog('SYSTEM', 'MASTER_MERGE_FOLD_STALE', info),
 });
 
 // ========== Initialize Auth Database ==========

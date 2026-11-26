@@ -2686,3 +2686,10 @@ fold_carried_local_ban
 master_fold_followed
 foldFollowed
 healthSection('masterMergeFold'
+# 2026-11-14 refix (review P1 / P3): a folded record is followed only while the master reports the merged-away
+# account archived (a restored one gets its own row: master_fold_stale, durable MASTER_MERGE_FOLD_STALE); a fold
+# whose keeper was merged away meanwhile refuses (keeper_chain_moved, retried).
+master_fold_stale
+'MASTER_MERGE_FOLD_STALE'
+keeper_chain_moved
+foldUnverified
