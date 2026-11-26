@@ -83,7 +83,10 @@ import {
 // 2026-10-11 (AUTH-1 / AUTH-11) — a master with no local row: a new `m:<sub>`
 // row, or an unowned row only with an attested phone (never by a name).
 import { createOrAdoptMasterRow, masterRowStats } from './auth/masterRow';
-import { accountDisplayName } from './auth/displayName';
+import { accountDisplayName, publicNameFromFullName, websiteNameFromMe } from './auth/displayName';
+// 2026-11-26 (players/profiles build, PRIV-4 / ON-7, owner DEC-2 (a)) - the website name follow and
+// the one-time backfill of the full names stored by the OIDC door (contract names C-16 / C-18).
+import { createNameSync, applyDisplayNameIfUnchanged, runNameBackfill, nameBackfillMode, nameBackfillStats } from './auth/onlineNames';
 // 2026-10-11 (R1 contract #3; AUTH-10) — seat avatars are allowlisted (no photo, hex colors).
 import { sanitizeSeatAvatar } from './seatProfile';
 import {
@@ -728,6 +731,11 @@ async function upsertOidcLocalUser(args: OidcUpsertArgs): Promise<LocalUserUpser
 
 async function upsertOidcLocalUserLocked(args: OidcUpsertArgs): Promise<LocalUserUpsertOk | LocalUserUpsertErr> {
   const { displayName, sub, masterDisplayName, masterPhone, isAdmin, via } = args;
+  // 2026-11-26 (PRIV-4, owner DEC-2 (a)) - the sign-in's name is the auth-server `username`
+  // claim = the FULL legal name ("John Smith"); it was stored whole and shown at every table.
+  // A row's name is now the PUBLIC form "First L." (never "First ."; null when nothing
+  // valid). The sign-in sync (auth/onlineNames.ts) then follows the website's own public name.
+  const publicName = publicNameFromFullName(displayName, null);
   // 2026-08-17 P3 — field semantics. `masterUsername` is the master API's unique
   // SLUG and this path never receives it (auth-server's `username` claim is a
   // display name), so it is NOT written here. `masterPhone` is written only when
@@ -759,10 +767,11 @@ async function upsertOidcLocalUserLocked(args: OidcUpsertArgs): Promise<LocalUse
         await getPool().query('UPDATE users SET is_admin = TRUE WHERE id = $1', [byMaster.id]);
         byMaster.is_admin = true;
       }
-      if (!byMaster.display_name && displayName) {
-        const safeName = accountDisplayName(displayName);
-        await getPool().query('UPDATE users SET display_name = $2 WHERE id = $1 AND display_name IS NULL', [byMaster.id, safeName]);
-        byMaster.display_name = safeName;
+      if (!byMaster.display_name && publicName && !byMaster.foldedFromMasterUserId) {
+        // 2026-11-26 (PRIV-4): the public name, stamped as the website's (compare-and-set).
+        if (await applyDisplayNameIfUnchanged(getPool(), byMaster.id, null, publicName, { displayNameSource: 'website', websiteName: publicName })) {
+          byMaster.display_name = publicName;
+        }
       }
       // Atomic merge of ONLY the changed identity keys (mergeUserStats locks the
       // row) — never a whole-stats rewrite from this earlier read.
@@ -788,7 +797,8 @@ async function upsertOidcLocalUserLocked(args: OidcUpsertArgs): Promise<LocalUse
   // `m:<sub>` (no ~90ms bcrypt any more — the row gets an unusable hash).
   const created = await createOrAdoptMasterRow({ pool: getPool() }, {
     masterUserId: String(sub),
-    displayName,
+    displayName: publicName,
+    ...(publicName ? { newRowStats: { displayNameSource: 'website', websiteName: publicName } } : {}),
     stamp: {
       ...(masterDisplayName ? { masterDisplayName } : {}),
       ...(masterPhone ? { masterPhone } : {}),
@@ -1328,6 +1338,8 @@ const DURABLE_AUDIT_ACTIONS = new Set([
   // 2026-11-26 (ON-3, DEC-8 (a)) - a .online row whose website account was DELETED is
   // anonymised once (kept for audit): an identity mutation, rare.
   'ONLINE_ACCOUNT_ANONYMISED',
+  // 2026-11-26 (PRIV-4, DEC-2 (a)) - the one-time shortening of stored full names (counts only).
+  'ONLINE_NAME_BACKFILL',
   // 2026-10-11 (.online R2, item 1) — one row per shutdown / crash flush: what it
   // cashed out and refunded (each credit's own durable row is in prize_payouts).
   'SHUTDOWN_FLUSH',
@@ -3274,6 +3286,13 @@ app.get('/api/health', async (_req, res) => {
         statsColumnType: _statsColumnType,
         stampDurable: statsStampDurable(_statsColumnType),   // R3 (AUTH-P3-2) — TEXT is durable too
         masterRows: { ...masterRowStats, adoptionRefused: { ...masterRowStats.adoptionRefused } },
+        // 2026-11-26 (PRIV-4 / ON-7) - the website name follow (counts only) and the one-time
+        // backfill of stored full names (ONLINE_NAME_BACKFILL dry-run / apply / undo).
+        nameSync: healthSection('identityGuard.nameSync', () => ({
+          ...onlineNameSync.stats(),
+          followWebsite: process.env.ONLINE_NAME_FOLLOW_WEBSITE !== '0',
+        })),
+        nameBackfill: healthSection('identityGuard.nameBackfill', () => ({ ...nameBackfillStats, skipped: { ...nameBackfillStats.skipped } })),
       },
       // 2026-10-11 (R1 contract #6) — crash safety. Counts only. A climbing
       // socketListeners.handlerErrors / process.unhandledRejections is a bug to
@@ -8895,10 +8914,32 @@ function syncOnlineAdminMirror(auth: { userId: number; masterUserId?: string | n
   if (!auth || !auth.masterUserId) return;
   onlineAdmin.decide(auth).catch(() => undefined);
 }
+// ===== .online names follow the website (2026-11-26, PRIV-4 / ON-7, owner DEC-2 (a)) =====
+// A linked account shows the WEBSITE's public name until the player (setDisplayName -> source
+// 'player') or staff picks a .online name; the sign-in sync below applies a website rename.
+// Kill switch ONLINE_NAME_FOLLOW_WEBSITE=0. Health identityGuard.nameSync. auth/onlineNames.ts.
+const onlineNameSync = createNameSync({
+  fetchMe: (m) => fetchMasterMe(m),
+  readRow: async (userId) => {
+    const { rows } = await getPool().query('SELECT id, display_name, stats::text AS stats, banned FROM users WHERE id = $1', [userId]);
+    return rows[0] ? { id: Number(rows[0].id), display_name: rows[0].display_name ?? null, stats: rows[0].stats, banned: rows[0].banned === true } : null;
+  },
+  applyName: (userId, oldName, newName, patch) => applyDisplayNameIfUnchanged(getPool(), userId, oldName, newName, patch),
+  patchStats: (userId, patch) => mergeUserStats(userId, patch),
+  followEnabled: () => process.env.ONLINE_NAME_FOLLOW_WEBSITE !== '0',
+  onRenamed: (userId, displayName) => {
+    for (const [sid, a] of authSessions) {
+      if (!a || a.userId !== userId) continue;
+      a.displayName = displayName;
+      try { io.to(sid).emit('profileNameUpdated', { displayName, source: 'website' }); } catch (_) { /* gone */ }
+    }
+  },
+});
 /**
  * 2026-11-26 (players/profiles build) - what every sign-in that carries a master id does
  * AFTER its loginResult, in the background (never blocks, never fails a sign-in): the
- * is_admin mirror (ON-2). `seedMe` = the /me record the sign-in already fetched
+ * is_admin mirror (ON-2) and the website name follow (PRIV-4 / ON-7). `seedMe` = the /me
+ * record the sign-in already fetched
  * (authWithTicket / the waitlist link), so the shared cache asks the master once.
  */
 function afterSignInIdentitySync(socket: Socket, via: string, seedMe?: unknown): void {
@@ -8907,6 +8948,8 @@ function afterSignInIdentitySync(socket: Socket, via: string, seedMe?: unknown):
     if (!auth || !auth.masterUserId) return;
     if (seedMe) masterMe.seed(String(auth.masterUserId), seedMe);
     syncOnlineAdminMirror(auth);
+    // 2026-11-26 (PRIV-4 / ON-7): the website name follow (never blocks; own row only).
+    onlineNameSync.sync(auth.userId, String(auth.masterUserId)).catch(() => undefined);
   } catch (e: any) {
     console.warn(`[identity-sync] ${via} skipped: ${String(e?.message || e).slice(0, 120)}`);
   }
@@ -20890,9 +20933,10 @@ Give feedback in this JSON format:
         // master API returned to the original session (and player web's
         // bridge handoff uses the same username slug).
         const phone = masterUser.phoneNumber || masterUser.phone_number || masterUser.username;
-        const displayName = masterUser.firstName
-          ? `${masterUser.firstName} ${(masterUser.lastName || '')[0] || ''}.`.trim()
-          : masterUser.username || phone;
+        // 2026-11-26 (PRIV-4 / ON-7, owner DEC-2 (a)) - the website's public name (its display
+        // name when valid, else "First L." Title-Cased) - never "First ." with no last name,
+        // never the slug or the phone; null = no valid name.
+        const displayName = websiteNameFromMe(masterUser);
         if (!phone) {
           // Final defense: if BOTH phone and username are missing, the
           // public-safe shape must have changed shape on us. Surface a
@@ -20956,11 +21000,12 @@ Give feedback in this JSON format:
                   localUser.stats = { ...parseStatsColumn(localUser.stats), ...patch };
                 } catch { /* non-fatal */ }
               }
-              if (!localUser.display_name && displayName) {
+              if (!localUser.display_name && displayName && !localUser.foldedFromMasterUserId) {
                 try {
-                  const safeName = accountDisplayName(displayName);
-                  await getPool().query('UPDATE users SET display_name = COALESCE(display_name, $2) WHERE id = $1', [localUser.id, safeName]);
-                  localUser.display_name = safeName;
+                  // 2026-11-26 (PRIV-4): the website name, stamped as the website's (compare-and-set).
+                  if (await applyDisplayNameIfUnchanged(getPool(), localUser.id, null, displayName, { displayNameSource: 'website', websiteName: displayName })) {
+                    localUser.display_name = displayName;
+                  }
                 } catch { /* non-fatal */ }
               }
             }
@@ -20984,6 +21029,7 @@ Give feedback in this JSON format:
             const made = await createOrAdoptMasterRow({ pool: getPool() }, {
               masterUserId: String(remoteUserId),
               displayName,
+              ...(displayName ? { newRowStats: { displayNameSource: 'website', websiteName: displayName } } : {}),
               stamp: {
                 masterUsername: masterUser.username,
                 ...(attestedPhone ? { masterPhone: String(attestedPhone) } : {}),
@@ -21581,15 +21627,16 @@ Give feedback in this JSON format:
                   const meJson: any = await meRes.json();
                   const masterUser = meJson?.data || meJson || {};
                   const attestedPhone = masterUser.phoneNumber || masterUser.phone_number || null;
-                  const wlDisplayName = masterUser.firstName
-                    ? `${masterUser.firstName} ${(masterUser.lastName || '')[0] || ''}.`.trim()
-                    : String(masterUser.username || '');
+                  // 2026-11-26 (PRIV-4 / ON-7): the website's public name (never "First .", never the slug).
+                  const wlDisplayName = websiteNameFromMe(masterUser);
+                  masterMe.seed(String(remoteUserId), masterUser);
                   await withMasterLock(String(remoteUserId), async () => {
                     wlRow = await findLocalUserByMasterId(getPool(), String(remoteUserId));
                     if (wlRow) return;
                     const made = await createOrAdoptMasterRow({ pool: getPool() }, {
                       masterUserId: String(remoteUserId),
                       displayName: wlDisplayName,
+                      ...(wlDisplayName ? { newRowStats: { displayNameSource: 'website', websiteName: wlDisplayName } } : {}),
                       stamp: {
                         ...(masterUser.username ? { masterUsername: String(masterUser.username) } : {}),
                         ...(attestedPhone ? { masterPhone: String(attestedPhone) } : {}),
@@ -33156,6 +33203,20 @@ initDB().then(async () => {
     }
   } catch (e: any) {
     console.error('[master-status] boot setup failed (lists keep the old rule):', e?.message || e);
+  }
+  // 2026-11-26 (PRIV-4, owner DEC-2 (a): shortening the ~168 stored full names is approved) - the
+  // one-time name backfill, OFF unless ONLINE_NAME_BACKFILL is set: 'dry-run' (counts only, no row
+  // changed) -> owner reads the [name-backfill] line / health -> 'apply' (once; compare-and-set per
+  // row, undo record kept) -> unset. 90 s after boot (Railway overlaps the old container ~7 s).
+  {
+    const backfillMode = nameBackfillMode();
+    nameBackfillStats.mode = backfillMode;
+    if (backfillMode !== 'off') {
+      const t = setTimeout(() => {
+        runNameBackfill(getPool(), backfillMode, (actor, action, details) => auditLog(actor, action, details)).catch(() => undefined);
+      }, 90_000);
+      if (typeof t.unref === 'function') t.unref();
+    }
   }
 
   // 2026-10-24 (owner) — one-time refund of the all-in insurance clawbacks

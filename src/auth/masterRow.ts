@@ -101,8 +101,18 @@ export interface MasterRowDeps {
 
 export interface MasterRowArgs {
   masterUserId: string;
-  /** The sign-in's name for this person (claim / ticket); stored whitelist-safe. */
-  displayName: string;
+  /**
+   * The sign-in's name for this person; stored whitelist-safe. 2026-11-26 (PRIV-4, DEC-2):
+   * every caller passes the PUBLIC name ("First L." or the website display name), never the
+   * full legal name; null = no valid name (accountDisplayName's fallback applies, as before).
+   */
+  displayName: string | null;
+  /**
+   * 2026-11-26 (PRIV-4 / ON-7, contract names C-16): stats keys stamped on a NEW row only
+   * (displayNameSource 'website' + websiteName). An ADOPTED row keeps its own name, so it
+   * never gets them.
+   */
+  newRowStats?: Record<string, string>;
   /** Descriptive identity keys to stamp next to masterUserId (see MasterIdentityStamp). */
   stamp?: { masterUsername?: string; masterDisplayName?: string; masterPhone?: string };
   /** A phone number the MASTER side attested for this account — the only adoption proof. */
@@ -188,7 +198,7 @@ export async function createOrAdoptMasterRow(deps: MasterRowDeps, args: MasterRo
       const adopted = await adoptByVerifiedPhone(deps, { ...args, masterUserId: masterId }, phone, log);
       if (adopted) return { ok: true, user: adopted, how: 'adopted_phone' };
     }
-    const stats = JSON.stringify(stampOf({ ...args, masterUserId: masterId }));
+    const stats = JSON.stringify({ ...(args.newRowStats || {}), ...stampOf({ ...args, masterUserId: masterId }) });
     const displayName = accountDisplayName(args.displayName);
     for (let attempt = 0; attempt < 3; attempt++) {
       const username = attempt === 0

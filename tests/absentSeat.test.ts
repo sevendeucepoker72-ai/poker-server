@@ -341,6 +341,8 @@ function world(opts: WorldOpts = {}) {
     }),
     emitPlayRefusal: (s: any, r: any) => s.emit('error', { message: r.message, code: r.code }),
     hydrateAndPushProgress: async () => {},
+    // 2026-11-26 (ON-2 / PRIV-4): the background identity sync after a sign-in (admin mirror + name follow).
+    afterSignInIdentitySync: () => {},
     // 2026-10-10 — trackLogin awaits the account-merge identity gate (open here).
     awaitIdentityGate: async () => {},
     validateOAuthToken: async (tok: string) => (tok === 'oidc-alice'

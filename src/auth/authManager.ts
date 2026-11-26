@@ -827,10 +827,36 @@ export async function setDisplayName(userId: number, name: string): Promise<{ su
   if (!/[A-Za-z0-9]/.test(trimmed)) {
     return { success: false, error: 'Name must contain at least one letter or number' };
   }
-  // Check if name is already taken by another user
-  const existing = await pool.query('SELECT id FROM users WHERE LOWER(display_name) = LOWER($1) AND id != $2', [trimmed, userId]);
+  // Check if name is already taken by another ACTIVE user (2026-11-26, players/profiles
+  // build ON-7, contract names C-16): a banned row, a merged-away tombstone ("mergedInto")
+  // and a carried-over guest row ("claimedBy") no longer reserve a name (134 names were
+  // blocked by such rows, incl. a re-case of a player's own name held by his own
+  // tombstone). Admin rows stay in the check (nobody takes an admin's name).
+  const existing = await pool.query(
+    `SELECT 1 FROM users WHERE LOWER(TRIM(display_name)) = LOWER($1) AND id <> $2
+        AND COALESCE(banned, FALSE) = FALSE
+        AND position('"mergedInto"' in COALESCE(stats::text, '')) = 0
+        AND position('"claimedBy"' in COALESCE(stats::text, '')) = 0
+      LIMIT 1`,
+    [trimmed, userId],
+  );
   if (existing.rows.length > 0) return { success: false, error: 'Name already taken' };
-  await pool.query('UPDATE users SET display_name = $1 WHERE id = $2', [trimmed, userId]);
+  // The name and its source (displayNameSource 'player': the website follow never
+  // overwrites a name the player chose) land in ONE locked write, so a concurrent
+  // website sync (auth/onlineNames.ts, compare-and-set) can never stamp over it.
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query('SELECT stats FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    const stats = { ...parseStatsColumn(rows[0]?.stats), displayNameSource: 'player' };
+    await client.query('UPDATE users SET display_name = $1, stats = $2 WHERE id = $3', [trimmed, JSON.stringify(stats), userId]);
+    await client.query('COMMIT');
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    throw e;
+  } finally {
+    client.release();
+  }
   return { success: true };
 }
 

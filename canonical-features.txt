@@ -2711,3 +2711,14 @@ ONLINE_ACCOUNT_ANONYMISED
 AND master_status IS NULL
 MASTER_STATUS_SWEEP_MS
 healthSection('masterAccountStatus'
+# 2026-11-26 (players/profiles build, PRIV-4 + ON-7; owner DEC-2 (a)) - a .online name is the PUBLIC name ("First L."
+# or the website display name; never the full surname, never "First ."), follows the website at sign-in unless the
+# player / staff chose it (displayNameSource), setDisplayName checks ACTIVE rows only; one-time backfill of stored
+# full names (ONLINE_NAME_BACKFILL dry-run / apply / undo). src/auth/onlineNames.ts. Hard rule 42.
+profileNameUpdated
+displayNameSource
+ONLINE_NAME_FOLLOW_WEBSITE
+ONLINE_NAME_BACKFILL
+online_public_names_2026_11
+[name-backfill]
+healthSection('identityGuard.nameSync'

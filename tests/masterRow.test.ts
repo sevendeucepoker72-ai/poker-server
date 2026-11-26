@@ -22,7 +22,8 @@ import { parseStatsColumn } from '../src/auth/loginIdentity';
 import {
   createOrAdoptMasterRow, adoptionRefusalReason, normalizePhoneKey, masterRowUsername, isGuestUsername, masterRowStats,
 } from '../src/auth/masterRow';
-import { accountDisplayName, toWhitelistDisplayName, isWhitelistDisplayName } from '../src/auth/displayName';
+import { accountDisplayName, toWhitelistDisplayName, isWhitelistDisplayName, publicNameFromFullName } from '../src/auth/displayName';
+import { applyDisplayNameIfUnchanged } from '../src/auth/onlineNames';
 import fs from 'fs';
 import path from 'path';
 
@@ -133,6 +134,8 @@ function realOidcUpsert(db: ReturnType<typeof fakeDb>) {
   const loaded = load(code, {
     getPool: () => db.pool,
     findLocalUserByMasterId, identityStampPatch, withMasterLock, parseStatsColumn, createOrAdoptMasterRow, accountDisplayName,
+    // 2026-11-26 (PRIV-4): the OIDC door stores the PUBLIC name ("First L."), compare-and-set.
+    publicNameFromFullName, applyDisplayNameIfUnchanged,
     mergeUserStats: async (id: number, patch: Record<string, unknown>) => {
       merges.push([id, patch]);
       const r = db.byId(id);
@@ -267,6 +270,13 @@ describe('AUTH-1 — a sign-in never binds or adopts a row because of a name (re
     const { signIn } = realOidcUpsert(db);
     const long = await signIn('long-name', 'Christopher Montgomery-Smithson');
     expect(long.user.display_name).toBe('Christopher M.');
+    // 2026-11-26 (PRIV-4, DEC-2 (a)): a short full name is NOT stored whole any more - "First L.",
+    // stamped as the website's name (the sign-in follow keeps it current; a player's pick wins).
+    const short = await signIn('short-name', 'John Smith');
+    expect(short.user.display_name).toBe('John S.');
+    expect(parseStatsColumn(short.user.stats)).toMatchObject({ masterUserId: 'short-name', displayNameSource: 'website', websiteName: 'John S.' });
+    const single = await signIn('single-name', 'john');
+    expect(single.user.display_name).toBe('John');
     const odd = await signIn('odd-name', '美琪 王');
     expect(odd.user.display_name).toBe('Player');
     const phoney = await signIn('phone-name', '7205551234');
