@@ -2671,3 +2671,18 @@ resultsKept: true
 function standingsPlaceOf(
 function evictionRankOf(
 function qualifierCardKey(
+# 2026-11-14 (duplicate accounts build, lane online-fold; L3-6 / L5-4) - .online follows MASTER merges:
+# POST /api/internal/master-merge (src/auth/masterMergeFold.ts) folds the merged-away master's local row into
+# the keeper's (or re-keys it), key X-Merge-Fold-Key = MASTER_MERGE_FOLD_KEY (fails closed), the loser must be
+# archived on the master, idempotent per mergeId (master_merge_folds), audited MASTER_MERGE_FOLD; the sign-in
+# resolver follows a folded record (foldFollowed) and never re-keys a row another master owns.
+'/api/internal/master-merge'
+'x-merge-fold-key'
+master_merge_folds
+'MASTER_MERGE_FOLD'
+loser_not_archived
+'player_seated'
+fold_carried_local_ban
+master_fold_followed
+foldFollowed
+healthSection('masterMergeFold'

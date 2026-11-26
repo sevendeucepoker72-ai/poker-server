@@ -92,6 +92,12 @@ import {
   identityGateState, identityGateStats, identityResolverStats, bootAccountOps,
   MERGE_START_DELAY_MS, waitForPreviousInstanceGone,
 } from './auth/accountMerge';
+// 2026-11-14 (duplicate accounts build, L3-6 / L5-4) - .online follows MASTER merges:
+// POST /api/internal/master-merge folds the merged-away master's local row into the keeper's.
+import {
+  handleMasterMergeFold, ensureMasterMergeFoldTable, fetchMasterArchived, masterMergeFoldStats,
+  MASTER_MERGE_FOLD_ROUTE, MIN_FOLD_KEY_LENGTH, type FoldResult, type MasterMergeFoldDeps,
+} from './auth/masterMergeFold';
 import {
   createPlayStatusClient, createAssertPlayable, resolveSessionMasterId, masterIdFromStats,
   resolveGuestPlayEnabled, guestRegisterRefusal, partitionSuspendedRegistrants,
@@ -1298,6 +1304,9 @@ const DURABLE_AUDIT_ACTIONS = new Set([
   // master account's split local rows into one, and the goodwill grant pays
   // 50,000 chips per person: both are chip + identity mutations.
   'ACCOUNT_MERGE', 'GOODWILL_CHIP_GRANT', 'ACHIEVEMENT_BACKFILL',
+  // 2026-11-14 (duplicate accounts build, L3-6 / L5-4) - a MASTER merge folded into
+  // the local rows (POST /api/internal/master-merge): chip + identity mutation, rare.
+  'MASTER_MERGE_FOLD',
   // 2026-10-11 (.online R2, item 1) — one row per shutdown / crash flush: what it
   // cashed out and refunded (each credit's own durable row is in prize_payouts).
   'SHUTDOWN_FLUSH',
@@ -3284,6 +3293,15 @@ app.get('/api/health', async (_req, res) => {
           },
         },
       },
+      // 2026-11-14 (duplicate accounts build, L3-6 / L5-4) - POST /api/internal/master-merge.
+      // Counts only; the two keys as booleans, never their values. keyConfigured:false = every
+      // fold is refused 403 (fails closed); bypassKeyConfigured:false = every fold is fold_failed
+      // (the loser's archived check cannot be asked).
+      masterMergeFold: healthSection('masterMergeFold', () => ({
+        ...masterMergeFoldStats,
+        keyConfigured: String(process.env.MASTER_MERGE_FOLD_KEY || '').trim().length >= MIN_FOLD_KEY_LENGTH,
+        bypassKeyConfigured: !!process.env.AUTH_SERVER_BYPASS_KEY,
+      })),
       // 2026-10-07 — play gate (game suspensions + no-account play). Counters
       // only, no ids. `guestPlayEnabled:true` = the emergency rollback switch
       // is on. `internalTokenConfigured:false` or a climbing `failOpen` means
@@ -32824,6 +32842,106 @@ app.post('/api/tournament/simulate', (req, res) => {
   });
 });
 
+// ========== .online follows MASTER merges (2026-11-14, duplicate accounts build L3-6 / L5-4) ==========
+// POST /api/internal/master-merge (auth/masterMergeFold.ts; workspace CONTRACT 3.8): the master
+// (poker-api utils/onlineMergeFold.js, after its merge COMMIT + a 15-min retry cron) asks this
+// server to fold the merged-away (loser) master account's local row into the keeper's: chips /
+// stars / scratch SUMMED, level ratchet, achievements union, child rows re-pointed, the loser row a
+// tombstone; a keeper with no local row gets the loser's row RE-KEYED (no fresh 50,000-chip row).
+// Header X-Merge-Fold-Key = MASTER_MERGE_FOLD_KEY (a NEW secret, >= 32 chars; unset = every call
+// 403: fails closed), constant-time. The loser must be archived on the master (/me with
+// X-Auth-Server-Key = AUTH_SERVER_BYPASS_KEY), else 409 loser_not_archived. Idempotent per
+// mergeId (master_merge_folds). Audited MASTER_MERGE_FOLD (durable); a fold of
+// CHIP_GRANT_ALERT_THRESHOLD+ chips raises the LARGE CHIP GRANT ALERT. /api/health masterMergeFold.
+
+/**
+ * Why a master-merge fold must wait (409 player_seated; the master retries every 15 min): either
+ * account holds a seat (a live session's main or extra seat, a cash seat stamped user_<id>, a
+ * reserved seat) or is registered / alive in a tournament or a qualifier. A seat's stack is the
+ * account's money in play: folding under it would leave its cash-out to a tombstone (the redirect
+ * trigger would still move it on, but the contract is to wait). Never awaits, never throws.
+ */
+function localAccountsBusyForFold(localIds: number[], masterIds: string[]): string | null {
+  const ids = new Set(localIds.filter((n) => Number.isInteger(n) && n > 0));
+  const masters = new Set(masterIds.filter((m) => typeof m === 'string' && m.length > 0));
+  for (const id of ids) if (reservedSeats.has(id)) return 'reserved_seat';
+  for (const [sid, a] of authSessions) {
+    if (!a || !ids.has(a.userId)) continue;
+    if (playerSessions.has(sid)) return 'seated';
+    const multi = multiTableSessions.get(sid);
+    if (Array.isArray(multi) && multi.length > 0) return 'seated';
+  }
+  const stamps = new Set(Array.from(ids, (id) => `user_${id}`));
+  for (const tableId of tableManager.getAllTableIds()) {
+    const t = tableManager.getTable(tableId);
+    if (!t) continue;
+    for (const seat of t.seats) {
+      if (seat && seat.state === 'occupied' && !seat.isAI && stamps.has(String(seat.playerId))) return 'seated';
+    }
+  }
+  for (const status of ['registering', 'running'] as const) {
+    for (const tid of tournamentManager.tournamentIdsWithStatus(status)) {
+      const t = tournamentManager.getTournament(tid);
+      if (!t) continue;
+      for (const p of t.players) {
+        if (status === 'running' && p.eliminated) continue;
+        if ((p.userId !== undefined && ids.has(p.userId)) || (p.masterUserId && masters.has(String(p.masterUserId)))) return 'tournament';
+      }
+    }
+  }
+  for (const qt of qualifierTournaments.values()) {
+    if (qt.status === 'finished') continue;
+    for (const r of qt.players) {
+      if ((r.localUserId !== undefined && ids.has(r.localUserId)) || (r.masterPlayerId && masters.has(String(r.masterPlayerId)))) return 'tournament';
+    }
+  }
+  return null;
+}
+
+/**
+ * After a fold COMMITs: a session still bound to a retired (tombstone) row, or to a re-keyed row
+ * under the loser's master id, ends now (as the guest carry-over ends the retired guest row's
+ * sessions); every involved in-memory progress record re-reads Postgres (a stale record must not
+ * show or write back old values - saves are ratcheted anyway), and the keeper's live sockets get
+ * the fresh wallet. Never throws.
+ */
+async function afterMasterMergeFold(r: FoldResult): Promise<void> {
+  const retired = new Set(r.retiredLocalIds);
+  let ended = 0;
+  for (const [sid, a] of authSessions) {
+    if (!a) continue;
+    const sessionMaster = String(a.masterUserId || a.statsMasterUserId || '');
+    const onRetired = retired.has(a.userId);
+    const loserOnRekeyed = r.rekeyed && r.loserLocalIds.includes(a.userId) && sessionMaster !== '' && sessionMaster !== r.targetMasterId;
+    if (!onRetired && !loserOnRekeyed) continue;
+    authSessions.delete(sid);
+    ended++;
+  }
+  if (ended) console.warn(`[master-merge-fold] ${JSON.stringify({ event: 'fold_sessions_ended', mergeId: r.mergeId, sessions: ended })}`);
+  const involved = new Set<number>([...r.retiredLocalIds, ...r.loserLocalIds, ...(r.keeperLocalId ? [r.keeperLocalId] : [])]);
+  for (const id of involved) await progressionManager.rehydrateUser(id).catch(() => []);
+  if (r.keeperLocalId) await pushProgressToUser(r.keeperLocalId, { fresh: true }).catch(() => {});
+}
+
+const masterMergeFoldDeps: MasterMergeFoldDeps = {
+  get pool() { return getPool(); },
+  foldKey: () => process.env.MASTER_MERGE_FOLD_KEY,
+  askArchived: (masterId: string) => fetchMasterArchived(masterId, {
+    baseUrl: process.env.MASTER_API_URL || 'https://poker-prod-api-azeg4kcklq-uc.a.run.app/poker-api',
+    bypassKey: process.env.AUTH_SERVER_BYPASS_KEY || '',
+    timeoutMs: 4000,
+  }),
+  busyReason: localAccountsBusyForFold,
+  audit: auditLog,
+  chipAlertThreshold: CHIP_GRANT_ALERT_THRESHOLD,
+  gateOpen: () => identityGateState().open,
+  afterFold: (r) => afterMasterMergeFold(r),
+};
+app.post(MASTER_MERGE_FOLD_ROUTE, async (req, res) => {
+  const out = await handleMasterMergeFold(masterMergeFoldDeps, (req.headers || {}) as Record<string, unknown>, req.body);
+  res.status(out.status).json(out.body);
+});
+
 // ========== Initialize Auth Database ==========
 initDB().then(async () => {
   // 2026-08-17 — resolve users.stats' real column type once, loudly, and put it
@@ -32879,6 +32997,14 @@ initDB().then(async () => {
   } catch (e: any) {
     console.error('[account-ops] schedule failed (sign-ins proceed):', e?.message || e);
     releaseIdentityGate('schedule_failed');
+  }
+  // 2026-11-14 (duplicate accounts build, L3-6 / L5-4) - the master-merge fold record
+  // (POST /api/internal/master-merge). Missing = every fold answers fold_failed (retried by the
+  // master) and sign-ins follow nothing (42P01 is "no fold"); retried on the next boot.
+  try {
+    await ensureMasterMergeFoldTable(getPool());
+  } catch (e: any) {
+    console.error('[master-merge-fold] ensureMasterMergeFoldTable failed (folds refuse until a boot succeeds):', e?.message || e);
   }
 
   // 2026-10-24 (owner) — one-time refund of the all-in insurance clawbacks
