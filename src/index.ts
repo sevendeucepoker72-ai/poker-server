@@ -32857,7 +32857,8 @@ app.post('/api/tournament/simulate', (req, res) => {
 /**
  * Why a master-merge fold must wait (409 player_seated; the master retries every 15 min): either
  * account holds a seat (a live session's main or extra seat, a cash seat stamped user_<id>, a
- * reserved seat) or is registered / alive in a tournament or a qualifier. A seat's stack is the
+ * reserved seat, a seat leaving after the hand) or is registered / alive in a tournament or a
+ * qualifier. A seat's stack is the
  * account's money in play: folding under it would leave its cash-out to a tombstone (the redirect
  * trigger would still move it on, but the contract is to wait). Never awaits, never throws.
  */
@@ -32865,6 +32866,10 @@ function localAccountsBusyForFold(localIds: number[], masterIds: string[]): stri
   const ids = new Set(localIds.filter((n) => Number.isInteger(n) && n > 0));
   const masters = new Set(masterIds.filter((m) => typeof m === 'string' && m.length > 0));
   for (const id of ids) if (reservedSeats.has(id)) return 'reserved_seat';
+  // A seat that left mid-hand: its pot chips are credited to the account at the hand's end.
+  for (const pending of pendingSeatRemovalAfterHand.values()) {
+    for (const p of pending.values()) if (p && ids.has(p.userId)) return 'seated';
+  }
   for (const [sid, a] of authSessions) {
     if (!a || !ids.has(a.userId)) continue;
     if (playerSessions.has(sid)) return 'seated';

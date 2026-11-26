@@ -267,6 +267,7 @@ describe('index.ts wiring', () => {
       const tournaments = new Map<string, any>();
       const scope: Record<string, unknown> = {
         reservedSeats: new Map<number, unknown>(),
+        pendingSeatRemovalAfterHand: new Map<string, Map<number, any>>(),
         authSessions: new Map<string, any>(),
         playerSessions: new Map<string, any>(),
         multiTableSessions: new Map<string, any[]>(),
@@ -287,7 +288,7 @@ describe('index.ts wiring', () => {
       expect(w.busy([7, 8], [L, K])).toBeNull();
       expect(Array.from(w.stubbed)).toEqual([]);
     });
-    it('a reserved seat, a live session seat, an extra-table seat, a stamped cash seat', () => {
+    it('a reserved seat, a live session seat, an extra-table seat, a stamped cash seat, a seat leaving after the hand', () => {
       let w = world();
       (w.scope.reservedSeats as Map<number, unknown>).set(8, {});
       expect(w.busy([7, 8], [])).toBe('reserved_seat');
@@ -305,6 +306,10 @@ describe('index.ts wiring', () => {
       expect(w.busy([9], [])).toBeNull();
       w.tables.set('t4', { seats: [null, { state: 'occupied', isAI: false, playerId: 'user_9' }] });
       expect(w.busy([9], [])).toBe('seated');
+      w = world();
+      (w.scope.pendingSeatRemovalAfterHand as Map<string, Map<number, any>>).set('t5', new Map([[2, { userId: 11, username: 'x' }]]));
+      expect(w.busy([12], [])).toBeNull();
+      expect(w.busy([11], [])).toBe('seated'); // left mid-hand: the pot is credited at the hand's end
     });
     it('a tournament registration / an alive entrant (by local id or master id) and a qualifier registrant', () => {
       const w = world();
