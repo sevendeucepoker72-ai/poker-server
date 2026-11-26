@@ -374,7 +374,7 @@ function closeWorld(handler = FORCE_CLOSE) {
   const scope: Record<string, unknown> = {
     tableManager: { getTable: (id: string) => tables.get(id), removeTable: (id: string) => tables.delete(id) },
     authSessions, playerSessions, multiTableSessions, reservedSeats, pendingSeatRemovalAfterHand,
-    isUserAdmin: async () => true, auditLog() {}, quickTables: new Set(), quickGames: new Map(), isPrizeFormatTable: () => false,
+    isUserAdmin: async () => true, onlineAdminGate: async () => ({ allowed: true, reason: 'site_admin' }), auditLog() {}, quickTables: new Set(), quickGames: new Map(), isPrizeFormatTable: () => false,
     isTournamentTable: () => false, MAX_SEATS, spectators: new Map(), sitOutTracker: new Map(), aiProfiles: new Map(),
     turnTimers: new Map(), turnWarningTimers: new Map(), pendingAutoStartTimers: new Map(), aiTimeouts: new Map(),
     insuranceCashouts: new Map(), lastInsuranceSettlement: new Map(), drawStartedAtMap: new Map(), lastSentState: new Map(),

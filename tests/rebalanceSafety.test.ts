@@ -3129,6 +3129,7 @@ describe('P-f gap / P-k — IP-ban and banUser disqualify his AWAY entries (neve
       scope: {
         pendingSeatRemovalAfterHand,
         isUserAdmin: async (uid: number) => uid === 1,
+        onlineAdminGate: async (a: any) => (a && a.userId === 1 ? { allowed: true, reason: 'site_admin' } : { allowed: false, reason: a ? 'not_site_admin' : 'not_signed_in' }),
         revokeTokensOnSignOut: async () => 'revoked',
         socketsForUser: (uid: number) => [...ref.w!.authSessions].filter(([, a]) => a.userId === uid).map(([sid]) => sid),
         ...extraScope,
@@ -3212,7 +3213,7 @@ describe('P-f gap / P-k — IP-ban and banUser disqualify his AWAY entries (neve
     const w = world({
       layout: { TA: field('a', 6, 5000, 100), TB: field('b', 5, 5000, 200) },
       scope: {
-        isUserAdmin: async (uid: number) => uid === 1, revokeTokensOnSignOut: async () => 'revoked',
+        isUserAdmin: async (uid: number) => uid === 1, onlineAdminGate: async (a: any) => (a && a.userId === 1 ? { allowed: true, reason: 'site_admin' } : { allowed: false, reason: a ? 'not_site_admin' : 'not_signed_in' }), revokeTokensOnSignOut: async () => 'revoked',
         socketsForUser: (uid: number) => [...ref.w!.authSessions].filter(([, a]) => a.userId === uid).map(([sid]) => sid),
       },
     });
@@ -3666,6 +3667,7 @@ describe('Z5 — banUser on an entrant whose live socket PLAYS his tournament se
       layout: { TA: field('a', 6, 5000, 100), TB: field('b', 5, 5000, 200) }, over,
       scope: {
         isUserAdmin: async (uid: number) => uid === 1,
+        onlineAdminGate: async (a: any) => (a && a.userId === 1 ? { allowed: true, reason: 'site_admin' } : { allowed: false, reason: a ? 'not_site_admin' : 'not_signed_in' }),
         socketsForUser: (uid: number) => [...ref.w!.authSessions].filter(([, a]) => a.userId === uid).map(([sid]) => sid),
         banUserDB: async (uid: number) => { banned.add(uid); return true; },
         isUserBanned: async (uid: number) => banned.has(uid),

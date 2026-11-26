@@ -100,6 +100,10 @@ import {
   handleMasterMergeFold, ensureMasterMergeFoldTable, fetchMasterArchived, masterMergeFoldStats,
   MASTER_MERGE_FOLD_ROUTE, MIN_FOLD_KEY_LENGTH, type FoldResult, type MasterMergeFoldDeps,
 } from './auth/masterMergeFold';
+// 2026-11-26 (players/profiles build, R-8 / ON-2) - the ONE cached fetch of the master's
+// /users/:id/me (service shape) and the per-action .online admin decision (DEC-21 (a)).
+import { fetchMasterMe, masterMe } from './auth/masterMe';
+import { createOnlineAdmin, stillAdminFromMe, ADMIN_FROM_WEBSITE_ERROR, type OnlineAdminDecision } from './auth/onlineAdmin';
 import {
   createPlayStatusClient, createAssertPlayable, resolveSessionMasterId, masterIdFromStats,
   resolveGuestPlayEnabled, guestRegisterRefusal, partitionSuspendedRegistrants,
@@ -1314,6 +1318,10 @@ const DURABLE_AUDIT_ACTIONS = new Set([
   // MASTER_MERGE_FOLD_STALE (refix): a sign-in by a merged-away account the master
   // restored after its fold - his old progress sits on the keeper's row (split by hand).
   'MASTER_MERGE_FOLD', 'MASTER_MERGE_FOLD_STALE',
+  // 2026-11-26 (players/profiles build, ON-2 / DEC-21 (a)) - .online admin comes from the
+  // website: the local mirror cleared for a row whose master is no longer a site admin, and a
+  // refused "Make Admin" (adminToggleAdmin no longer writes). Privilege changes: rare, durable.
+  'ADMIN_SYNC_REVOKED', 'ADMIN_TOGGLE_ADMIN_REFUSED',
   // 2026-10-11 (.online R2, item 1) — one row per shutdown / crash flush: what it
   // cashed out and refunded (each credit's own durable row is in prize_payouts).
   'SHUTDOWN_FLUSH',
@@ -3308,6 +3316,15 @@ app.get('/api/health', async (_req, res) => {
         ...masterMergeFoldStats,
         keyConfigured: String(process.env.MASTER_MERGE_FOLD_KEY || '').trim().length >= MIN_FOLD_KEY_LENGTH,
         bypassKeyConfigured: !!process.env.AUTH_SERVER_BYPASS_KEY,
+      })),
+      // 2026-11-26 (ON-2, DEC-21 (a)) - the per-action .online admin decision. Counts only.
+      // fromMaster:false = the ONLINE_ADMIN_FROM_MASTER=0 kill switch (legacy local column).
+      // masterMe = the shared cached /users/:id/me fetch (R-8; name sync + admin decision).
+      onlineAdmin: healthSection('onlineAdmin', () => ({
+        ...onlineAdmin.stats(),
+        cacheHits: masterMe.stats().cacheHits,
+        fromMaster: process.env.ONLINE_ADMIN_FROM_MASTER !== '0',
+        masterMe: masterMe.stats(),
       })),
       // 2026-10-07 — play gate (game suspensions + no-account play). Counters
       // only, no ids. `guestPlayEnabled:true` = the emergency rollback switch
@@ -8806,37 +8823,79 @@ function forceVoiceOffAtQualifierTable(
 // admin actions (broadcastIssueToken, adminSetBroadcastOptOut): the login's is_admin claim
 // is stamped once at sign-in, and the local is_admin column is grant-only, so a demoted admin
 // kept both for the life of his socket. GET <master>/users/:masterId/me with
-// X-Auth-Server-Key (the auth-server's own extraTokenClaims call) → roles includes siteAdmin
-// or leagueAdmin (EXACTLY the auth-server's is_admin rule, auth-server/src/config.ts). false =
-// the master lists roles and none is an admin role (refused not_admin); null = could not tell
-// (no master id, unreachable, non-200, or NO roles at all — CLAUDE.md Pattern C: never trust
-// an empty roles list): the login's claim stands. 60 s cache, 4 s timeout. Never throws.
-const broadcastAdminRecheck = new Map<string, { at: number; admin: boolean }>();
+// X-Auth-Server-Key (the auth-server's own extraTokenClaims call). false = the master lists
+// roles and none is an admin role (refused not_admin), or the account is archived; null =
+// could not tell (no master id, unreachable, non-200, or NO roles at all — CLAUDE.md
+// Pattern C: never trust an empty roles list). Never throws.
+// 2026-11-26 (ON-2, owner DEC-21 (a)) — the rule is now the website's SITE ADMIN roles
+// (siteAdmin OR admin; leagueAdmin alone is no longer enough; archived = false), the same
+// rule as the per-action .online admin decision (auth/onlineAdmin.ts), and the fetch is the
+// shared cached fetchMasterMe (auth/masterMe.ts, R-8: 60 s answers / 10 s failures).
 async function masterStillAdmin(masterUserId: string | null | undefined): Promise<boolean | null> {
   const m = String(masterUserId || '').trim();
   if (!m) return null;
-  const hit = broadcastAdminRecheck.get(m);
-  if (hit && Date.now() - hit.at < 60_000) return hit.admin;
-  const base = process.env.MASTER_API_URL || 'https://poker-prod-api-azeg4kcklq-uc.a.run.app/poker-api';
-  const bypass = process.env.AUTH_SERVER_BYPASS_KEY || '';
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 4000);
+  const still = stillAdminFromMe(await fetchMasterMe(m));
+  if (still === false) console.warn(`[broadcast] ${JSON.stringify({ event: 'broadcast_admin_recheck_refused', master: m.slice(0, 8) })}`);
+  return still;
+}
+
+// ===== .online admin = website site admins, decided per action (2026-11-26, ON-2) =====
+// Owner DEC-21 (a): only the website's siteAdmin / admin roles hold .online admin powers
+// (mint chips, ban, kick, maintenance, qualifier codes, tournament director tools ...);
+// league admins get none. Every admin socket handler gates on onlineAdminGate(auth) — the
+// master's answer for THIS session's master account (auth/onlineAdmin.ts) — instead of the
+// local is_admin column, which a TRUE login claim used to set for good. The column is a
+// mirror of the last definitive answer (UI + the LISTABLE "not an admin" rule), written only
+// on the account's own row, never on an unknown answer (Pattern C). Refusals carry the
+// decision's reason as `code`: not_site_admin | admin_check_unavailable | not_signed_in.
+// Kill switch ONLINE_ADMIN_FROM_MASTER=0 (master outage) = the legacy local-column check.
+const onlineAdmin = createOnlineAdmin({
+  fetchMe: (m) => fetchMasterMe(m),
+  loadRow: async (userId) => {
+    const { rows } = await getPool().query('SELECT stats::text AS stats, is_admin FROM users WHERE id = $1', [userId]);
+    return rows[0] ? { stats: rows[0].stats, is_admin: rows[0].is_admin } : null;
+  },
+  setMirror: async (userId, value) => {
+    const { rowCount } = await getPool().query(
+      value
+        ? 'UPDATE users SET is_admin = TRUE WHERE id = $1 AND is_admin IS NOT TRUE'
+        : 'UPDATE users SET is_admin = FALSE WHERE id = $1 AND is_admin = TRUE',
+      [userId],
+    );
+    return (rowCount ?? 0) > 0;
+  },
+  audit: (actor, action, details) => auditLog(actor, action, details),
+  fromMaster: () => process.env.ONLINE_ADMIN_FROM_MASTER !== '0',
+  legacyIsAdmin: (userId) => isUserAdmin(userId),
+});
+/** ON-2: the .online admin decision for this socket's session. Never throws. */
+function onlineAdminGate(
+  auth: { userId: number; masterUserId?: string | null; statsMasterUserId?: string | null } | null | undefined,
+): Promise<OnlineAdminDecision> {
+  return onlineAdmin.decide(auth);
+}
+/**
+ * ON-2: after an OIDC / resume sign-in, sync the is_admin mirror with the master's answer in
+ * the BACKGROUND (never blocks or fails the sign-in; shares the name sync's cached /me).
+ */
+function syncOnlineAdminMirror(auth: { userId: number; masterUserId?: string | null } | null | undefined): void {
+  if (!auth || !auth.masterUserId) return;
+  onlineAdmin.decide(auth).catch(() => undefined);
+}
+/**
+ * 2026-11-26 (players/profiles build) - what every sign-in that carries a master id does
+ * AFTER its loginResult, in the background (never blocks, never fails a sign-in): the
+ * is_admin mirror (ON-2). `seedMe` = the /me record the sign-in already fetched
+ * (authWithTicket / the waitlist link), so the shared cache asks the master once.
+ */
+function afterSignInIdentitySync(socket: Socket, via: string, seedMe?: unknown): void {
   try {
-    const r = await fetch(`${base}/users/${encodeURIComponent(m)}/me`, { headers: bypass ? { 'X-Auth-Server-Key': bypass } : {}, signal: ac.signal });
-    if (!r.ok) return null;
-    const body: any = await r.json();
-    const user = body?.data || body;
-    const roles: unknown = user?.roles;
-    if (!Array.isArray(roles) || roles.length === 0) return null;
-    const admin = roles.includes('siteAdmin') || roles.includes('leagueAdmin');
-    if (broadcastAdminRecheck.size > 500) broadcastAdminRecheck.clear();
-    broadcastAdminRecheck.set(m, { at: Date.now(), admin });
-    if (!admin) console.warn(`[broadcast] ${JSON.stringify({ event: 'broadcast_admin_recheck_refused', masterUserId: m })}`);
-    return admin;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+    const auth = authSessions.get(socket.id);
+    if (!auth || !auth.masterUserId) return;
+    if (seedMe) masterMe.seed(String(auth.masterUserId), seedMe);
+    syncOnlineAdminMirror(auth);
+  } catch (e: any) {
+    console.warn(`[identity-sync] ${via} skipped: ${String(e?.message || e).slice(0, 120)}`);
   }
 }
 
@@ -8849,6 +8908,8 @@ const broadcastOptOutHandlers = createBroadcastOptOutHandlers({
   auditLog,
   limiter: createWindowRateLimiter(10, 60_000),
   recheckAdmin: (auth) => masterStillAdmin(auth.masterUserId || auth.statsMasterUserId),
+  // 2026-11-26 (ON-2): the per-action .online admin decision replaces the local column.
+  adminOf: async (auth) => (await onlineAdminGate(auth)).allowed,
 });
 /** Warm the opt-out of a qualifier registrant (a primary-key read in the background). Never awaits, never throws. */
 function primeBroadcastOptOut(userId: number | undefined, masterUserId: string | null | undefined): void {
@@ -8872,6 +8933,8 @@ const broadcastIssueHandler = createBroadcastIssueHandler({
   mint: (req, issuer) => (broadcastFeed ? broadcastFeed.mintToken(req, issuer) : Promise.resolve({ ok: false as const, code: 'secret_unset' })),
   limiter: createWindowRateLimiter(20, 60 * 60_000),
   recheckAdmin: (auth) => masterStillAdmin(auth.masterUserId),
+  // 2026-11-26 (ON-2): the per-action .online admin decision replaces the local column.
+  adminOf: async (auth) => (await onlineAdminGate(auth)).allowed,
 });
 // ===== end broadcast tokens =====
 
@@ -17211,6 +17274,7 @@ Give feedback in this JSON format:
       // not restored: tell this socket (not a secondary multi-table socket).
       if (!data?.skipSeatRecovery) tellKeptTournamentSeats(socket, oauthSession, 'voluntary', 'oauthLogin');
       hydrateAndPushProgress(socket, userId, localUser.username).catch(() => {});
+      afterSignInIdentitySync(socket, 'oauthLogin');   // 2026-11-26 (ON-2): admin mirror, background
 
       // 2026-10-11 — no PII in the log: the key is a display name or a phone
       // number; which claim it came from is enough for support.
@@ -17508,6 +17572,7 @@ Give feedback in this JSON format:
           tellUnseenTournamentResults(socket, tlSession, tlG183Told);   // F12
           tellKeptTournamentSeats(socket, tlSession, 'voluntary', 'tokenLogin'); // P-b (S2 fixed protocol)
           hydrateAndPushProgress(socket, progress.userData.id, progress.userData.username).catch(() => {});
+          afterSignInIdentitySync(socket, 'tokenLogin');   // 2026-11-26 (ON-2): admin mirror, background
           return;
         }
       }
@@ -17782,8 +17847,9 @@ Give feedback in this JSON format:
 
   socket.on('getAdminStats', async () => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) {
-      socket.emit('adminStats', { error: 'Access denied' });
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) {
+      socket.emit('adminStats', { error: 'Access denied', code: adminGate.reason });
       return;
     }
 
@@ -17829,8 +17895,9 @@ Give feedback in this JSON format:
 
   socket.on('adminGrantChips', async (data: { userId: number; amount: number }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) {
-      socket.emit('error', { message: 'Access denied' });
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) {
+      socket.emit('error', { message: 'Access denied', code: adminGate.reason });
       return;
     }
     const CHIP_GRANT_ALERT_THRESHOLD = 1_000_000;
@@ -17854,8 +17921,9 @@ Give feedback in this JSON format:
   // new balance on the next playerProgress emit.
   socket.on('adminRestoreBalance', async () => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) {
-      socket.emit('adminRestoreBalanceResult', { success: false, error: 'Access denied' });
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) {
+      socket.emit('adminRestoreBalanceResult', { success: false, error: 'Access denied', code: adminGate.reason });
       return;
     }
     try {
@@ -17891,8 +17959,9 @@ Give feedback in this JSON format:
 
   socket.on('banUser', async (data: { userId: number }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) {
-      socket.emit('error', { message: 'Access denied' });
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) {
+      socket.emit('error', { message: 'Access denied', code: adminGate.reason });
       return;
     }
     // P-k (S2 protocol, round 6) — the account ban disqualifies EVERY tournament
@@ -17934,8 +18003,9 @@ Give feedback in this JSON format:
 
   socket.on('unbanUser', async (data: { userId: number }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) {
-      socket.emit('error', { message: 'Access denied' });
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) {
+      socket.emit('error', { message: 'Access denied', code: adminGate.reason });
       return;
     }
     auditLog(auth.username, 'UNBAN_USER', { targetUserId: data.userId });
@@ -17956,7 +18026,8 @@ Give feedback in this JSON format:
 
   socket.on('adminAdjustChips', async (data: { userId: number; amount: number; reason?: string }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     const amount = Math.trunc(Number(data?.amount) || 0);
     const targetUserId = Number(data?.userId);
     if (!Number.isFinite(targetUserId) || amount === 0 || Math.abs(amount) > 10_000_000_000) {
@@ -17992,7 +18063,8 @@ Give feedback in this JSON format:
 
   socket.on('adminKickPlayer', async (data: { userId: number }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     const targetUserId = Number(data?.userId);
     // 2026-10-09 (S4) — revoke the kicked row's resume + legacy tokens FIRST
     // (users.token_version bump, AWAITED, before any socket is dropped):
@@ -18043,7 +18115,8 @@ Give feedback in this JSON format:
 
   socket.on('adminIPBan', async (data: { userId: number }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     const targetUserId = Number(data?.userId);
     // Ban the account (persistent) AND block its current IP(s) for this process
     // lifetime, then kick every live socket. A durable IP ban belongs in the
@@ -18076,27 +18149,19 @@ Give feedback in this JSON format:
 
   socket.on('adminToggleAdmin', async (data: { userId: number }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
+    // ON-2 (2026-11-26, owner DEC-21 (a)): .online admin comes ONLY from the website's site
+    // admin roles, decided on every admin action (onlineAdminGate). A local grant here would
+    // confer nothing (the local is_admin column is only a mirror of the master's answer), so
+    // the handler stays (old clients keep their answer frame) but never writes: it says where
+    // admin is given. The toggle's old write (`is_admin = NOT is_admin`) is gone with that rule.
     const targetUserId = Number(data?.userId);
-    // Guard against self-demote: an admin can't strip their OWN admin (avoids
-    // accidental lockout). They can still grant/revoke on OTHER accounts.
-    if (targetUserId === auth.userId) {
-      socket.emit('adminToggleAdminResult', { success: false, error: 'You cannot change your own admin status' });
-      return;
-    }
-    try {
-      const { rows } = await getPool().query(
-        'UPDATE users SET is_admin = NOT COALESCE(is_admin, FALSE) WHERE id = $1 RETURNING is_admin',
-        [targetUserId]
-      );
-      if (rows.length === 0) { socket.emit('adminToggleAdminResult', { success: false, error: 'User not found' }); return; }
-      const isAdmin = !!rows[0].is_admin;
-      auditLog(auth.username, 'ADMIN_TOGGLE_ADMIN', { targetUserId, isAdmin });
-      socket.emit('adminToggleAdminResult', { success: true, userId: targetUserId, isAdmin });
-    } catch (err: any) {
-      console.error('[adminToggleAdmin]', err);
-      socket.emit('adminToggleAdminResult', { success: false, error: 'Server error' });
-    }
+    auditLog(auth.username, 'ADMIN_TOGGLE_ADMIN_REFUSED', { targetUserId: Number.isFinite(targetUserId) ? targetUserId : null });
+    socket.emit('adminToggleAdminResult', {
+      success: false, code: 'admin_from_website', error: ADMIN_FROM_WEBSITE_ERROR,
+      ...(Number.isFinite(targetUserId) ? { userId: targetUserId } : {}),
+    });
   });
 
   /**
@@ -18127,7 +18192,8 @@ Give feedback in this JSON format:
    */
   socket.on('adminClearIdentityStamp', async (data: { userId?: number; username?: string }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     const targetUserId = data?.userId != null ? Number(data.userId) : null;
     const targetUsername = typeof data?.username === 'string' ? data.username.trim() : '';
     if ((targetUserId == null || !Number.isFinite(targetUserId)) && !targetUsername) {
@@ -18170,7 +18236,8 @@ Give feedback in this JSON format:
 
   socket.on('adminBroadcast', async (data: { message: string }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     // Sanitize: strip angle brackets + quotes, cap length. The message is
     // rendered client-side as text (React JSX escapes); keep it plain.
     const raw = String(data?.message || '').replace(/[<>"']/g, '').trim().slice(0, 280);
@@ -18182,7 +18249,8 @@ Give feedback in this JSON format:
 
   socket.on('adminMaintenance', async (data: { enabled: boolean }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     maintenanceMode = !!data?.enabled;
     auditLog(auth.username, 'ADMIN_MAINTENANCE', { enabled: maintenanceMode });
     // Tell every connected client (and late joiners, via the connection hook)
@@ -18194,7 +18262,8 @@ Give feedback in this JSON format:
 
   socket.on('adminForceCloseTable', async (data: { tableId: string }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     const table = tableManager.getTable(data.tableId);
     if (!table) { socket.emit('adminForceCloseTableResult', { success: false, error: 'Table not found' }); return; }
     // G185 (2026-10-21) — never a table of a RUNNING tournament: Force Close
@@ -18300,7 +18369,8 @@ Give feedback in this JSON format:
   // seat still the mark's back to its stake. Works at a tournament table too (Force Close refuses one).
   socket.on('adminResolveHeldHand', async (data: { tableId?: string; resolution?: string }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     const tableId = typeof data?.tableId === 'string' ? data.tableId : '';
     const resolution = data?.resolution === 'finish' || data?.resolution === 'void' ? data.resolution : null;
     const table = tableId ? tableManager.getTable(tableId) : undefined;
@@ -18325,7 +18395,8 @@ Give feedback in this JSON format:
 
   socket.on('adminGenerateCodes', async (data: { count?: number; qualifierType?: string; promotionName?: string; expiresAt?: string }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     const count = Math.min(Math.max(1, Math.floor(Number(data?.count) || 1)), 500);
     const qualifierType = data?.qualifierType === 'monthly' ? 'monthly' : (data?.qualifierType === 'weekly' ? 'weekly' : null);
     const promotionName = data?.promotionName ? String(data.promotionName).replace(/[<>"']/g, '').slice(0, 60) : null;
@@ -18358,7 +18429,8 @@ Give feedback in this JSON format:
 
   socket.on('adminGetCodes', async () => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     try {
       const { rows } = await getPool().query(
         `SELECT code, qualifier_type, promotion_name, expires_at, created_at, redeemed_by, redeemed_at
@@ -18373,7 +18445,8 @@ Give feedback in this JSON format:
 
   socket.on('adminRevokeCode', async (data: { code: string }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     try {
       // Only unredeemed codes can be revoked (deleted).
       const { rowCount } = await getPool().query(
@@ -18400,13 +18473,15 @@ Give feedback in this JSON format:
 
   socket.on('getPromotions', async () => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     try { await emitPromotions(socket); } catch { socket.emit('adminPromotions', []); }
   });
 
   socket.on('savePromotion', async (data: { id?: number | string; name: string; description?: string; color?: string; startDate?: string; endDate?: string }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     const name = String(data?.name || '').trim();
     if (!name) { socket.emit('error', { message: 'Promotion name required' }); return; }
     // 2026-07-07 gap-fill — persist the admin-chosen color (was dropped at every
@@ -18436,7 +18511,8 @@ Give feedback in this JSON format:
 
   socket.on('deletePromotion', async (data: { id: number | string }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     try {
       const numericId = typeof data.id === 'number' ? data.id : parseInt(String(data.id || ''), 10);
       await getPool().query(`DELETE FROM online_promotions WHERE id = $1`, [numericId]);
@@ -18457,7 +18533,8 @@ Give feedback in this JSON format:
   // re-check); a season already awarded answers `already_awarded`.
   socket.on('runSeasonLeaderboardAward', async (data: { seasonKey?: string } = {}) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     const current = denverMonthKey();
     const seasonKey = (data?.seasonKey && /^\d{4}-\d{2}$/.test(data.seasonKey)) ? data.seasonKey : previousDenverMonthKey();
     if (seasonKey >= current) {
@@ -18501,7 +18578,8 @@ Give feedback in this JSON format:
 
   socket.on('saveQualifierConfigs', async (data: { qualifiers: any[] }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     if (!Array.isArray(data?.qualifiers)) { socket.emit('error', { message: 'Invalid qualifiers payload' }); return; }
     try {
       const json = JSON.stringify(data.qualifiers).slice(0, 500000); // sanity cap
@@ -20971,6 +21049,7 @@ Give feedback in this JSON format:
         const tkSession = authSessions.get(socket.id);
         if (tkSession && tkSession.userId === localUser.id) tellKeptTournamentSeats(socket, tkSession, 'all', 'authWithTicket');
         hydrateAndPushProgress(socket, localUser.id, localUser.username).catch(() => {});
+        afterSignInIdentitySync(socket, 'authWithTicket', masterUser);   // 2026-11-26 (ON-2): /me already in hand
 
         console.log(
           // R3 (OPS-P3-2) — ids only: the login handle (a phone number on legacy rows) is never logged.
@@ -21160,6 +21239,7 @@ Give feedback in this JSON format:
         // P-b (S2 fixed protocol) — voluntarily left tournament seats: told, not restored.
         if (!data?.skipSeatRecovery) tellKeptTournamentSeats(socket, rsSession, 'voluntary', 'resumeSession');
         hydrateAndPushProgress(socket, userId, row.username).catch(() => {});
+        afterSignInIdentitySync(socket, 'resumeSession');   // 2026-11-26 (ON-2): admin mirror, background
         console.log(`[resumeSession] resumed localId=${userId} masterId=${claims.masterUserId}`);
       } catch (err: any) {
         console.error('[resumeSession] error:', err);
@@ -21790,6 +21870,8 @@ Give feedback in this JSON format:
                 // and blinded off while he looked at the lobby.
                 seatedAt: { tableId: bestTable.tableId, seatIndex: targetSeat },
               });
+              // 2026-11-26 (ON-2): background identity sync for the session this link created.
+              if (wlBootstrapSession && seatedAuth === wlBootstrapSession) afterSignInIdentitySync(socket, 'joinWithWaitlistContext');
             } else {
               console.error(`[waitlistContext] seated but local user ${seatedAuth.userId} vanished — no loginResult sent`);
             }
@@ -22915,7 +22997,8 @@ Give feedback in this JSON format:
     try {
       const state = await getBracket(bracketId);
       if (!state) { socket.emit('socialBracketError', { message: 'Bracket not found' }); return; }
-      const isAdmin = await isUserAdmin(auth.userId);
+      // ON-2 (2026-11-26): the organizer, or a website site admin (the per-action decision).
+      const isAdmin = state.createdBy === auth.userId ? false : (await onlineAdminGate(auth)).allowed;
       if (state.createdBy !== auth.userId && !isAdmin) { socket.emit('socialBracketError', { message: 'Only the organizer can refund' }); return; }
       const movements = await refundBracketSideBets(bracketId);
       for (const m of movements) {
@@ -24600,7 +24683,8 @@ Give feedback in this JSON format:
     // playerCount and exhaust the process (resource-exhaustion DoS). Require
     // admin AND clamp playerCount to the UI's advertised 18–500 range.
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
 
     const session = playerSessions.get(socket.id);
     const playerCount = Math.min(Math.max(18, Math.floor(Number(data?.playerCount) || 200)), 500);
@@ -24633,7 +24717,8 @@ Give feedback in this JSON format:
     // ANY tournament's turbo mode (it only needed a tournamentId) — an
     // unauthorized control over every player's tournament pace.
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     const tournament = tournamentManager.getTournament(data.tournamentId);
     if (!tournament) return;
     tournament.turboMode = data.turbo;
@@ -24651,7 +24736,8 @@ Give feedback in this JSON format:
   // deduction) — a 0-player tournament is never swept as stalled.
   socket.on('createCustomTournament', async (data: { config: any }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     try {
       const cfg = data?.config || {};
       const name = (String(cfg.name || 'Custom Tournament').replace(/[^\x20-\x7E]/g, '').trim().slice(0, 60)) || 'Custom Tournament';
@@ -24710,14 +24796,16 @@ Give feedback in this JSON format:
   // started yet.').
   socket.on('pauseTournament', async (data: { tournamentId: string; paused: boolean }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     const r = applyDirectorPause(data.tournamentId, !!data.paused, auth.username);
     if (!r.ok) { socket.emit('error', { message: r.message, code: r.code }); return; }
   });
 
   socket.on('advanceTournamentLevel', async (data: { tournamentId: string }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     const level = tournamentManager.advanceLevel(data.tournamentId);
     // The blindLevelUp event listener (startTournamentGame) mutates the live table
     // blinds + broadcasts, so a manual advance rides that path automatically.
@@ -24727,7 +24815,8 @@ Give feedback in this JSON format:
 
   socket.on('rebalanceTournament', async (data: { tournamentId: string }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth || !(await isUserAdmin(auth.userId))) { socket.emit('error', { message: 'Access denied' }); return; }
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     handleTableRebalance(data.tournamentId);
     auditLog(auth.username, 'TOURNAMENT_REBALANCE', { tournamentId: data.tournamentId });
   });

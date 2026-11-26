@@ -312,7 +312,8 @@ describe('D1 sign-out revocation — which rows a sign-out (`revokeSignInTokens`
     const at = src.indexOf("socket.on('adminKickPlayer', async (data: { userId: number }) => {");
     expect(at).toBeGreaterThan(-1);
     const body = src.slice(at, src.indexOf('\n  });', at));
-    const adminGateAt = body.indexOf('!(await isUserAdmin(auth.userId))');
+    // ON-2 (2026-11-26): the gate is the per-action .online admin decision.
+    const adminGateAt = body.indexOf('!adminGate.allowed');
     const revokeAt = body.indexOf("await revokeTokensOnSignOut(targetUserId, 'admin_kick')");
     const disconnectAt = body.indexOf('s.disconnect(true)');
     expect(adminGateAt).toBeGreaterThan(-1);

@@ -460,7 +460,7 @@ describe('SERVER-R3-REG-PAYABLE-1 (a) — a hand still unreadable stays HELD (no
     let admin = false;
     const scope: Record<string, unknown> = {
       authSessions: new Map([['A', { userId: 1, username: 'admin' }]]),
-      isUserAdmin: async () => admin, auditLog: (u: string, a: string, d: any) => { audits.push([u, a, d]); },
+      isUserAdmin: async () => admin, onlineAdminGate: async () => ({ allowed: admin, reason: admin ? 'site_admin' : 'not_site_admin' }), auditLog: (u: string, a: string, d: any) => { audits.push([u, a, d]); },
       tableManager: { getTable: (id: string) => (id === T ? t : undefined) },
       gameShowdownHeld: w.m.gameShowdownHeld, resolveHeldShowdown: w.m.resolveHeldShowdown,
     };
@@ -469,7 +469,8 @@ describe('SERVER-R3-REG-PAYABLE-1 (a) — a hand still unreadable stays HELD (no
     h.wire({ id: 'A', on: (ev: string, fn: any) => handlers.set(ev, fn), emit: (ev: string, d: any) => emits.push([ev, d]) });
     const send = (d: any) => handlers.get('adminResolveHeldHand')!(d);
     await send({ tableId: T, resolution: 'finish' });
-    expect(emits.pop()).toEqual(['error', { message: 'Access denied' }]);
+    // ON-2 (2026-11-26): the refusal carries the admin decision's reason as an additive `code`.
+    expect(emits.pop()).toEqual(['error', { message: 'Access denied', code: 'not_site_admin' }]);
     admin = true;
     await send({ tableId: T, resolution: 'refund' });
     expect(emits.pop()).toMatchObject(['adminResolveHeldHandResult', { success: false, code: 'bad_resolution' }]);

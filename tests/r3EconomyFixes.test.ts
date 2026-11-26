@@ -156,7 +156,7 @@ describe('XL-2 — a season before the chips-won ledger is never awarded or mark
     const socket = { id: 'adm', emit: (ev: string, d: any) => emitted.push([ev, d]), on: (ev: string, fn: any) => { handlers[ev] = fn; } };
     const announceSeasonAward = jest.fn();
     const wire = load(`function wire(socket) {\n${handlerSrc('runSeasonLeaderboardAward', '\n  });\n')}\n}`, {
-      authSessions: new Map([['adm', { userId: 1, username: 'admin' }]]), isUserAdmin: async () => true,
+      authSessions: new Map([['adm', { userId: 1, username: 'admin' }]]), isUserAdmin: async () => true, onlineAdminGate: async () => ({ allowed: true, reason: 'site_admin' }),
       denverMonthKey: () => '2026-10', previousDenverMonthKey: () => '2026-09',
       awardSeason: (k: string, t: string) => edb.awardSeason(k, t, pool), FIRST_CHIPS_WON_SEASON,
       announceSeasonAward, seasonAwardPublicResults: () => [], console: quiet,

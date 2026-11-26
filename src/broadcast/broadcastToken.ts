@@ -464,6 +464,12 @@ export function createBroadcastIssueHandler(deps: {
    * null = could not tell (the login's claim stands). The claim alone was stamped once at login.
    */
   recheckAdmin?: (auth: IssueAuth) => Promise<boolean | null>;
+  /**
+   * 2026-11-26 (ON-2, owner DEC-21 (a)) — the .online admin decision for THIS session (the
+   * website's site admin roles, asked per action). When given it replaces isUserAdmin's
+   * local-column answer; isUserAdmin stays the fallback for a caller that does not pass it.
+   */
+  adminOf?: (auth: IssueAuth) => Promise<boolean>;
 }): { issue(socket: IssueSocket, data: unknown, ack?: unknown): Promise<void>; stats(): Record<string, number> } {
   const log = deps.log || ((l: string) => console.log(l));
   const st = { issued: 0, refused: 0 };
@@ -481,7 +487,7 @@ export function createBroadcastIssueHandler(deps: {
       if (!auth || !(Number(auth.userId) > 0)) return reply({ ok: false, code: 'login_required' });
       if (!deps.limiter.hit(`u:${auth.userId}`)) return reply({ ok: false, code: 'rate_limited' });
       let admin = false;
-      try { admin = await deps.isUserAdmin(auth.userId); } catch { admin = false; }
+      try { admin = deps.adminOf ? (await deps.adminOf(auth)) === true : await deps.isUserAdmin(auth.userId); } catch { admin = false; }
       // Re-read after the await: the socket may have signed out / switched account.
       const after = deps.authOf(socket.id);
       if (!admin || auth.isAdminClaim !== true || !after || after.userId !== auth.userId) return reply({ ok: false, code: 'not_admin' });

@@ -521,7 +521,7 @@ function routesWorld(opts: { token?: string; routes?: string; balanceThrows?: bo
     scheduleAutoStart: (id: string) => { scheduled.push(id); seq.push(`kick:${id}`); },
     broadcastGameState: (id: string) => { broadcasts.push(id); },
     broadcastTournamentList() {},
-    authSessions: new Map([['ADMIN', { userId: 1, username: 'admin' }]]), isUserAdmin: async () => true,
+    authSessions: new Map([['ADMIN', { userId: 1, username: 'admin' }]]), isUserAdmin: async () => true, onlineAdminGate: async () => ({ allowed: true, reason: 'site_admin' }),
     console: { log: (...a: any[]) => logs.push(a.join(' ')), warn() {}, error() {} },
   }, '{ applyDirectorPause, setQualifierBreaks, wire }');
   const call = (p: string, body: any, token?: string) => {
@@ -928,7 +928,9 @@ describe('wiring', () => {
   it('the admin socket handler runs applyDirectorPause; the routes are registered; the durable audit names; health; the manifest tokens', () => {
     const handler = handlerSrc('pauseTournament', '\n  });\n');
     expect(handler).toContain('applyDirectorPause(data.tournamentId, !!data.paused, auth.username)');
-    expect(handler.indexOf('isUserAdmin(auth.userId)')).toBeLessThan(handler.indexOf('applyDirectorPause('));
+    // ON-2 (2026-11-26): the gate is the per-action .online admin decision.
+    expect(handler.indexOf('await onlineAdminGate(auth)')).toBeGreaterThan(-1);
+    expect(handler.indexOf('await onlineAdminGate(auth)')).toBeLessThan(handler.indexOf('applyDirectorPause('));
     expect(SRC).toContain("app.post('/api/qualifiers/breaks'");
     expect(SRC).toContain("app.post('/api/qualifiers/pause'");
     const durable = slice('const DURABLE_AUDIT_ACTIONS = new Set([', ']);');

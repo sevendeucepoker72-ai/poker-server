@@ -2693,3 +2693,13 @@ master_fold_stale
 'MASTER_MERGE_FOLD_STALE'
 keeper_chain_moved
 foldUnverified
+# 2026-11-26 (players/profiles build, ON-2; owner DEC-21 (a)) - .online admin = the website's site admins
+# (siteAdmin / admin), decided on EVERY admin action from the master's /me answer (src/auth/onlineAdmin.ts,
+# shared cached fetch src/auth/masterMe.ts); refusals carry code; adminToggleAdmin answers admin_from_website
+# and never writes; the local is_admin column is a mirror only (ADMIN_SYNC_REVOKED). Hard rule 40.
+admin_from_website
+'ADMIN_SYNC_REVOKED'
+'ADMIN_TOGGLE_ADMIN_REFUSED'
+admin_check_unavailable
+ONLINE_ADMIN_FROM_MASTER
+healthSection('onlineAdmin'

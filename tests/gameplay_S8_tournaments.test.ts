@@ -76,7 +76,7 @@ function startWorld(opts: { pause?: string; levels?: any[]; entrants?: number; m
   const authSessions = new Map<string, any>([['ADMIN', { userId: 1, username: 'admin' }]]);
   const scope: Record<string, unknown> = {
     tournamentManager: tm, tableManager, tournamentTables, authSessions,
-    isUserAdmin: async () => true, auditLog() {}, broadcastTournamentList() {},
+    isUserAdmin: async () => true, onlineAdminGate: async () => ({ allowed: true, reason: 'site_admin' }), auditLog() {}, broadcastTournamentList() {},
     io: { to: (room: string) => ({ emit: (ev: string, d: any) => roomEmits.push([room, ev, d]) }), sockets: { sockets: new Map() } },
     bindRegistrantSocket: () => '',   // every start seat absent (no live socket) — the table still deals
     notifyPlayer: async () => {}, ensureTableProgressListener() {}, broadcastGameState() {}, scheduleAIAction() {},
@@ -293,7 +293,7 @@ describe('G185 — Admin Force Close is refused on a RUNNING tournament table', 
     const scope: Record<string, unknown> = {
       tableManager: { getTable: (id: string) => tables.get(id), removeTable: (id: string) => tables.delete(id) },
       tournamentTables, tournamentManager: tm, authSessions, playerSessions, multiTableSessions: new Map(), reservedSeats: new Map(),
-      pendingSeatRemovalAfterHand: new Map(), isUserAdmin: async () => true, auditLog: (_a: string, action: string) => { audits.push(action); },
+      pendingSeatRemovalAfterHand: new Map(), isUserAdmin: async () => true, onlineAdminGate: async () => ({ allowed: true, reason: 'site_admin' }), auditLog: (_a: string, action: string) => { audits.push(action); },
       quickTables: new Set(), quickGames: new Map(), isPrizeFormatTable: () => false,
       isTournamentTable: (id: string) => id === 'T', MAX_SEATS, spectators: new Map(), sitOutTracker: new Map(), aiProfiles: new Map(),
       turnTimers: new Map(), turnWarningTimers: new Map(), pendingAutoStartTimers: new Map(), aiTimeouts: new Map(),

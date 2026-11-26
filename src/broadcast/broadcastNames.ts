@@ -359,6 +359,12 @@ export function createBroadcastOptOutHandlers(deps: {
   log?: (line: string) => void;
   /** Review fix (2026-11-02) — the master's answer now: false = not an admin any more; null = could not tell (the claim stands). */
   recheckAdmin?: (auth: OptOutAuth) => Promise<boolean | null>;
+  /**
+   * 2026-11-26 (ON-2, owner DEC-21 (a)) — the .online admin decision for THIS session (the
+   * website's site admin roles, asked per action). When given it replaces isUserAdmin's
+   * local-column answer; isUserAdmin stays the fallback for a caller that does not pass it.
+   */
+  adminOf?: (auth: OptOutAuth) => Promise<boolean>;
 }): BroadcastOptOutHandlers {
   const now = deps.now || Date.now;
   const log = deps.log || ((l: string) => console.log(l));
@@ -429,7 +435,7 @@ export function createBroadcastOptOutHandlers(deps: {
       // Review fix (2026-11-02): the local is_admin column is grant-only — THIS login's is_admin
       // claim is required too (the broadcastIssueToken rule), and the master is asked again.
       let admin = false;
-      try { admin = await deps.isUserAdmin(auth.userId); } catch { admin = false; }
+      try { admin = deps.adminOf ? (await deps.adminOf(auth)) === true : await deps.isUserAdmin(auth.userId); } catch { admin = false; }
       if (admin && auth.isAdminClaim === true && deps.recheckAdmin) {
         let still: boolean | null = null;
         try { still = await deps.recheckAdmin(auth); } catch { still = null; }
