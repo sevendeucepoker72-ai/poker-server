@@ -232,7 +232,7 @@ import {
   CLUB_LEVEL_THRESHOLDS,
   CLUB_LEVEL_PERKS,
 } from './clubs/clubManager';
-import { initFriendTables, listFriends, sendFriendRequest, acceptFriendRequest, removeFriend, areAcceptedFriends } from './social/friendManager';
+import { initFriendTables, listFriends, sendFriendRequest, acceptFriendRequest, removeFriend, areAcceptedFriends, pendingFriendRequestCount } from './social/friendManager';
 import {
   initPredictionTables, getWallet as getPredictionWallet, placeMarketBet, placePick,
   getSpectatorStats, settleHand as settlePredictions, MARKET_ODDS,
@@ -12255,6 +12255,34 @@ setInterval(() => {
 // ========== Progression Helpers ==========
 
 /**
+ * 2026-11-26 (players/profiles build, ON-4; contract online C4) — the account's INCOMING friend
+ * request count (friendManager.pendingFriendRequestCount: pending rows the other, friend-visible
+ * party sent), or null when it could not be read (the event is then simply not sent). Never throws.
+ */
+async function friendRequestCountOf(userId: number): Promise<number | null> {
+  try {
+    const n = await pendingFriendRequestCount(userId);
+    return Number.isInteger(n) && (n as number) >= 0 ? (n as number) : null;
+  } catch {
+    return null;
+  }
+}
+/**
+ * ON-4 — `friendRequestsPending {count}` to every live socket of the account (or only `only`):
+ * after every sign-in, a new request to him, and his own accept / decline / remove. The lobby's
+ * count badge reads it (an older client ignores the event). Never throws; resolves the count sent.
+ */
+async function pushFriendRequestCount(userId: number, only?: Socket): Promise<number | null> {
+  const count = await friendRequestCountOf(userId);
+  if (count === null) return null;
+  try {
+    if (only) only.emit('friendRequestsPending', { count });
+    else for (const [sid, a] of authSessions) if (a?.userId === userId) io.to(sid).emit('friendRequestsPending', { count });
+  } catch { /* a socket gone */ }
+  return count;
+}
+
+/**
  * Hydrate a user's in-memory progress from Postgres and push a
  * playerProgress event to the socket immediately. Safe to call right
  * after login — works even when the user hasn't joined a table yet
@@ -12262,6 +12290,10 @@ setInterval(() => {
  * flash that happens before the first ensureHydrated-gated handler runs.
  */
 async function hydrateAndPushProgress(socket: Socket, userId: number, username: string): Promise<void> {
+  // ON-4 (2026-11-26, contract online C4) — every sign-in (oauthLogin, tokenLogin, authWithTicket,
+  // resumeSession, claimGuestProgress call this) tells the socket how many friend requests wait
+  // for the account (`friendRequestsPending {count}`), in the background (never blocks / throws).
+  if (authSessions.get(socket.id)?.userId === userId) void pushFriendRequestCount(userId, socket);
   try {
     // 2026-10-11 (R2, C5 / ECON-9) — EVERY sign-in re-reads the account's ONE
     // record from Postgres (a fresh load the first time, a merge afterwards —
@@ -22313,6 +22345,9 @@ Give feedback in this JSON format:
               });
               // 2026-11-26 (ON-2): background identity sync for the session this link created.
               if (wlBootstrapSession && seatedAuth === wlBootstrapSession) afterSignInIdentitySync(socket, 'joinWithWaitlistContext');
+              // ON-4 (contract online C4) — this sign-in does not run hydrateAndPushProgress: the
+              // friend-request count is sent here (background, never blocks the seat).
+              void pushFriendRequestCount(seatedAuth.userId, socket);
             } else {
               console.error(`[waitlistContext] seated but local user ${seatedAuth.userId} vanished — no loginResult sent`);
             }
@@ -23176,21 +23211,36 @@ Give feedback in this JSON format:
       const fromName = await publicNameForUser(auth.userId);   // R1 — never the login handle
       let fromPublicId: string | undefined;
       try { fromPublicId = ((await publicIdsFor([auth.userId])) || new Map()).get(auth.userId); } catch { /* optional */ }
-      for (const [sid, a] of authSessions) if (a?.userId === targetId) io.to(sid).emit('friendRequestReceived', { from: fromName, fromPublicId });
+      // ON-4 (2026-11-26, contract online C4) — the recipient's incoming-request count rides on the
+      // toast frame (additive `pendingCount`) and its own `friendRequestsPending` event (the lobby
+      // badge). Unreadable count = both left out (the toast still goes).
+      const pendingCount = await friendRequestCountOf(targetId);
+      for (const [sid, a] of authSessions) {
+        if (a?.userId !== targetId) continue;
+        io.to(sid).emit('friendRequestReceived', { from: fromName, fromPublicId, ...(typeof pendingCount === 'number' ? { pendingCount } : {}) });
+        if (typeof pendingCount === 'number') io.to(sid).emit('friendRequestsPending', { count: pendingCount });
+      }
+      // His own request to someone who had asked him first ACCEPTED it: his own count dropped.
+      if (res.status === 'accepted') void pushFriendRequestCount(auth.userId);
     } catch (e) { socket.emit('friendError', { message: 'Failed to send request' }); }
   });
   socket.on('acceptFriendRequest', async (data: { userId: number }) => {
     const auth = authSessions.get(socket.id);
     if (!auth?.userId || !data?.userId) return;
     const res = await acceptFriendRequest(auth.userId, data.userId);
-    if (res.ok) { socket.emit('friendsChanged'); emitFriendsTo(data.userId); }
+    if (res.ok) { socket.emit('friendsChanged'); emitFriendsTo(data.userId); void pushFriendRequestCount(auth.userId); }   // ON-4
     else socket.emit('friendError', { message: res.error || 'Failed' });
   });
+  // removeFriend {userId} is also the lobby's Decline of an incoming request (ON-4: the existing
+  // DELETE path, no new deletes) and the cancel of an outgoing one: both counts are re-sent.
   socket.on('removeFriend', async (data: { userId: number }) => {
     const auth = authSessions.get(socket.id);
     if (!auth?.userId || !data?.userId) return;
     await removeFriend(auth.userId, data.userId);
     socket.emit('friendsChanged'); emitFriendsTo(data.userId);
+    void pushFriendRequestCount(auth.userId);
+    const other = Number(data.userId);
+    if (Number.isInteger(other) && other > 0 && other !== auth.userId) void pushFriendRequestCount(other);
   });
   // R3 (S1-5, contract I1) — a table invite the friend can ACCEPT. It used to
   // relay any tableId to any account: a private home game's or a club table's

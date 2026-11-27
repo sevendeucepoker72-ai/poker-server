@@ -88,6 +88,28 @@ export async function removeFriend(userId: number, otherId: number): Promise<{ o
   return { ok: true };
 }
 
+/**
+ * 2026-11-26 (players/profiles build, ON-4; contract online C4 + R-9) - how many INCOMING friend
+ * requests wait for this account: `pending` rows the OTHER party sent, counted only when that
+ * party passes FRIEND_VISIBLE_USER_SQL (the same rows listFriends shows as `pending_in`). The
+ * live lobby never showed incoming requests (0 friendships ever completed); poker-3d now shows
+ * them with a count badge fed by `friendRequestsPending {count}`. Not a positive integer id -> 0.
+ */
+export async function pendingFriendRequestCount(userId: number): Promise<number> {
+  const id = Number(userId);
+  if (!Number.isInteger(id) || id <= 0) return 0;
+  const r = await getPool().query(
+    `SELECT COUNT(*)::int AS n
+       FROM friendships f
+       JOIN (SELECT id FROM users WHERE ${FRIEND_VISIBLE_USER_SQL}) u
+         ON u.id = (CASE WHEN f.user_lo=$1 THEN f.user_hi ELSE f.user_lo END)
+      WHERE (f.user_lo=$1 OR f.user_hi=$1) AND f.status='pending' AND f.requested_by<>$1`,
+    [id]
+  );
+  const n = Number(r.rows?.[0]?.n);
+  return Number.isInteger(n) && n > 0 ? n : 0;
+}
+
 // All relationships for a user, with the other party's username and a
 // per-viewer status (pending_in = they need to accept; pending_out = waiting).
 // 2026-11-26 (players/profiles build, ON-11; contract R-9): only rows whose OTHER party passes

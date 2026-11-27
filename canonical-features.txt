@@ -2784,3 +2784,9 @@ clearIdentityStampLocked
 seatAvatarRefsOfTable
 seatData.avatarRef
 masterIdsFor
+# 2026-11-26 (players/profiles build, ON-4; contract online C4 + R-9) - incoming friend requests are counted (pending rows
+# the friend-visible OTHER party sent) and pushed: friendRequestsPending {count} after every sign-in, to the recipient
+# with a new request (friendRequestReceived + pendingCount) and to the actor after accept / decline. Hard rule 49.
+friendRequestsPending
+pendingFriendRequestCount
+pushFriendRequestCount
