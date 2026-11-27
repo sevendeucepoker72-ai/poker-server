@@ -17,9 +17,10 @@ import { fnSrc, load, SRC } from './helpers/indexSource';
 import {
   foldKeyMatches, parseFoldRequest, canonicalMasterId, canonicalMergeId, fetchMasterArchived, handleMasterMergeFold,
   adaptPlanForMasterFold, ensureMasterMergeFoldTable, masterMergeFoldStats, MIN_FOLD_KEY_LENGTH,
-  resolveKeeperTarget, runMasterMergeFoldTx, FOLD_START_DEADLINE_MS,
+  resolveKeeperTarget, runMasterMergeFoldTx, FOLD_START_DEADLINE_MS, logId,
   type MasterMergeFoldDeps, type MasterArchivedAnswer, type FoldRequest,
 } from '../src/auth/masterMergeFold';
+import { loginClaimSetsAdminMirror } from '../src/auth/onlineAdmin';
 import {
   planAccountMerge, identityStampPatch, findLocalUserByMasterId, ensureMergeTables, installMergedCreditRedirect,
   runAccountMerge, identityResolverStats, REPOINT_SPECS, writeMergePlan, withMasterLock,
@@ -366,6 +367,7 @@ describe('index.ts wiring', () => {
       authSessions,
       progressionManager: { rehydrateUser: async (id: number) => { rehydrated.push(id); return []; } },
       pushProgressToUser: async (id: number) => { pushed.push(id); },
+      logId,
     };
     const { exports, stubbed } = load(fnSrc('async function afterMasterMergeFold('), scope, 'afterMasterMergeFold');
     await exports({ mergeId: MERGE1, status: 'folded', keeperLocalId: 10, loserLocalId: 20, loserLocalIds: [20], retiredLocalIds: [20], rekeyed: false, chipsMoved: 1, starsMoved: 0, scratchMoved: 0, levelAfter: 1, targetMasterId: K, bannedByFold: false });
@@ -571,6 +573,9 @@ describe('refix P1 - a sign-in follows a folded master merge ONLY while the mast
       const loaded = load(code, {
         getPool: () => db.pool,
         findLocalUserByMasterId, identityStampPatch, withMasterLock, parseStatsColumn, createOrAdoptMasterRow, accountDisplayName,
+        // ONLINE_ADMIN_FROM_MASTER=0 (the only state where a claim may set the mirror, S1 review
+        // fix): what keeps the keeper row non-admin below is then the fold-follow guard itself.
+        loginClaimSetsAdminMirror: () => loginClaimSetsAdminMirror({ ONLINE_ADMIN_FROM_MASTER: '0' }),
         mergeUserStats: async () => { throw new Error('no stamp may be written on these rows'); },
         DEFAULT_CHIPS: 50_000, DEFAULT_LEVEL: 1, DEFAULT_XP: 0,
         Sentry: null,
@@ -769,6 +774,33 @@ describe('refix P3 - the route', () => {
     expect(a.status).toBe(200);
     await new Promise((r) => setImmediate(r));
     expect(lines.some((l) => l.includes('"event":"fold_after_failed"'))).toBe(true);
+  });
+
+  it('S1 review fix (log rule D-9): stdout carries 8-character id prefixes, never a full master / merge uuid; the audit row keeps them', async () => {
+    const db = reKeyDb();
+    const lines: string[] = [];
+    const audits: Array<[string, string, any]> = [];
+    const warn = jest.spyOn(console, 'warn').mockImplementation((...a: unknown[]) => { lines.push(a.map(String).join(' ')); });
+    try {
+      const a = await handleMasterMergeFold(fakeDeps({
+        pool: db.pool, log: (l: string) => lines.push(l), chipAlertThreshold: 1, audit: (x: string, y: string, z: any) => audits.push([x, y, z]),
+      }), h, body);
+      expect(a.status).toBe(200);
+      const bad = await handleMasterMergeFold(fakeDeps({ pool: db.pool, log: (l) => lines.push(l), askArchived: async () => ({ archived: false, reason: 'ok' }) }), h, body);
+      expect(bad.status).toBe(200);   // already folded: repeat line
+    } finally {
+      warn.mockRestore();
+    }
+    expect(lines.some((l) => l.includes('"event":"fold_done"'))).toBe(true);
+    expect(lines.some((l) => l.includes('LARGE CHIP GRANT ALERT'))).toBe(true);
+    for (const l of lines) {
+      for (const full of [L, K, MERGE1]) expect(l).not.toContain(full);
+    }
+    expect(lines.some((l) => l.includes(`"loserMasterId":"${L.slice(0, 8)}"`))).toBe(true);
+    const fold = audits.find(([, act]) => act === 'MASTER_MERGE_FOLD');
+    expect(fold?.[2]).toMatchObject({ mergeId: MERGE1, loserMasterId: L, keeperMasterId: K, targetMasterId: K });
+    expect(logId(`audit:123`)).toBe('audit:123');
+    expect(logId(null)).toBeNull();
   });
 });
 

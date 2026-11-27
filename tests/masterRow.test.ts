@@ -22,8 +22,9 @@ import { parseStatsColumn } from '../src/auth/loginIdentity';
 import {
   createOrAdoptMasterRow, adoptionRefusalReason, normalizePhoneKey, masterRowUsername, isGuestUsername, masterRowStats,
 } from '../src/auth/masterRow';
-import { accountDisplayName, toWhitelistDisplayName, isWhitelistDisplayName, publicNameFromFullName } from '../src/auth/displayName';
+import { accountDisplayName, toWhitelistDisplayName, isWhitelistDisplayName, publicNameFromClaim } from '../src/auth/displayName';
 import { applyDisplayNameIfUnchanged } from '../src/auth/onlineNames';
+import { loginClaimSetsAdminMirror } from '../src/auth/onlineAdmin';
 import fs from 'fs';
 import path from 'path';
 
@@ -135,7 +136,7 @@ function realOidcUpsert(db: ReturnType<typeof fakeDb>) {
     getPool: () => db.pool,
     findLocalUserByMasterId, identityStampPatch, withMasterLock, parseStatsColumn, createOrAdoptMasterRow, accountDisplayName,
     // 2026-11-26 (PRIV-4): the OIDC door stores the PUBLIC name ("First L."), compare-and-set.
-    publicNameFromFullName, applyDisplayNameIfUnchanged,
+    publicNameFromClaim, applyDisplayNameIfUnchanged, loginClaimSetsAdminMirror,
     mergeUserStats: async (id: number, patch: Record<string, unknown>) => {
       merges.push([id, patch]);
       const r = db.byId(id);

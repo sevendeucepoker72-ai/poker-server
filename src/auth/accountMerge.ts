@@ -434,6 +434,11 @@ export function configureFoldFollow(cfg: FoldFollowConfig | null): void {
   foldFollowConfig = cfg;
 }
 
+/** A master id as stdout may carry it (cross-repo log rule D-9, review fix 2026-11-26): its first 8 characters. */
+function logIdPrefix(v: unknown): string {
+  return String(v ?? '').trim().slice(0, 8);
+}
+
 /**
  * 2026-11-14 (duplicate accounts build, lane online-fold; L3-6 / L5-4) - a
  * master account with NO live row of its own that a master merge FOLDED into
@@ -494,16 +499,21 @@ async function followFoldedMaster(pool: Pool, masterUserId: string, cfg: FoldFol
         if (a.archived === false) {
           identityResolverStats.foldStale++;
           const info = { masterUserId, activeMasterUserId: merged, keeperMasterUserId: next, localUserId: Number(row.id) };
-          console.warn(`[identity] ${JSON.stringify({ event: 'master_fold_stale', ...info })}`);
+          // Review fix (S1, log rule D-9): stdout carries 8-character id prefixes; the durable
+          // MASTER_MERGE_FOLD_STALE audit (onStale) keeps the full ids.
+          console.warn(`[identity] ${JSON.stringify({
+            event: 'master_fold_stale', masterUserId: logIdPrefix(masterUserId), activeMasterUserId: logIdPrefix(merged),
+            keeperMasterUserId: logIdPrefix(next), localUserId: info.localUserId,
+          })}`);
           try { cfg?.onStale?.(info); } catch { /* never blocks a sign-in */ }
           return null;
         }
         identityResolverStats.foldUnverified++;
-        throw new FoldFollowUnverifiedError(`folded master merge of ${merged} not confirmed (${a.reason})`);
+        throw new FoldFollowUnverifiedError(`folded master merge of ${logIdPrefix(merged)} not confirmed (${a.reason})`);
       }
       Object.defineProperty(row, 'foldedFromMasterUserId', { value: masterUserId, enumerable: false });
       identityResolverStats.foldFollowed++;
-      console.warn(`[identity] ${JSON.stringify({ event: 'master_fold_followed', masterUserId, keeperMasterUserId: next, localUserId: row.id })}`);
+      console.warn(`[identity] ${JSON.stringify({ event: 'master_fold_followed', masterUserId: logIdPrefix(masterUserId), keeperMasterUserId: logIdPrefix(next), localUserId: row.id })}`);
       return row;
     }
     cur = next;

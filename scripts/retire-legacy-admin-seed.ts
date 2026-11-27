@@ -2,114 +2,37 @@
  * 2026-11-26 (players/profiles build, ON-2; owner DEC-21 (a): "retire the old
  * admin seed row (admin off, banned, NEVER deleted)"; contract auth C7.1).
  *
- * FILE ONLY. NEVER RUN BY THE BUILD LANES. Run at ship time, after poker-server
- * ships ON-2 (per-action admin from the website) and the owner said yes.
+ * FILE ONLY. NEVER RUN BY THE BUILD LANES. The logic lives in
+ * src/auth/legacyAdminSeed.ts (what it changes: is_admin = FALSE, banned = TRUE,
+ * token_version + 1, stats.adminSeedRetiredAt, durable ADMIN_SEED_RETIRED; never
+ * deletes a row, never moves a chip).
  *
- * WHAT. The legacy ADMIN_PHONE seed row (created 2026-04-14, phone-keyed, no
- * master account stamp, level 31; the read-only DB lane counted exactly ONE
- * such row, ONLINEDB-3) still carries is_admin = TRUE. No sign-in path reaches
- * it (password login is gone; masterRow refuses admin rows), and after ON-2 a
- * local is_admin grants nothing - but the row is a standing admin credential
- * shape and is hidden from every public list by it. This script turns it off:
- *   is_admin = FALSE, banned = TRUE, token_version + 1, stats.adminSeedRetiredAt
- * per row, in its own locked transaction, with a durable audit_log row
- * ADMIN_SEED_RETIRED (local id + level + chips; never the username - it is a
- * phone number). It NEVER deletes a row and never moves a chip.
+ * HOW TO RUN IT ON PRODUCTION (review fix 2026-11-26, S1): NOT this script.
+ * `railway run` runs a command on the dev box with the service's PRIVATE
+ * DATABASE_URL, and the Railway Postgres is not reachable from the dev box (its
+ * public TCP proxy was removed after the 2026-10-21 incident). Use the boot-time
+ * op instead, after poker-server ships ON-2 and the owner said yes:
+ *   1. Railway variable RETIRE_LEGACY_ADMIN_SEED=dry-run, restart inside the
+ *      allowed window; ~90 s after boot read the `[retire-seed]` lines (local id,
+ *      level, chips; expected exactly 1 row) or /api/health onlineAdmin.seedRetire.
+ *   2. RETIRE_LEGACY_ADMIN_SEED=apply (refused when more rows match than
+ *      RETIRE_LEGACY_ADMIN_SEED_MAX, default 1), restart, read the lines again.
+ *   3. Unset RETIRE_LEGACY_ADMIN_SEED (a later run would find 0 rows anyway).
  *
- * Rows = is_admin = TRUE AND no stats.masterUserId (TEXT-safe: stats is TEXT in
- * prod; parsed here, never `stats->>`). A row of a real site admin always carries
- * his master id, so it is never selected.
- *
- * HOW (dry run by default; only --apply writes):
- *   railway run --service poker-server npx ts-node scripts/retire-legacy-admin-seed.ts
- *   railway run --service poker-server npx ts-node scripts/retire-legacy-admin-seed.ts --apply
- * `--apply` is REFUSED when more rows match than `--max=<n>` (default 1, the
- * measured count): look at the dry run first. Output: JSON lines, ids and counts.
+ * This CLI stays for a database that IS reachable from where it runs (a local
+ * copy, or a temporary proxy the owner adds and removes again):
+ *   DATABASE_URL=<reachable url> npx ts-node scripts/retire-legacy-admin-seed.ts [--apply] [--max=<n>]
+ * Dry run by default; `--apply` is REFUSED when more rows match than `--max=<n>`
+ * (default 1, the measured count). Output: JSON lines, ids and counts.
  */
 import { Pool } from 'pg';
-import { parseStatsColumn } from '../src/auth/loginIdentity';
+import {
+  ADMIN_SEED_RETIRED, DEFAULT_MAX_ROWS, findLegacyAdminSeedRows, retireSeedRow, retireLegacyAdminSeed,
+  type SeedRow, type RetireOutcome,
+} from '../src/auth/legacyAdminSeed';
 
-export const ADMIN_SEED_RETIRED = 'ADMIN_SEED_RETIRED';
-export const DEFAULT_MAX_ROWS = 1;
-
-type Db = Pick<Pool, 'query' | 'connect'>;
-
-export interface SeedRow { id: number; level: number; chips: number; banned: boolean }
-
-/** Rows with is_admin = TRUE and no master account stamp. */
-export async function findLegacyAdminSeedRows(db: Pick<Pool, 'query'>): Promise<SeedRow[]> {
-  const { rows } = await db.query(
-    `SELECT id, level, chips, banned, stats::text AS stats FROM users WHERE is_admin = TRUE ORDER BY id`,
-  );
-  const out: SeedRow[] = [];
-  for (const r of rows) {
-    const m = parseStatsColumn(r.stats).masterUserId;
-    if (m != null && String(m).trim() !== '') continue;
-    out.push({ id: Number(r.id), level: Number(r.level) || 0, chips: Number(r.chips) || 0, banned: r.banned === true });
-  }
-  return out;
-}
-
-async function ensureAuditTable(db: Pick<Pool, 'query'>): Promise<void> {
-  await db.query(`CREATE TABLE IF NOT EXISTS audit_log (
-    id BIGSERIAL PRIMARY KEY,
-    ts TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    actor TEXT,
-    action TEXT NOT NULL,
-    details JSONB
-  )`);
-}
-
-/** Retire ONE row (locked; re-checked under the lock). Resolves true when it changed the row. */
-export async function retireSeedRow(db: Db, id: number, nowIso: string = new Date().toISOString()): Promise<boolean> {
-  const client = await (db as Pool).connect();
-  try {
-    await client.query('BEGIN');
-    const { rows } = await client.query('SELECT id, is_admin, level, chips, stats FROM users WHERE id = $1 FOR UPDATE', [id]);
-    const row = rows[0];
-    const stats = row ? parseStatsColumn(row.stats) : {};
-    const stamped = stats.masterUserId != null && String(stats.masterUserId).trim() !== '';
-    if (!row || row.is_admin !== true || stamped) { await client.query('ROLLBACK'); return false; }
-    stats.adminSeedRetiredAt = nowIso;
-    await client.query(
-      `UPDATE users SET is_admin = FALSE, banned = TRUE, token_version = COALESCE(token_version, 0) + 1, stats = $2 WHERE id = $1`,
-      [id, JSON.stringify(stats)],
-    );
-    await client.query(
-      'INSERT INTO audit_log (actor, action, details) VALUES ($1, $2, $3)',
-      ['SYSTEM:retire-legacy-admin-seed', ADMIN_SEED_RETIRED, { localUserId: id, level: Number(row.level) || 0, chips: Number(row.chips) || 0 }],
-    );
-    await client.query('COMMIT');
-    return true;
-  } catch (e) {
-    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-    throw e;
-  } finally {
-    client.release();
-  }
-}
-
-export interface RetireOutcome {
-  apply: boolean;
-  matched: number;
-  retired: number[];
-  refused: string | null;
-  rows: SeedRow[];
-}
-
-/** The whole run. Dry run unless `apply`; refuses to apply above `maxRows`. */
-export async function retireLegacyAdminSeed(db: Db, opts: { apply: boolean; maxRows?: number; nowIso?: string }): Promise<RetireOutcome> {
-  const rows = await findLegacyAdminSeedRows(db);
-  const out: RetireOutcome = { apply: opts.apply, matched: rows.length, retired: [], refused: null, rows };
-  if (!opts.apply) return out;
-  const max = opts.maxRows ?? DEFAULT_MAX_ROWS;
-  if (rows.length > max) { out.refused = `matched ${rows.length} rows, more than --max=${max}: read the dry run first`; return out; }
-  await ensureAuditTable(db);
-  for (const r of rows) {
-    if (await retireSeedRow(db, r.id, opts.nowIso)) out.retired.push(r.id);
-  }
-  return out;
-}
+export { ADMIN_SEED_RETIRED, DEFAULT_MAX_ROWS, findLegacyAdminSeedRows, retireSeedRow, retireLegacyAdminSeed };
+export type { SeedRow, RetireOutcome };
 
 async function main(): Promise<number> {
   const args = process.argv.slice(2);

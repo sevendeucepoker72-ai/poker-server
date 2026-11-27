@@ -83,7 +83,7 @@ import {
 // 2026-10-11 (AUTH-1 / AUTH-11) — a master with no local row: a new `m:<sub>`
 // row, or an unowned row only with an attested phone (never by a name).
 import { createOrAdoptMasterRow, masterRowStats } from './auth/masterRow';
-import { accountDisplayName, publicNameFromFullName, websiteNameFromMe } from './auth/displayName';
+import { accountDisplayName, publicNameFromClaim, websiteNameFromMe } from './auth/displayName';
 // 2026-11-26 (players/profiles build, PRIV-4 / ON-7, owner DEC-2 (a)) - the website name follow and
 // the one-time backfill of the full names stored by the OIDC door (contract names C-16 / C-18).
 import { createNameSync, applyDisplayNameIfUnchanged, runNameBackfill, nameBackfillMode, nameBackfillStats } from './auth/onlineNames';
@@ -100,13 +100,14 @@ import {
 // 2026-11-14 (duplicate accounts build, L3-6 / L5-4) - .online follows MASTER merges:
 // POST /api/internal/master-merge folds the merged-away master's local row into the keeper's.
 import {
-  handleMasterMergeFold, ensureMasterMergeFoldTable, fetchMasterArchived, masterMergeFoldStats,
+  handleMasterMergeFold, ensureMasterMergeFoldTable, fetchMasterArchived, masterMergeFoldStats, logId,
   MASTER_MERGE_FOLD_ROUTE, MIN_FOLD_KEY_LENGTH, type FoldResult, type MasterMergeFoldDeps,
 } from './auth/masterMergeFold';
 // 2026-11-26 (players/profiles build, R-8 / ON-2) - the ONE cached fetch of the master's
 // /users/:id/me (service shape) and the per-action .online admin decision (DEC-21 (a)).
 import { fetchMasterMe, masterMe } from './auth/masterMe';
-import { createOnlineAdmin, stillAdminFromMe, ADMIN_FROM_WEBSITE_ERROR, type OnlineAdminDecision } from './auth/onlineAdmin';
+import { createOnlineAdmin, stillAdminFromMe, loginClaimSetsAdminMirror, ADMIN_FROM_WEBSITE_ERROR, type OnlineAdminDecision } from './auth/onlineAdmin';
+import { seedRetireMode, seedRetireMax, seedRetireStats, runSeedRetireBootOp } from './auth/legacyAdminSeed';
 // 2026-11-26 (ON-3) - the website account status of every linked row (users.master_status).
 import { ensureMasterStatusColumns, startMasterStatusSweep, masterAccountStatusStats } from './auth/masterStatus';
 import { setListableMasterStatusFilter, listableMasterStatusFilterOn } from './social/publicIdentity';
@@ -735,7 +736,9 @@ async function upsertOidcLocalUserLocked(args: OidcUpsertArgs): Promise<LocalUse
   // claim = the FULL legal name ("John Smith"); it was stored whole and shown at every table.
   // A row's name is now the PUBLIC form "First L." (never "First ."; null when nothing
   // valid). The sign-in sync (auth/onlineNames.ts) then follows the website's own public name.
-  const publicName = publicNameFromFullName(displayName, null);
+  // Review fix (S1): an account with no first / last name signs in with its LOGIN SLUG as the
+  // claim ("josh.hall2"); publicNameFromClaim never turns that into a public name (null).
+  const publicName = publicNameFromClaim(displayName);
   // 2026-08-17 P3 — field semantics. `masterUsername` is the master API's unique
   // SLUG and this path never receives it (auth-server's `username` claim is a
   // display name), so it is NOT written here. `masterPhone` is written only when
@@ -763,7 +766,9 @@ async function upsertOidcLocalUserLocked(args: OidcUpsertArgs): Promise<LocalUse
       // 2026-11-14 refix (lane online-fold, open issue 1): a row reached by FOLLOWING a folded
       // master merge (findLocalUserByMasterId sets the non-enumerable foldedFromMasterUserId) is
       // the KEEPER's - the signer is a merged-away account, so his admin claim grants nothing there.
-      if (isAdmin && !byMaster.is_admin && !byMaster.foldedFromMasterUserId) {
+      // 2026-11-26 (ON-2 review fix): the claim sets the mirror only under the kill switch
+      // (loginClaimSetsAdminMirror); otherwise the background decision does, from the master.
+      if (isAdmin && loginClaimSetsAdminMirror() && !byMaster.is_admin && !byMaster.foldedFromMasterUserId) {
         await getPool().query('UPDATE users SET is_admin = TRUE WHERE id = $1', [byMaster.id]);
         byMaster.is_admin = true;
       }
@@ -804,7 +809,8 @@ async function upsertOidcLocalUserLocked(args: OidcUpsertArgs): Promise<LocalUse
       ...(masterPhone ? { masterPhone } : {}),
     },
     verifiedPhone: masterPhone ?? null,
-    isAdmin,
+    // 2026-11-26 (ON-2 review fix): a new row takes the claim only under the kill switch.
+    isAdmin: isAdmin && loginClaimSetsAdminMirror(),
     via,
     defaults: { chips: DEFAULT_CHIPS, level: DEFAULT_LEVEL, xp: DEFAULT_XP },
   });
@@ -3357,6 +3363,8 @@ app.get('/api/health', async (_req, res) => {
         cacheHits: masterMe.stats().cacheHits,
         fromMaster: process.env.ONLINE_ADMIN_FROM_MASTER !== '0',
         masterMe: masterMe.stats(),
+        // The legacy admin seed retirement (RETIRE_LEGACY_ADMIN_SEED boot op; counts only).
+        seedRetire: { ...seedRetireStats },
       })),
       // 2026-10-07 — play gate (game suspensions + no-account play). Counters
       // only, no ids. `guestPlayEnabled:true` = the emergency rollback switch
@@ -8924,8 +8932,8 @@ const onlineNameSync = createNameSync({
     const { rows } = await getPool().query('SELECT id, display_name, stats::text AS stats, banned FROM users WHERE id = $1', [userId]);
     return rows[0] ? { id: Number(rows[0].id), display_name: rows[0].display_name ?? null, stats: rows[0].stats, banned: rows[0].banned === true } : null;
   },
-  applyName: (userId, oldName, newName, patch) => applyDisplayNameIfUnchanged(getPool(), userId, oldName, newName, patch),
-  patchStats: (userId, patch) => mergeUserStats(userId, patch),
+  // Every sync write (the stamps too) is the locked compare-and-set with a source guard (S1 review fix).
+  applyName: (userId, oldName, newName, patch, opts) => applyDisplayNameIfUnchanged(getPool(), userId, oldName, newName, patch, [], opts),
   followEnabled: () => process.env.ONLINE_NAME_FOLLOW_WEBSITE !== '0',
   onRenamed: (userId, displayName) => {
     for (const [sid, a] of authSessions) {
@@ -18273,7 +18281,19 @@ Give feedback in this JSON format:
         });
         return;
       }
-      await getPool().query('UPDATE users SET stats = $1 WHERE id = $2', [JSON.stringify(stats), row.id]);
+      // 2026-11-26 (ON-3 review fix): the website status the sweep kept was the CLEARED master's.
+      // The sweep only asks stamped rows, so an 'archived' mark would hide this row for good -
+      // even when the stamp was the wrong master the admin is correcting. Cleared in the same
+      // UPDATE. A 'deleted' row stays hidden: it was anonymised and is never un-deleted.
+      await getPool().query(
+        masterAccountStatusStats.columnReady
+          ? `UPDATE users SET stats = $1,
+                    master_status_at = CASE WHEN master_status = 'archived' THEN NOW() ELSE master_status_at END,
+                    master_status = CASE WHEN master_status = 'archived' THEN NULL ELSE master_status END
+              WHERE id = $2`
+          : 'UPDATE users SET stats = $1 WHERE id = $2',
+        [JSON.stringify(stats), row.id],
+      );
       auditLog(auth.username, 'ADMIN_CLEAR_IDENTITY_STAMP', {
         targetUserId: row.id, clearedMasterUserId, targetIsAdmin: !!row.is_admin,
       });
@@ -33081,7 +33101,7 @@ async function afterMasterMergeFold(r: FoldResult): Promise<void> {
     authSessions.delete(sid);
     ended++;
   }
-  if (ended) console.warn(`[master-merge-fold] ${JSON.stringify({ event: 'fold_sessions_ended', mergeId: r.mergeId, sessions: ended })}`);
+  if (ended) console.warn(`[master-merge-fold] ${JSON.stringify({ event: 'fold_sessions_ended', mergeId: logId(r.mergeId), sessions: ended })}`);   // D-9: id prefix
   const involved = new Set<number>([...r.retiredLocalIds, ...r.loserLocalIds, ...(r.keeperLocalId ? [r.keeperLocalId] : [])]);
   for (const id of involved) await progressionManager.rehydrateUser(id).catch(() => []);
   if (r.keeperLocalId) await pushProgressToUser(r.keeperLocalId, { fresh: true }).catch(() => {});
@@ -33214,6 +33234,22 @@ initDB().then(async () => {
     if (backfillMode !== 'off') {
       const t = setTimeout(() => {
         runNameBackfill(getPool(), backfillMode, (actor, action, details) => auditLog(actor, action, details)).catch(() => undefined);
+      }, 90_000);
+      if (typeof t.unref === 'function') t.unref();
+    }
+  }
+  // 2026-11-26 (ON-2, owner DEC-21 (a): retire the legacy admin seed row - admin off, banned,
+  // NEVER deleted) - a boot-time op, OFF unless RETIRE_LEGACY_ADMIN_SEED is set, because the
+  // Railway database is not reachable from the dev box: 'dry-run' (the matching local ids,
+  // nothing changed) -> owner reads the [retire-seed] lines / health -> 'apply' (refused above
+  // RETIRE_LEGACY_ADMIN_SEED_MAX, default 1) -> unset. 90 s after boot. auth/legacyAdminSeed.ts.
+  {
+    const seedMode = seedRetireMode();
+    seedRetireStats.mode = seedMode;
+    if (seedMode !== 'off') {
+      seedRetireStats.status = 'pending';
+      const t = setTimeout(() => {
+        runSeedRetireBootOp(getPool(), seedMode, seedRetireMax()).catch(() => undefined);
       }, 90_000);
       if (typeof t.unref === 'function') t.unref();
     }

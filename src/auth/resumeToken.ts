@@ -194,10 +194,13 @@ export interface ResumeRow {
   token_version?: number | null;
   /** users.stats — TEXT on prod (/api/health identityGuard.statsColumnType), parsed defensively. */
   stats?: unknown;
+  /** 2026-11-26 (ON-3): the website account status the sweep keeps ('archived' | 'deleted' | NULL; absent column = undefined). */
+  master_status?: string | null;
 }
 
 export type ResumeRowFailure =
-  | 'user_missing' | 'banned' | 'admin_row' | 'token_version_mismatch' | 'row_retired' | 'master_link_changed';
+  | 'user_missing' | 'banned' | 'admin_row' | 'token_version_mismatch' | 'row_retired' | 'master_link_changed'
+  | 'account_closed';
 
 /**
  * Is the local row still the session this token resumes?
@@ -209,6 +212,10 @@ export type ResumeRowFailure =
  *  - token_version moved on          → token_version_mismatch (revoked)
  *  - retired by a guest carry-over   → row_retired
  *  - stamped with a DIFFERENT master → master_link_changed
+ *  - its WEBSITE account is archived or deleted (users.master_status, kept by
+ *    auth/masterStatus.ts) → account_closed (2026-11-26, ON-3 review fix: a
+ *    closed website account must not resume onto its hidden / anonymised row
+ *    for the rest of the token's 24 h; the sweep also bumps token_version)
  * A row with no master stamp is accepted: on prod most ticket rows carry
  * none (users.stats is TEXT and authWithTicket's stamp lookup cannot run
  * there), and the token itself is the server's attestation of the
@@ -227,5 +234,6 @@ export function checkResumeRow(claims: ResumeClaims, row: ResumeRow | null | und
   if (stats.mergedInto != null) return 'row_retired';
   const stamped = stats.masterUserId == null ? '' : String(stats.masterUserId).trim();
   if (stamped && stamped !== claims.masterUserId) return 'master_link_changed';
+  if (row.master_status === 'archived' || row.master_status === 'deleted') return 'account_closed';
   return null;
 }

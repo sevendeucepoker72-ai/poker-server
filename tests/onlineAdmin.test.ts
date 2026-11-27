@@ -14,10 +14,14 @@
  *   --experimental-vm-modules, as tests/masterMergeFold.test.ts).
  */
 import vm from 'vm';
-import { adminReasonFromMe, stillAdminFromMe, createOnlineAdmin, ADMIN_FROM_WEBSITE_ERROR, type OnlineAdminDeps, type OnlineAdminRow } from '../src/auth/onlineAdmin';
-import { createMasterMeClient, masterMeKey } from '../src/auth/masterMe';
-import { SRC, handlerSrc, load, slice } from './helpers/indexSource';
+import {
+  adminReasonFromMe, stillAdminFromMe, createOnlineAdmin, loginClaimSetsAdminMirror, ADMIN_FROM_WEBSITE_ERROR,
+  type OnlineAdminDeps, type OnlineAdminRow,
+} from '../src/auth/onlineAdmin';
+import { createMasterMeClient, masterMeKey, isDefinitiveMasterMe } from '../src/auth/masterMe';
+import { SRC, fnSrc, handlerSrc, load, slice } from './helpers/indexSource';
 import { findLegacyAdminSeedRows, retireLegacyAdminSeed } from '../scripts/retire-legacy-admin-seed';
+import { seedRetireMode, seedRetireMax, runSeedRetireBootOp, seedRetireStats } from '../src/auth/legacyAdminSeed';
 
 const M1 = '7cb738db-1111-4222-8333-444455556666';
 const M2 = '6d525ddf-aaaa-4bbb-8ccc-ddddeeeeffff';
@@ -148,6 +152,20 @@ describe('createOnlineAdmin.decide — per action, mirror only on a definitive a
     expect(b.admin.stats().mirrorFailed).toBe(1);
   });
 
+  it('S1 review fix: a leagueAdmin-only OIDC sign-in (claim is_admin TRUE until C7.3) leaves the mirror FALSE and writes no audit row', async () => {
+    // The sign-in path: the claim sets the mirror only under the kill switch (default: master decides).
+    expect(loginClaimSetsAdminMirror({})).toBe(false);
+    expect(loginClaimSetsAdminMirror({ ONLINE_ADMIN_FROM_MASTER: '1' })).toBe(false);
+    expect(loginClaimSetsAdminMirror({ ONLINE_ADMIN_FROM_MASTER: '0' })).toBe(true);
+    // So the row stays FALSE after the sign-in; the background decision then finds nothing to revoke.
+    const h = harness({ me: { roles: ['leagueAdmin', 'player'] }, row: { stats: { masterUserId: M1 }, is_admin: false } });
+    for (let i = 0; i < 3; i++) {
+      expect(await h.admin.decide({ userId: 5, masterUserId: M1 })).toEqual({ allowed: false, reason: 'not_site_admin' });
+    }
+    expect(h.writes).toEqual([]);
+    expect(h.audits).toEqual([]);
+  });
+
   it('kill switch ONLINE_ADMIN_FROM_MASTER=0: the legacy local column decides; the master is not asked', async () => {
     const yes = harness({ fromMaster: false, legacy: true, me: { roles: [] } });
     expect(await yes.admin.decide({ userId: 5, masterUserId: M1 })).toEqual({ allowed: true, reason: 'site_admin' });
@@ -193,6 +211,34 @@ describe('fetchMasterMe (auth/masterMe.ts, R-8) — one cached fetch', () => {
     t.tick(9_000); await t.c.fetch(M1); expect(t.urls.length).toBe(1);
     t.tick(2_000); await t.c.fetch(M1); expect(t.urls.length).toBe(2);
     expect(t.c.stats().joined).toBe(1);
+  });
+
+  it('S1 review fix (C7.1): a record with EMPTY / missing roles is cached only 10 s, so a site admin is not locked out for a minute', async () => {
+    let body: any = { success: true, data: { id: M1, roles: [] } };
+    let now = 1_000_000;
+    const urls: string[] = [];
+    const fetchImpl: any = async (url: string) => { urls.push(url); return { ok: true, status: 200, json: async () => body }; };
+    const c = createMasterMeClient({ baseUrl: () => 'https://m', bypassKey: () => 'k'.repeat(40), fetchImpl, now: () => now });
+    const admin = createOnlineAdmin({
+      fetchMe: (m) => c.fetch(m), loadRow: async () => ({ stats: { masterUserId: M1 }, is_admin: true }),
+      setMirror: async () => true, audit: () => {}, fromMaster: () => true, legacyIsAdmin: async () => false, log: () => {},
+    });
+    expect((await admin.decide({ userId: 5, masterUserId: M1 })).reason).toBe('admin_check_unavailable');
+    body = { success: true, data: { id: M1, roles: ['siteAdmin'] } };   // the master's roles query works again
+    now += 9_000;
+    expect((await admin.decide({ userId: 5, masterUserId: M1 })).reason).toBe('admin_check_unavailable');   // still the 10 s entry
+    now += 2_000;
+    expect((await admin.decide({ userId: 5, masterUserId: M1 })).reason).toBe('site_admin');                // 11 s: asked again
+    expect(urls.length).toBe(2);
+    // a definitive answer keeps the full 60 s; archived counts as definitive too
+    now += 59_000;
+    await c.fetch(M1);
+    expect(urls.length).toBe(2);
+    expect(isDefinitiveMasterMe({ roles: ['player'] })).toBe(true);
+    expect(isDefinitiveMasterMe({ roles: [], archived: true })).toBe(true);
+    expect(isDefinitiveMasterMe({ roles: [] })).toBe(false);
+    expect(isDefinitiveMasterMe({ id: M1 })).toBe(false);
+    expect(isDefinitiveMasterMe(null)).toBe(false);
   });
 
   it('no bypass key = no call (it would 401 under enforce) and null; a throw is null', async () => {
@@ -263,6 +309,29 @@ describe('src/index.ts wiring (ON-2)', () => {
     expect(ok.audits).toEqual(['ADMIN_TOGGLE_ADMIN_REFUSED']);
   });
 
+  it('S1 review fix: the OIDC sign-in grants the mirror from the claim ONLY under the kill switch (existing row and new row)', () => {
+    const fn = fnSrc('async function upsertOidcLocalUserLocked(');
+    expect(fn).toContain('if (isAdmin && loginClaimSetsAdminMirror() && !byMaster.is_admin && !byMaster.foldedFromMasterUserId) {');
+    expect(fn).toContain('isAdmin: isAdmin && loginClaimSetsAdminMirror(),');
+    expect(fn).not.toMatch(/^\s*isAdmin,\s*$/m);
+  });
+
+  it('S1 review fix: the legacy admin seed is retired by a BOOT op (RETIRE_LEGACY_ADMIN_SEED), the database is not reachable from the dev box', () => {
+    const boot = slice('const seedMode = seedRetireMode();', '\n  }\n');
+    expect(boot).toContain('runSeedRetireBootOp(getPool(), seedMode, seedRetireMax())');
+    expect(boot).toContain('90_000');
+    expect(slice("onlineAdmin: healthSection('onlineAdmin'", '})),')).toContain('seedRetire: { ...seedRetireStats }');
+    expect(seedRetireMode(undefined)).toBe('off');
+    expect(seedRetireMode('')).toBe('off');
+    expect(seedRetireMode('DRY-RUN')).toBe('dry-run');
+    expect(seedRetireMode('apply')).toBe('apply');
+    expect(seedRetireMode('yes')).toBe('off');
+    expect(seedRetireMax(undefined)).toBe(1);
+    expect(seedRetireMax('3')).toBe(3);
+    expect(seedRetireMax('-1')).toBe(1);
+    expect(seedRetireMax('x')).toBe(1);
+  });
+
   it('every sign-in with a master id syncs the mirror in the background (after loginResult)', () => {
     for (const via of ['oauthLogin', 'tokenLogin', 'authWithTicket', 'resumeSession', 'joinWithWaitlistContext']) {
       expect(SRC).toContain(`afterSignInIdentitySync(socket, '${via}'`);
@@ -320,6 +389,25 @@ describeDb('scripts/retire-legacy-admin-seed.ts (PGlite): dry run first, ban + a
     expect(a).toEqual([{ actor: 'SYSTEM:retire-legacy-admin-seed', action: 'ADMIN_SEED_RETIRED', details: { localUserId: 1, level: 31, chips: 2000000000 } }]);
     const again = await retireLegacyAdminSeed(pool, { apply: true });
     expect(again).toMatchObject({ matched: 0, retired: [] });
+  });
+
+  it('S1 review fix: the BOOT op - dry-run logs ids/counts and writes nothing; apply retires; above the max it refuses', async () => {
+    const lines: string[] = [];
+    const dry = await runSeedRetireBootOp(pool, 'dry-run', 1, (l) => lines.push(l));
+    expect(dry).toMatchObject({ mode: 'dry-run', status: 'dry_run', matched: 1, retired: 0, refused: null });
+    expect(lines.some((l) => l.includes('"event":"would_retire"') && l.includes('"localUserId":1'))).toBe(true);
+    expect(lines.join('\n')).not.toContain('5550001111');   // never the username (a phone number)
+    expect((await db.query('SELECT is_admin, banned FROM users WHERE id = 1')).rows[0]).toEqual({ is_admin: true, banned: false });
+    const applied = await runSeedRetireBootOp(pool, 'apply', 1, () => {});
+    expect(applied).toMatchObject({ mode: 'apply', status: 'done', matched: 1, retired: 1 });
+    expect((await db.query('SELECT is_admin, banned FROM users WHERE id = 1')).rows[0]).toEqual({ is_admin: false, banned: true });
+    expect((await db.query(`SELECT actor, action FROM audit_log`)).rows).toEqual([{ actor: 'SYSTEM:retire-legacy-admin-seed(boot)', action: 'ADMIN_SEED_RETIRED' }]);
+    await db.query(`INSERT INTO users (username, is_admin) VALUES ('5550002222', TRUE), ('5550003333', TRUE)`);
+    const refused = await runSeedRetireBootOp(pool, 'apply', 1, () => {});
+    expect(refused).toMatchObject({ status: 'refused', matched: 2, retired: 0 });
+    expect(seedRetireStats.status).toBe('refused');
+    expect((await db.query('SELECT COUNT(*)::int AS n FROM users WHERE banned = TRUE')).rows[0].n).toBe(1);
+    expect((await runSeedRetireBootOp(pool, 'off', 1, () => {})).status).toBe('off');
   });
 
   it('--apply is REFUSED when more rows match than --max (read the dry run first)', async () => {

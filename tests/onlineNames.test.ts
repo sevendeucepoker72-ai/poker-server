@@ -11,11 +11,11 @@
  */
 import vm from 'vm';
 import {
-  asciiFold, titleCaseName, publicNameFromParts, publicNameFromFullName, websiteNameFromMe,
+  asciiFold, titleCaseName, publicNameFromParts, publicNameFromFullName, websiteNameFromMe, looksLikeLoginSlug, publicNameFromClaim,
 } from '../src/auth/displayName';
 import {
   classifyLegacyName, createNameSync, planNameBackfill, applyDisplayNameIfUnchanged, runNameBackfill, nameBackfillMode,
-  NAME_BACKFILL_OP_ID, type NameRow, type NameSyncDeps,
+  isLoginSlugName, NAME_BACKFILL_OP_ID, type NameRow, type NameSyncDeps, type NameCasOptions,
 } from '../src/auth/onlineNames';
 import { SRC, fnSrc, slice } from './helpers/indexSource';
 
@@ -77,6 +77,22 @@ describe('C-1 shared vector table (display_name | first | last -> what others se
     expect(titleCaseName('1st')).toBe('1st');
   });
 
+  it('S1 review fix (DEC-2: login usernames are staff-only): the OIDC claim of an account with no first / last name is its SLUG - never a public name', () => {
+    // auth-server extraTokenClaims: username = [firstName, lastName].join(' ') || user.username
+    for (const slug of ['josh.hall2', 'jacob.barshay', 'Mary.Smith', 'mike22', 'john_doe.3']) {
+      expect(looksLikeLoginSlug(slug)).toBe(true);
+      expect(publicNameFromClaim(slug)).toBeNull();
+    }
+    expect(publicNameFromFullName('josh.hall2', null)).toBe('Josh.hall2');   // what the door stored before the fix
+    for (const [claim, want] of [['John Smith', 'John S.'], ['john', 'John'], ['Mary Ann Smith', 'Mary S.'], ['José Núñez', 'Jose N.'], ["O'Neil", "O'Neil"]] as const) {
+      expect(looksLikeLoginSlug(claim)).toBe(false);
+      expect(publicNameFromClaim(claim)).toBe(want);
+    }
+    expect(publicNameFromClaim('J.R. Smith')).toBeNull();   // a false positive only costs the first-sign-in name (the sync fills it)
+    expect(publicNameFromClaim('')).toBeNull();
+    expect(publicNameFromClaim(null)).toBeNull();
+  });
+
   it('websiteNameFromMe: the API displayName when valid (never its "Player"), else First L., else null', () => {
     expect(websiteNameFromMe({ displayName: 'Ace High', firstName: 'Josh', lastName: 'Hall' })).toBe('Ace High');
     expect(websiteNameFromMe({ displayName: 'Player', firstName: 'Josh', lastName: 'Hall' })).toBe('Josh H.');
@@ -87,9 +103,9 @@ describe('C-1 shared vector table (display_name | first | last -> what others se
 });
 
 describe('the three sign-in doors store the PUBLIC name (src/index.ts)', () => {
-  it('OIDC (oauthLogin / tokenLogin): publicNameFromFullName of the claim, never the claim itself', () => {
+  it('OIDC (oauthLogin / tokenLogin): publicNameFromClaim of the claim (First L., never the login slug), never the claim itself', () => {
     const fn = fnSrc('async function upsertOidcLocalUserLocked(');
-    expect(fn).toContain('const publicName = publicNameFromFullName(displayName, null);');
+    expect(fn).toContain('const publicName = publicNameFromClaim(displayName);');
     expect(fn).toContain('displayName: publicName,');
     expect(fn).toContain("newRowStats: { displayNameSource: 'website', websiteName: publicName }");
     expect(fn).not.toMatch(/accountDisplayName\(displayName\)/);
@@ -124,29 +140,52 @@ describe('classifyLegacyName — which stored names the player never chose', () 
     ['empty', row(null), 'website'],
     ['a short chosen name', row('Ace', {}), 'player'],
     ['a name the player typed', row('RiverRat'), 'player'],
+    // S1 review fix: names the old doors made that the player never chose
+    ['the login slug the ticket door stored (stats.masterUsername)', row('josh.hall2', { masterUsername: 'josh.hall2' }), 'website'],
+    ['the slug, re-cased', row('Josh.Hall2', { masterUsername: 'josh.hall2' }), 'website'],
+    ['the slug as an OIDC claim (masterDisplayName)', row('Josh.hall2', { masterDisplayName: 'josh.hall2' }), 'website'],
+    ['a phone number the ticket door stored', row('3035550100'), 'website'],
+    ['a mangled non-ASCII name', row('John ?.'), 'website'],
+    ['a chosen name with a few digits', row('Ace22'), 'player'],
+    ['an international name chosen before the ASCII rule (never auto-rewritten)', row('João'), 'player'],
   ])('%s', (_l, r, want) => {
     expect(classifyLegacyName(r, me)).toBe(want);
+  });
+  it('the /me username (the slug) counts as the website\'s too', () => {
+    expect(classifyLegacyName(row('jane.doe3'), { username: 'jane.doe3', firstName: 'Jane', lastName: 'Doe' })).toBe('website');
+    expect(classifyLegacyName(row('jane.doe3'), { firstName: 'Jane', lastName: 'Doe' })).toBe('player');   // nothing says it is hers
   });
   it('the current website display name counts as the website\'s', () => {
     expect(classifyLegacyName(row('Ace High'), { displayName: 'Ace High', firstName: 'John', lastName: 'Smith' })).toBe('website');
   });
 });
 
-function syncHarness(o: { row: NameRow | null; me?: unknown; follow?: boolean; casOk?: boolean }) {
+/**
+ * applyName records every write. `applied` = renames (old !== new); `patched` = the stamps (old === new, only the
+ * stats patch changes). `lockedSource` = the source a concurrent write left on the row by the time the sync's locked
+ * compare-and-set runs: the fake refuses it exactly as applyDisplayNameIfUnchanged does (refuseSources).
+ */
+function syncHarness(o: { row: NameRow | null; me?: unknown; follow?: boolean; casOk?: boolean; lockedSource?: string }) {
   const calls: string[] = [];
   const applied: any[] = [];
   const patched: any[] = [];
+  const opts: Array<NameCasOptions | undefined> = [];
   const renamed: any[] = [];
   const deps: NameSyncDeps = {
     fetchMe: async (m) => { calls.push(`me:${m}`); return o.me === undefined ? { firstName: 'John', lastName: 'Smith' } : o.me; },
     readRow: async () => o.row,
-    applyName: async (id, oldN, newN, patch) => { applied.push([id, oldN, newN, patch]); return o.casOk !== false; },
-    patchStats: async (id, patch) => { patched.push([id, patch]); },
+    applyName: async (id, oldN, newN, patch, opt) => {
+      opts.push(opt);
+      if (o.casOk === false) return false;
+      if (o.lockedSource && opt?.refuseSources?.includes(o.lockedSource)) return false;
+      if (oldN === newN) patched.push([id, patch]); else applied.push([id, oldN, newN, patch]);
+      return true;
+    },
     followEnabled: () => o.follow !== false,
     onRenamed: (id, n) => renamed.push([id, n]),
     log: () => {},
   };
-  return { sync: createNameSync(deps), calls, applied, patched, renamed };
+  return { sync: createNameSync(deps), calls, applied, patched, opts, renamed };
 }
 
 describe('createNameSync — the website follow (own row, compare-and-set, never a chosen name)', () => {
@@ -221,6 +260,26 @@ describe('createNameSync — the website follow (own row, compare-and-set, never
     expect(await done.sync.sync(7, M)).toBe('unchanged');
     expect(done.patched).toEqual([]);
   });
+
+  it('S1 review fix: a setDisplayName that commits between the read and the write wins - the website stamp / rename are refused under the lock', async () => {
+    // The player re-saved the SAME name as his own ('player') after the sync read the row: the name compare
+    // alone passes, the source guard refuses the 'website' stamp (it would make the next sign-in replace it).
+    const stamp = syncHarness({ row: own('John S.'), lockedSource: 'player' });
+    expect(await stamp.sync.sync(7, M)).toBe('raced');
+    expect(stamp.patched).toEqual([]);
+    expect(stamp.opts).toEqual([{ refuseSources: ['player', 'staff'] }]);
+    // staff picked a name meanwhile: the rename is refused too
+    const rename = syncHarness({ row: own('John Smith', { masterDisplayName: 'John Smith' }), lockedSource: 'staff' });
+    expect(await rename.sync.sync(7, M)).toBe('raced');
+    expect(rename.applied).toEqual([]);
+    expect(rename.renamed).toEqual([]);
+    expect(rename.opts).toEqual([{ refuseSources: ['player', 'staff'] }]);
+    // the 'player' classification stamp is written only while the row still has NO source
+    const typed = syncHarness({ row: own('RiverRat'), lockedSource: 'staff' });
+    expect(await typed.sync.sync(7, M)).toBe('skipped_player');
+    expect(typed.patched).toEqual([]);
+    expect(typed.opts).toEqual([{ refuseSources: ['website', 'player', 'staff'] }]);
+  });
 });
 
 describe('planNameBackfill (C-18) — only untouched full names and stray dots; never Player, never NULL', () => {
@@ -244,6 +303,21 @@ describe('planNameBackfill (C-18) — only untouched full names and stray dots; 
       { id: 3, old: 'Bo .', next: 'Bo', reason: 'stray_dot' },
     ]);
     expect(plan).toMatchObject({ candidates: 4, skipped: { no_valid_name: 1 }, byReason: { full_name: 2, stray_dot: 2 } });
+  });
+
+  it('S1 review fix: (c) login_slug - a stored slug becomes "First L." of a real stamped full name, else it is skipped (counted)', () => {
+    const plan = planNameBackfill([
+      r(1, 'josh.hall2', { masterUserId: M, masterUsername: 'josh.hall2' }),                                   // ticket door, no full name known
+      r(2, 'Josh.hall2', { masterUserId: M, masterDisplayName: 'josh.hall2' }),                                // OIDC slug claim
+      r(3, 'ann.lee', { masterUserId: M, masterUsername: 'ann.lee', masterDisplayName: 'Ann Lee' }),           // a full name was stamped later
+      r(4, 'Ace', { masterUserId: M, masterUsername: 'ace.high' }),                                            // chosen: not the slug
+      r(5, 'bo.diddley', { masterUserId: M, masterUsername: 'bo.diddley', displayNameSource: 'player' }),      // has a source
+    ]);
+    expect(plan.changes).toEqual([{ id: 3, old: 'ann.lee', next: 'Ann L.', reason: 'login_slug' }]);
+    expect(plan).toMatchObject({ candidates: 3, skipped: { no_valid_name: 2 }, byReason: { login_slug: 3 } });
+    expect(isLoginSlugName('JOSH.HALL2', { masterUsername: 'josh.hall2' })).toBe(true);
+    expect(isLoginSlugName('Cher', { masterDisplayName: 'Cher' })).toBe(false);   // a one-word real name is not a slug
+    expect(isLoginSlugName('', { masterUsername: 'x.y' })).toBe(false);
   });
 
   it('ONLINE_NAME_BACKFILL modes', () => {
@@ -298,6 +372,41 @@ describeDb('applyDisplayNameIfUnchanged + runNameBackfill on Postgres (PGlite)',
     expect(JSON.parse(r.stats)).toEqual({ masterUserId: M, masterDisplayName: 'John Smith', handsPlayed: 4, displayNameSource: 'website', websiteName: 'John S.' });
     expect(await applyDisplayNameIfUnchanged(pool, 1, 'John Smith', 'Other', {})).toBe(false);
     expect((await name(1)).display_name).toBe('John S.');
+  });
+
+  it('S1 review fix: refuseSources - the locked row\'s source is checked under the lock; a setDisplayName racing the sync keeps the player\'s name for good', async () => {
+    // pure CAS guard
+    await pool.query(`UPDATE users SET stats = $2 WHERE id = $1`, [1, JSON.stringify({ masterUserId: M, displayNameSource: 'player' })]);
+    expect(await applyDisplayNameIfUnchanged(pool, 1, 'John Smith', 'John Smith', { displayNameSource: 'website', websiteName: 'John Smith' }, [], { refuseSources: ['player', 'staff'] })).toBe(false);
+    expect(JSON.parse((await name(1)).stats).displayNameSource).toBe('player');
+    expect(await applyDisplayNameIfUnchanged(pool, 1, 'John Smith', 'John Smith', { note: 'x' }, [], { refuseSources: ['staff'] })).toBe(true);
+
+    // the race end to end: the sync reads row 3 (no source), then the player saves "Rita R." as her own
+    // (setDisplayName: same name, stamp 'player', one locked write) BEFORE the sync's stamp lands.
+    await pool.query(`UPDATE users SET display_name = 'Rita R.', stats = $1 WHERE id = 3`, [JSON.stringify({ masterUserId: OTHER })]);
+    let raced = false;
+    const deps: NameSyncDeps = {
+      fetchMe: async () => ({ firstName: 'Rita', lastName: 'Reyes' }),
+      readRow: async (id) => {
+        const r = (await pool.query('SELECT id, display_name, stats, banned FROM users WHERE id = $1', [id])).rows[0];
+        if (!raced) {
+          raced = true;
+          await pool.query(`UPDATE users SET stats = $2 WHERE id = $1`, [id, JSON.stringify({ masterUserId: OTHER, displayNameSource: 'player' })]);
+        }
+        return { id: Number(r.id), display_name: r.display_name, stats: r.stats, banned: r.banned };
+      },
+      applyName: (id, o, n, p, opt) => applyDisplayNameIfUnchanged(pool, id, o, n, p, [], opt),
+      followEnabled: () => true,
+      onRenamed: () => {},
+      log: () => {},
+    };
+    const sync = createNameSync(deps);
+    expect(await sync.sync(3, OTHER)).toBe('raced');
+    expect(JSON.parse((await name(3)).stats).displayNameSource).toBe('player');   // NOT stamped back to 'website'
+    // the website renames her later: the next sign-in never follows it
+    const later = createNameSync({ ...deps, fetchMe: async () => ({ displayName: 'Queen Rita', firstName: 'Rita', lastName: 'Reyes' }) });
+    expect(await later.sync(3, OTHER)).toBe('skipped_player');
+    expect((await name(3)).display_name).toBe('Rita R.');
   });
 
   it('dry-run changes no row; apply once with the undo record; a second apply is a no-op; undo restores', async () => {

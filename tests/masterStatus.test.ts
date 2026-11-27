@@ -14,6 +14,7 @@ import vm from 'vm';
 import {
   nextMasterStatus, anonymisedUsername, sweepIntervalMs, fetchAccountStatuses, ensureMasterStatusColumns,
   runMasterStatusSweep, masterAccountStatusStats, ANONYMISE_STATS_KEYS, ACCOUNT_STATUS_ROUTE, type MasterAccountStatusHealth,
+  applySweepAnswer, markDeletedAndAnonymise, sameMasterId,
 } from '../src/auth/masterStatus';
 import * as publicIdentity from '../src/social/publicIdentity';
 import * as economyDb from '../src/economy/economyDb';
@@ -59,6 +60,22 @@ describe('pure rules', () => {
     expect(sweepIntervalMs('-5')).toBe(1_800_000);
     expect(sweepIntervalMs('1000')).toBe(60_000);
     expect(sweepIntervalMs('600000')).toBe(600_000);
+  });
+
+  it('sameMasterId: hyphens / case ignored; blanks never match', () => {
+    expect(sameMasterId(A, A.replace(/-/g, '').toUpperCase())).toBe(true);
+    expect(sameMasterId(` ${A} `, A)).toBe(true);
+    expect(sameMasterId(A, B)).toBe(false);
+    expect(sameMasterId('', '')).toBe(false);
+    expect(sameMasterId(undefined, null)).toBe(false);
+  });
+
+  it('S1 review fix: adminClearIdentityStamp clears an archived status with the stamp (deleted stays), only when the column is proven', () => {
+    const h = slice("socket.on('adminClearIdentityStamp'", "auditLog(auth.username, 'ADMIN_CLEAR_IDENTITY_STAMP'");
+    expect(h).toContain('masterAccountStatusStats.columnReady');
+    expect(h).toContain("master_status = CASE WHEN master_status = 'archived' THEN NULL ELSE master_status END");
+    expect(h).toContain("master_status_at = CASE WHEN master_status = 'archived' THEN NOW() ELSE master_status_at END");
+    expect(h).toContain("'UPDATE users SET stats = $1 WHERE id = $2'");
   });
 
   it('the anonymise list removes the name / phone / slug / client keys, never masterUserId', () => {
@@ -176,7 +193,7 @@ describeDb('the sweep on Postgres (PGlite)', () => {
     pool = adapter(db);
     await pool.query(`CREATE TABLE users (id SERIAL PRIMARY KEY, username TEXT UNIQUE NOT NULL, display_name TEXT, chips BIGINT DEFAULT 50000,
       level INT DEFAULT 1, stats TEXT DEFAULT '{}', is_admin BOOLEAN DEFAULT FALSE, banned BOOLEAN DEFAULT FALSE,
-      customization JSONB NOT NULL DEFAULT '{}', preferences JSONB NOT NULL DEFAULT '{}')`);
+      customization JSONB NOT NULL DEFAULT '{}', preferences JSONB NOT NULL DEFAULT '{}', token_version INTEGER DEFAULT 0)`);
     audits = [];
     st = fresh();
   });
@@ -219,6 +236,12 @@ describeDb('the sweep on Postgres (PGlite)', () => {
     await runMasterStatusSweep(deps, st);
     expect(asked).toEqual([[A, B, C, D, E]]);   // tombstone + unstamped guest never asked
     expect((await user(a)).master_status).toBe('archived');
+    // S1 review fix: hiding a row revokes its resume / legacy tokens (token_version + 1); nothing else does
+    expect((await user(a)).token_version).toBe(1);
+    expect((await user(b)).token_version).toBe(1);
+    expect((await user(c)).token_version).toBe(0);
+    expect((await user(d)).token_version).toBe(0);   // an Unarchive lists the row again, no bump
+    expect((await user(e)).token_version).toBe(0);   // 'deleted' is never re-applied
     const rb = await user(b);
     expect(rb).toMatchObject({ master_status: 'deleted', display_name: null, username: `deleted:${b}`, customization: {}, preferences: {} });
     expect(Number(rb.chips)).toBe(123456);   // money and progress are KEPT
@@ -245,6 +268,49 @@ describeDb('the sweep on Postgres (PGlite)', () => {
     } finally {
       publicIdentity.setListableMasterStatusFilter(false);
     }
+  });
+
+  it('S1 review fix: a fold that RE-KEYS the row to the keeper while the sweep awaits the master - the loser\'s archived / deleted answer is NOT written', async () => {
+    await ensureMasterStatusColumns(pool);
+    const K = '12345678-9999-4999-8999-999999999999';
+    const ins = async (username: string, display: string, stats: object) =>
+      Number((await pool.query('INSERT INTO users (username, display_name, stats) VALUES ($1, $2, $3) RETURNING id', [username, display, JSON.stringify(stats)])).rows[0].id);
+    const arch = await ins(`m:${A}`, 'Ann L.', { masterUserId: A, masterUsername: 'ann.lee' });
+    const del = await ins(`m:${B}`, 'Bob S.', { masterUserId: B, masterUsername: 'bob.smith', handsPlayed: 3 });
+    const fetchImpl: any = async (_url: string, init: any) => {
+      const { ids } = JSON.parse(init.body);
+      // the fold commits in this window: both rows now belong to keeper K (and their status is cleared)
+      await pool.query(`UPDATE users SET stats = $2, master_status = NULL WHERE id = $1`, [arch, JSON.stringify({ masterUserId: K, rekeyedFromMasterUserId: A })]);
+      await pool.query(`UPDATE users SET stats = $2, master_status = NULL WHERE id = $1`, [del, JSON.stringify({ masterUserId: K.toUpperCase().replace(/-/g, ''), rekeyedFromMasterUserId: B, handsPlayed: 3 })]);
+      const map: Record<string, any> = { [A]: { found: true, archived: true, deleted: false }, [B]: { found: true, archived: true, deleted: true } };
+      return { ok: true, status: 200, json: async () => ({ success: true, accounts: ids.map((id: string) => ({ id, ...map[id] })) }) };
+    };
+    await runMasterStatusSweep({ pool, baseUrl: () => 'https://m', token: () => 'tok', audit: (x: string, y: string, z: any) => audits.push([x, y, z]), fetchImpl, log: () => {} }, st);
+    const ra = await user(arch);
+    expect(ra.master_status).toBeNull();          // the keeper's live row stays listed
+    expect(ra.token_version).toBe(0);
+    const rd = await user(del);
+    expect(rd).toMatchObject({ master_status: null, display_name: 'Bob S.', username: `m:${B}`, token_version: 0 });   // never anonymised
+    expect(JSON.parse(rd.stats).handsPlayed).toBe(3);
+    expect(audits).toEqual([]);
+    expect(st).toMatchObject({ checked: 2, hiddenArchived: 0, hiddenDeleted: 0, anonymised: 0, ownerChanged: 2 });
+  });
+
+  it('S1 review fix: applySweepAnswer decides from the LOCKED row (same master in another spelling still counts; a tombstone never)', async () => {
+    await ensureMasterStatusColumns(pool);
+    const id = Number((await pool.query('INSERT INTO users (username, stats) VALUES ($1, $2) RETURNING id', [`m:${A}`, JSON.stringify({ masterUserId: A.replace(/-/g, '').toUpperCase() })])).rows[0].id);
+    const ans = (o: object) => ({ id: A, found: true, archived: false, deleted: false, ...o });
+    expect(await applySweepAnswer(pool, id, A, ans({ archived: true }))).toBe('archived');
+    expect(await applySweepAnswer(pool, id, A, ans({ archived: true }))).toBe('no_change');   // already archived under the lock
+    expect(await applySweepAnswer(pool, id, A, ans({}))).toBe('unhidden');
+    expect(await applySweepAnswer(pool, id, B, ans({ archived: true }))).toBe('owner_changed');
+    expect(await applySweepAnswer(pool, 99999, A, ans({ archived: true }))).toBe('gone');
+    const tomb = Number((await pool.query('INSERT INTO users (username, stats) VALUES ($1, $2) RETURNING id', ['merged-1', JSON.stringify({ masterUserId: A, mergedInto: id })])).rows[0].id);
+    expect(await markDeletedAndAnonymise(pool, tomb, A)).toBe(false);
+    expect((await user(tomb)).master_status).toBeNull();
+    expect(await markDeletedAndAnonymise(pool, id, A)).toBe(true);
+    expect(await markDeletedAndAnonymise(pool, id, A)).toBe(false);   // once
+    expect((await user(id)).token_version).toBe(2);   // archived (+1), deleted (+1)
   });
 
   it('fail open: the master route not deployed (404) / unreachable changes nothing; no column = no sweep', async () => {

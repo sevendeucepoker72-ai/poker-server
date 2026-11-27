@@ -2722,3 +2722,13 @@ ONLINE_NAME_BACKFILL
 online_public_names_2026_11
 [name-backfill]
 healthSection('identityGuard.nameSync'
+# 2026-11-26 (players/profiles build, S1 review fixes) - the status sweep writes only while the row still belongs to
+# the master asked (ownerChanged) and bumps token_version when it hides a row; resume refuses a closed account
+# (account_closed); the backfill also shortens stored login slugs (login_slug); the name sync never stamps over a
+# player / staff source (refuseSources); the legacy admin seed is retired by a boot op (RETIRE_LEGACY_ADMIN_SEED).
+ownerChanged
+account_closed
+login_slug
+refuseSources
+RETIRE_LEGACY_ADMIN_SEED
+[retire-seed]

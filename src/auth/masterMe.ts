@@ -12,10 +12,11 @@
  *     `firstName`, `lastName`.
  * The fold branch keeps its own `fetchMasterArchived` (masterMergeFold.ts).
  *
- * Rules: 4 s timeout; answers cached 60 s and failures (null) 10 s, at most
- * 500 entries; concurrent asks for one id share one request; null on a non-200,
- * a network error, a timeout, a body that is not an object, or no bypass key
- * (the call would 401 under REQUIRE_AUTH_ENFORCE=1). Never throws. Never logs
+ * Rules: 4 s timeout; definitive answers (roles listed, or archived) cached 60 s;
+ * failures (null) and records with no / EMPTY roles 10 s; at most 500 entries;
+ * concurrent asks for one id share one request; null on a non-200, a network
+ * error, a timeout, a body that is not an object, or no bypass key (the call
+ * would 401 under REQUIRE_AUTH_ENFORCE=1). Never throws. Never logs
  * the body (it is a person's record).
  */
 
@@ -63,6 +64,20 @@ export function masterMeKey(masterUserId: unknown): string {
   if (!UUID_RE.test(s)) return s;
   const h = s.replace(/-/g, '').toLowerCase();
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+/**
+ * Review fix (2026-11-26, S1; contract auth C7.1: "admin_check_unavailable is not cached
+ * longer than 10 s"): a record counts as a DEFINITIVE answer - kept the full 60 s - only when
+ * it says `archived: true` or lists at least one role. A record with no roles (missing or
+ * EMPTY) is what the master's best-effort roles query returns when it fails (users.js getUserMe
+ * public-safe path: `catch (e) { best-effort }` -> roles []); the admin decision maps it to
+ * admin_check_unavailable (Pattern C), so it is kept only the failure TTL and asked again soon.
+ */
+export function isDefinitiveMasterMe(me: MasterMeAnswer | null | undefined): boolean {
+  if (!me) return false;
+  if (me.archived === true) return true;
+  return Array.isArray(me.roles) && me.roles.length > 0;
 }
 
 function asRecord(body: unknown): MasterMeAnswer | null {
@@ -126,7 +141,8 @@ export function createMasterMeClient(opts: MasterMeOptions = {}): MasterMeClient
       if (!key) return null;
       const hit = cache.get(key);
       if (hit) {
-        const ttl = hit.me ? answerTtl : nullTtl;
+        // A failure (null) or a record with no roles: the 10 s TTL (isDefinitiveMasterMe).
+        const ttl = isDefinitiveMasterMe(hit.me) ? answerTtl : nullTtl;
         if (now() - hit.at < ttl) { st.cacheHits++; return hit.me; }
         cache.delete(key);
       }

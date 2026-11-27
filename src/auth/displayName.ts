@@ -68,8 +68,13 @@ export function accountDisplayName(raw: unknown): string {
 // it passes the display-name rule, otherwise "First L." built from the LEGAL
 // names (Title Case, accents folded, never "First ." / "First ?."), otherwise
 // the fallback. poker-server STORES names, so every storage caller passes
-// `fallback = null` (contract R-7: 'Player' is never stored; null = no valid
-// name). Full surnames are staff-only: a new .online row never stores one.
+// `fallback = null` (contract R-7; null = no valid name). NOTE (review fix
+// 2026-11-26): a NEW or phone-ADOPTED row whose name is null still stores
+// 'Player' today - createOrAdoptMasterRow (masterRow.ts) runs the name through
+// accountDisplayName, whose fallback is 'Player' - until ON-8 (contract C8.1)
+// changes exactly those two call sites. The website follow and the backfill
+// never write 'Player'. Full surnames are staff-only: a new .online row never
+// stores one.
 // ---------------------------------------------------------------------------
 
 /** All whitespace runs -> one space, trimmed. Non-strings -> ''. */
@@ -122,6 +127,33 @@ export function publicNameFromFullName(full: unknown, fallback: string | null = 
   const words = collapseName(full).split(' ').filter(Boolean);
   if (words.length === 0) return fallback;
   return publicNameFromParts(words[0], words.length > 1 ? words[words.length - 1] : '', fallback);
+}
+
+/**
+ * Review fix (2026-11-26, S1; DEC-2: login usernames are STAFF-ONLY) - true when a
+ * sign-in name is a master LOGIN SLUG, not a person's name. The auth-server `username`
+ * claim is `[firstName, lastName].join(' ') || user.username`, so an account with no first
+ * or last name signs in with its slug (`first.last` + an optional number, users.js
+ * createUser). Slug shape: a digit anywhere, or a dot BETWEEN two letters / digits
+ * ("josh.hall2", "jacob.barshay", "mike22"). A real name like "J.R. Smith" also matches;
+ * that only costs the row its first-sign-in name (null -> the sign-in sync then applies
+ * the website's own name), never leaks anything.
+ */
+export function looksLikeLoginSlug(v: unknown): boolean {
+  const t = collapseName(v);
+  if (!t) return false;
+  return /\d/.test(t) || /[A-Za-z0-9]\.[A-Za-z0-9]/.test(t);
+}
+
+/**
+ * The PUBLIC name a row stores for the OIDC `username` claim ("First Last" -> "First L."),
+ * or null: never the login slug an account with no first / last name signs in with
+ * (looksLikeLoginSlug), never 'Player' (storage callers; the row's name then comes from the
+ * website through the sign-in sync).
+ */
+export function publicNameFromClaim(claim: unknown): string | null {
+  if (looksLikeLoginSlug(claim)) return null;
+  return publicNameFromFullName(claim, null);
 }
 
 /**

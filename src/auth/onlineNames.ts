@@ -16,26 +16,31 @@
  * Sign-in sync (`createNameSync(...).sync`, run AFTER loginResult, never blocking a sign-in):
  *   1. source = stats.displayNameSource, else classifyLegacyName(row, me): 'website' when the
  *      stored name is one this server or the website produced (the untouched full claim name, the
- *      website's "First L.", the old ticket "First L." / "First .", "Player", empty), else 'player'.
+ *      website's "First L.", the old ticket "First L." / "First .", "Player", empty, the login
+ *      slug, a phone number, a mangled '?' name), else 'player'.
  *   2. 'player' / 'staff': stamp the source if missing; never rename.
  *   3. 'website': the website name (websiteNameFromMe) differs -> compare-and-set display_name +
  *      stats in ONE locked transaction (a concurrent setDisplayName wins), every live session of
  *      the account takes it and gets `profileNameUpdated {displayName, source:'website'}`.
  *      Website names are not uniqueness-checked (two real "Mike S." may both have it).
+ *   Every write of steps 1-3 (the stamps too) is that locked compare-and-set, refused when the
+ *   locked row's source is 'player' / 'staff' (review fix, S1).
  *   Only on the account's OWN row (stats.masterUserId = the signer; a fold-followed keeper row or
  *   a tombstone / claimed guest / banned row is never renamed). Kill switch
- *   ONLINE_NAME_FOLLOW_WEBSITE=0 (step 3 off). 'Player' is never stored (R-7).
+ *   ONLINE_NAME_FOLLOW_WEBSITE=0 (step 3 off). The follow never stores 'Player' (R-7).
  *
  * One-time backfill (ONLINE_NAME_BACKFILL = dry-run | apply | undo; unset = off): the linked rows
  * with no source whose name is (a) the untouched full claim name (2+ words) -> "First L.", or
- * (b) a stray "<word> ." -> the word when it passes the rule (else skipped `no_valid_name`).
- * Compare-and-set per row, undo record kept. one_time_ops `online_public_names_2026_11`.
+ * (b) a stray "<word> ." -> the word when it passes the rule (else skipped `no_valid_name`), or
+ * (c) the account's login slug -> "First L." of a real full claim name when one is stamped (else
+ * skipped `no_valid_name`; the sign-in follow fixes it). Compare-and-set per row, undo record
+ * kept. one_time_ops `online_public_names_2026_11`.
  */
 import type { Pool, PoolClient } from 'pg';
 import { parseStatsColumn } from './loginIdentity';
 import {
   collapseName, isWhitelistDisplayName, toWhitelistDisplayName, publicNameFromParts, publicNameFromFullName,
-  websiteNameFromMe, DISPLAY_NAME_FALLBACK,
+  websiteNameFromMe, looksLikeLoginSlug, DISPLAY_NAME_FALLBACK,
 } from './displayName';
 
 export type NameSource = 'website' | 'player' | 'staff';
@@ -65,12 +70,24 @@ export function storedNameSource(stats: unknown): NameSource | null {
 /**
  * A row with no recorded source: 'website' when its name is one a sign-in door or the website
  * produced (the player never chose it), else 'player'. Case-insensitive, whitespace-collapsed.
+ *
+ * Review fix (2026-11-26, S1; DEC-2 "login usernames are staff-only") - also 'website':
+ *   - the account's LOGIN SLUG (stats.masterUsername, stamped by the ticket / waitlist doors,
+ *     or the /me `username`): the old Play Online ticket and waitlist builders stored
+ *     `masterUser.username` as the name when the master had no firstName;
+ *   - a name with 7+ digits: the old ticket builder's phone fallback stored the phone number
+ *     as the name; it fails the display rule, so others are shown 'Player' instead of it (DEC-2:
+ *     a name that fails the rule shows "First L.", which the website follow then stores);
+ *   - a name with a '?' (a mangled non-ASCII name): setDisplayName never accepted '?'.
+ * Other names that fail today's rule (an international name chosen before the 2026-05-13 ASCII
+ * rule) stay the player's (CLAUDE.md: existing non-conforming names are not auto-rewritten).
  */
 export function classifyLegacyName(row: Pick<NameRow, 'display_name' | 'stats'>, me: unknown): 'website' | 'player' {
   const cur = lc(row.display_name);
   if (!cur) return 'website';
   if (/^\S+ \.$/.test(collapseName(row.display_name))) return 'website';   // the old ticket "First ." (no last name)
   if (cur === DISPLAY_NAME_FALLBACK.toLowerCase()) return 'website';
+  if ((cur.match(/\d/g) || []).length >= 7 || cur.includes('?')) return 'website';   // a phone / a mangled name
   const stats = parseStatsColumn(row.stats);
   const m = (me && typeof me === 'object' ? me : {}) as Record<string, unknown>;
   const first = collapseName(m.firstName);
@@ -88,6 +105,12 @@ export function classifyLegacyName(row: Pick<NameRow, 'display_name' | 'stats'>,
   }
   add(publicNameFromParts(m.firstName, m.lastName, null));                 // the website's "First L."
   add(websiteNameFromMe(me));                                              // the current website name
+  // The login slug the old ticket / waitlist builders stored (review fix, S1).
+  for (const slug of [stats.masterUsername, m.username]) {
+    if (typeof slug !== 'string') continue;
+    add(slug);
+    add(toWhitelistDisplayName(slug));
+  }
   return candidates.has(cur) ? 'website' : 'player';
 }
 
@@ -108,14 +131,27 @@ export interface NameSyncStats {
   errors: number;
 }
 
+/** Options of the locked compare-and-set (applyDisplayNameIfUnchanged). */
+export interface NameCasOptions {
+  /** ROLLBACK (resolve false) when the LOCKED row's stats.displayNameSource is one of these. */
+  refuseSources?: readonly string[];
+}
+
+/** The sources a website write must never overwrite (a name the player or staff chose). */
+export const CHOSEN_NAME_SOURCES: readonly NameSource[] = ['player', 'staff'];
+
 export interface NameSyncDeps {
   /** fetchMasterMe (auth/masterMe.ts). */
   fetchMe: (masterUserId: string) => Promise<unknown | null>;
   readRow: (userId: number) => Promise<NameRow | null>;
-  /** Locked compare-and-set of display_name + a stats patch (applyDisplayNameIfUnchanged). */
-  applyName: (userId: number, oldName: string | null, newName: string, statsPatch: Record<string, string>) => Promise<boolean>;
-  /** Atomic stats patch (mergeUserStats). */
-  patchStats: (userId: number, patch: Record<string, string>) => Promise<void>;
+  /**
+   * Locked compare-and-set of display_name + a stats patch (applyDisplayNameIfUnchanged).
+   * Review fix (S1): EVERY sync write goes through it with a source guard - the stamps too
+   * (they were a plain stats patch, so a setDisplayName committing between the sync's read and
+   * its stamp got its 'player' source overwritten with 'website', and the next sign-in then
+   * replaced the chosen name).
+   */
+  applyName: (userId: number, oldName: string | null, newName: string | null, statsPatch: Record<string, string>, opts?: NameCasOptions) => Promise<boolean>;
   /** false = ONLINE_NAME_FOLLOW_WEBSITE=0. */
   followEnabled: () => boolean;
   /** Live sessions take the name + `profileNameUpdated`. */
@@ -158,22 +194,27 @@ export function createNameSync(deps: NameSyncDeps): { sync(userId: number, maste
         const me = await deps.fetchMe(masterUserId);
         if (!me) return done('fetch_failed');
         if ((me as any).archived === true) return done('skipped_row');
+        const cur = row.display_name ?? null;
         // No recorded source: a name the player typed himself is recorded as his and kept.
+        // Locked: stamped only while the row still has NO source and the same name.
         if (!stored && classifyLegacyName(row, me) === 'player') {
-          await deps.patchStats(userId, { displayNameSource: 'player' });
+          await deps.applyName(userId, cur, cur, { displayNameSource: 'player' }, { refuseSources: NAME_SOURCES });
           return done('skipped_player');
         }
         const next = websiteNameFromMe(me);
         if (!next) return done('no_name');
         if (!deps.followEnabled()) return done('follow_off');
-        if (next === row.display_name) {
+        // The website stamp and the rename: locked, refused when the player / staff chose a
+        // name since the read above (the name compare alone misses a re-save of the same name).
+        const guard: NameCasOptions = { refuseSources: CHOSEN_NAME_SOURCES };
+        if (next === cur) {
           if (stored !== 'website' || stats.websiteName !== next) {
-            await deps.patchStats(userId, { displayNameSource: 'website', websiteName: next });
-            return done('stamped');
+            const stamped = await deps.applyName(userId, cur, cur, { displayNameSource: 'website', websiteName: next }, guard);
+            return done(stamped ? 'stamped' : 'raced');
           }
           return done('unchanged');
         }
-        const ok = await deps.applyName(userId, row.display_name ?? null, next, { displayNameSource: 'website', websiteName: next });
+        const ok = await deps.applyName(userId, cur, next, { displayNameSource: 'website', websiteName: next }, guard);
         if (!ok) return done('raced');
         deps.onRenamed(userId, next);
         log(`[name-sync] ${JSON.stringify({ event: 'website_name_applied', localUserId: userId })}`);
@@ -195,13 +236,20 @@ export function createNameSync(deps: NameSyncDeps): { sync(userId: number, maste
 export async function applyDisplayNameIfUnchanged(
   pool: Pick<Pool, 'connect'>, userId: number, oldName: string | null, newName: string | null, statsPatch: Record<string, unknown>,
   dropKeys: readonly string[] = [],
+  opts: NameCasOptions = {},
 ): Promise<boolean> {
   const client: PoolClient = await (pool as Pool).connect();
   try {
     await client.query('BEGIN');
     const { rows } = await client.query('SELECT display_name, stats FROM users WHERE id = $1 FOR UPDATE', [userId]);
     if (!rows[0] || (rows[0].display_name ?? null) !== (oldName ?? null)) { await client.query('ROLLBACK'); return false; }
-    const stats = { ...parseStatsColumn(rows[0].stats), ...statsPatch };
+    const locked = parseStatsColumn(rows[0].stats);
+    // Review fix (S1): a source the caller must not overwrite (the player / staff chose a name).
+    if (opts.refuseSources && opts.refuseSources.length) {
+      const src = locked.displayNameSource;
+      if (typeof src === 'string' && opts.refuseSources.includes(src)) { await client.query('ROLLBACK'); return false; }
+    }
+    const stats = { ...locked, ...statsPatch };
     for (const k of dropKeys) delete stats[k];
     await client.query('UPDATE users SET display_name = $2, stats = $3 WHERE id = $1', [userId, newName, JSON.stringify(stats)]);
     await client.query('COMMIT');
@@ -226,7 +274,22 @@ export function nameBackfillMode(raw: string | undefined = process.env.ONLINE_NA
   return v === 'dry-run' || v === 'apply' || v === 'undo' ? v : 'off';
 }
 
-export interface NameBackfillChange { id: number; old: string; next: string; reason: 'full_name' | 'stray_dot' }
+export type NameBackfillReason = 'full_name' | 'stray_dot' | 'login_slug';
+export interface NameBackfillChange { id: number; old: string; next: string; reason: NameBackfillReason }
+
+/**
+ * Review fix (S1, DEC-2): the stored name is the account's LOGIN SLUG - stats.masterUsername
+ * (the ticket / waitlist doors stored it when the master had no firstName), or the slug an
+ * OIDC sign-in with no first / last name carried as its claim (stats.masterDisplayName).
+ */
+export function isLoginSlugName(displayName: string | null | undefined, stats: Record<string, any>): boolean {
+  const cur = lc(displayName);
+  if (!cur) return false;
+  const slug = typeof stats.masterUsername === 'string' ? stats.masterUsername : '';
+  if (slug && (cur === lc(slug) || cur === lc(toWhitelistDisplayName(slug)))) return true;
+  const claim = typeof stats.masterDisplayName === 'string' ? stats.masterDisplayName : '';
+  return !!claim && looksLikeLoginSlug(claim) && (cur === lc(claim) || cur === lc(toWhitelistDisplayName(claim)));
+}
 export interface NameBackfillPlan {
   candidates: number;
   changes: NameBackfillChange[];
@@ -243,10 +306,11 @@ export function planNameBackfill(rows: NameRow[]): NameBackfillPlan {
     const master = stats.masterUserId == null ? '' : String(stats.masterUserId).trim();
     if (!master || r.banned || stats.mergedInto != null || stats.claimedBy != null || storedNameSource(stats)) continue;
     const cur = typeof r.display_name === 'string' ? r.display_name : '';
-    let reason: 'full_name' | 'stray_dot' | null = null;
+    let reason: NameBackfillReason | null = null;
     let next: string | null = null;
     const full = typeof stats.masterDisplayName === 'string' ? stats.masterDisplayName : '';
     const fullShown = toWhitelistDisplayName(full);
+    const realFull = collapseName(full).split(' ').length >= 2 && !looksLikeLoginSlug(full);
     if (cur && fullShown && lc(cur) === lc(fullShown) && collapseName(full).split(' ').length >= 2) {
       reason = 'full_name';
       next = publicNameFromFullName(full, null);
@@ -254,6 +318,12 @@ export function planNameBackfill(rows: NameRow[]): NameBackfillPlan {
       reason = 'stray_dot';
       const word = collapseName(cur).split(' ')[0];
       next = isWhitelistDisplayName(word) && word.toLowerCase() !== DISPLAY_NAME_FALLBACK.toLowerCase() ? word : null;
+    } else if (isLoginSlugName(cur, stats)) {
+      // (c) review fix (S1): the login slug is staff-only (DEC-2). The full name from an OIDC
+      // sign-in gives "First L."; with none known offline the row is SKIPPED (no_valid_name)
+      // and the sign-in sync (classifyLegacyName counts the slug as server-made) fixes it.
+      reason = 'login_slug';
+      next = realFull ? publicNameFromFullName(full, null) : null;
     }
     if (!reason) continue;
     out.candidates++;
@@ -331,7 +401,7 @@ export async function runNameBackfill(
         const s = parseStatsColumn(r.stats);
         const before = s.displayNameBeforeBackfill;
         if (typeof before !== 'string' || s.displayNameSource !== 'website' || r.display_name !== s.websiteName) continue;
-        if (await applyDisplayNameIfUnchanged(pool, r.id, r.display_name, before, { displayNameSource: 'staff', nameBackfillUndoneAt: new Date().toISOString() }, ['displayNameBeforeBackfill'])) restored++;
+        if (await applyDisplayNameIfUnchanged(pool, r.id, r.display_name, before, { displayNameSource: 'staff', nameBackfillUndoneAt: new Date().toISOString() }, ['displayNameBeforeBackfill'], { refuseSources: CHOSEN_NAME_SOURCES })) restored++;
       }
       Object.assign(nameBackfillStats, { status: 'undone', changed: restored });
       await writeOp(pool, NAME_BACKFILL_OP_ID, { status: 'undone', restored }, false);
@@ -362,7 +432,8 @@ export async function runNameBackfill(
     const skipped: Record<string, number> = { ...plan.skipped };
     for (const c of plan.changes) {
       try {
-        const ok = await applyDisplayNameIfUnchanged(pool, c.id, c.old, c.next, { displayNameSource: 'website', websiteName: c.next, displayNameBeforeBackfill: c.old });
+        // Locked; refused when the player / staff chose a name since the plan was read (review fix, S1).
+        const ok = await applyDisplayNameIfUnchanged(pool, c.id, c.old, c.next, { displayNameSource: 'website', websiteName: c.next, displayNameBeforeBackfill: c.old }, [], { refuseSources: CHOSEN_NAME_SOURCES });
         if (ok) changed++; else skipped.changed_meanwhile = (skipped.changed_meanwhile || 0) + 1;
       } catch {
         skipped.error = (skipped.error || 0) + 1;

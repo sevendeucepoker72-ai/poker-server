@@ -138,6 +138,19 @@ export function canonicalMasterId(v: unknown): string | null {
 
 const AUDIT_MERGE_ID_RE = /^audit:[0-9A-Za-z-]{1,64}$/;
 
+/**
+ * 2026-11-26 review fix (S1; cross-repo log rule D-9: "8-character id prefixes only") - the
+ * form of a master / merge id that goes to stdout: the first 8 characters of a uuid; an
+ * 'audit:<n>' merge id (a user_audit_log row number, not a person) unchanged. The full ids
+ * stay in the durable MASTER_MERGE_FOLD audit row and the master_merge_folds table.
+ */
+export function logId(v: unknown): string | null {
+  if (v == null) return null;
+  const s = String(v).trim();
+  if (AUDIT_MERGE_ID_RE.test(s)) return s;
+  return s.slice(0, 8);
+}
+
 /** A merge id: the master's user_merge_log uuid, or 'audit:<user_audit_log id>' (the backfill of older merges). */
 export function canonicalMergeId(v: unknown): string | null {
   if (typeof v !== 'string') return null;
@@ -700,7 +713,9 @@ export async function handleMasterMergeFold(
     ev('fold_bad_request');
     return answer(400, { success: false, error: 'bad_request' });
   }
-  const ids = { mergeId: req.mergeId, loserMasterId: req.loserMasterId, keeperMasterId: req.keeperMasterId };
+  // Logged ids are 8-character prefixes (D-9); the audit row below keeps the full ids.
+  const ids = { mergeId: logId(req.mergeId), loserMasterId: logId(req.loserMasterId), keeperMasterId: logId(req.keeperMasterId) };
+  const fullIds = { mergeId: req.mergeId, loserMasterId: req.loserMasterId, keeperMasterId: req.keeperMasterId };
   try {
     if (deps.gateOpen && !deps.gateOpen()) {
       masterMergeFoldStats.failed++;
@@ -771,24 +786,24 @@ export async function handleMasterMergeFold(
     }
     if (r.status === 'nothing_to_fold') {
       masterMergeFoldStats.nothingToFold++;
-      ev('fold_nothing_to_fold', { ...ids, targetMasterId: target, keeperLocalId: r.keeperLocalId });
+      ev('fold_nothing_to_fold', { ...ids, targetMasterId: logId(target), keeperLocalId: r.keeperLocalId });
       return answer(200, okBody(r));
     }
     masterMergeFoldStats.folded++;
     if (r.rekeyed) masterMergeFoldStats.rekeyed++;
     const details = {
-      ...ids, targetMasterId: target, chainHops: tgt.hops, mergedAt: req.mergedAt,
+      ...fullIds, targetMasterId: target, chainHops: tgt.hops, mergedAt: req.mergedAt,
       keeperLocalId: r.keeperLocalId, loserLocalIds: r.loserLocalIds, retiredLocalIds: r.retiredLocalIds, rekeyed: r.rekeyed,
       chipsMoved: r.chipsMoved, starsMoved: r.starsMoved, scratchMoved: r.scratchMoved, levelAfter: r.levelAfter,
       bannedByFold: r.bannedByFold,
     };
     try { deps.audit('SYSTEM', MASTER_MERGE_FOLD_AUDIT_ACTION, details); } catch { /* audit never blocks */ }
     if (r.chipsMoved >= deps.chipAlertThreshold) {
-      console.warn(`[AntiCheat] LARGE CHIP GRANT ALERT: master merge fold moved ${r.chipsMoved} chips from master ${req.loserMasterId} to local userId=${r.keeperLocalId}`);
+      console.warn(`[AntiCheat] LARGE CHIP GRANT ALERT: master merge fold moved ${r.chipsMoved} chips from master ${logId(req.loserMasterId)} to local userId=${r.keeperLocalId}`);
       try { deps.audit('SYSTEM', 'ECON_LARGE_CREDIT', { userId: r.keeperLocalId, action: MASTER_MERGE_FOLD_AUDIT_ACTION, chips: r.chipsMoved, stars: r.starsMoved, mergeId: req.mergeId }); } catch { /* never blocks */ }
     }
     if (r.bannedByFold) ev('fold_carried_local_ban', { ...ids, keeperLocalId: r.keeperLocalId });
-    ev('fold_done', { ...ids, targetMasterId: target, keeperLocalId: r.keeperLocalId, rekeyed: r.rekeyed, chipsMoved: r.chipsMoved });
+    ev('fold_done', { ...ids, targetMasterId: logId(target), keeperLocalId: r.keeperLocalId, rekeyed: r.rekeyed, chipsMoved: r.chipsMoved });
     // Refix 2026-11-14 (review P3): the post-COMMIT work runs DETACHED. Awaited, the
     // re-reads could push the answer past the master's 8 s timeout after the fold had
     // committed: the master then recorded 'failed', which allows an Undo.

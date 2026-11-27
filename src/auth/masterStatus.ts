@@ -31,6 +31,21 @@
  * left behind ends through the normal reservation / cash-out paths, which credit
  * the kept row). Audit ONLINE_ACCOUNT_ANONYMISED (ids only).
  *
+ * Review fix (2026-11-26, S1 batch):
+ * - EVERY sweep write is one locked read-check-write (`applySweepAnswer`): the row is
+ *   re-read FOR UPDATE and written only while it still belongs to the master the
+ *   answer was for (same canonical stats.masterUserId, not a merge tombstone). The
+ *   sweep awaits the master (up to 4 s per batch) between loading the rows and
+ *   writing them; a master-merge fold that RE-KEYS a loser's row to the keeper in that
+ *   window (and clears its status) must not get the archived loser's status written
+ *   back onto the keeper's live row - nor, for 'deleted', the keeper's row anonymised.
+ *   The new value is computed from the LOCKED row's status, never the earlier read.
+ * - Hiding a row ('archived' or 'deleted') also bumps users.token_version: that
+ *   revokes the row's poker-server resume tokens (24 h) and legacy HS256 tokens, the
+ *   way ban / kick / sign-out do. The master's revokeUserSessions never reaches those
+ *   (poker-server signs them). Live sockets and seats are still not touched. The
+ *   resume check also refuses a hidden row (resumeToken.checkResumeRow 'account_closed').
+ *
  * LISTABLE_USER_SQL (social/publicIdentity.ts) gains `AND master_status IS NULL`
  * only once the boot DDL has proven the column exists (setListableMasterStatusFilter),
  * so a failed ALTER can never make every leaderboard query fail (42703).
@@ -70,13 +85,22 @@ export interface MasterAccountStatusHealth {
   unhidden: number;
   anonymised: number;
   failOpen: number;
+  /** Review fix (S1): answers NOT written because the row no longer belonged to the master asked (a fold re-keyed it, a tombstone, a cleared stamp). */
+  ownerChanged: number;
   columnReady: boolean;
 }
 
 export const masterAccountStatusStats: MasterAccountStatusHealth = {
   enabled: false, intervalMs: MASTER_STATUS_SWEEP_DEFAULT_MS, sweeps: 0, lastSweepAt: null, lastError: null,
-  checked: 0, hiddenArchived: 0, hiddenDeleted: 0, unhidden: 0, anonymised: 0, failOpen: 0, columnReady: false,
+  checked: 0, hiddenArchived: 0, hiddenDeleted: 0, unhidden: 0, anonymised: 0, failOpen: 0, ownerChanged: 0, columnReady: false,
 };
+
+/** Two spellings of one master id compare equal (hyphens / case ignored); blanks never match. */
+export function sameMasterId(a: unknown, b: unknown): boolean {
+  const norm = (v: unknown) => String(v ?? '').trim().replace(/-/g, '').toLowerCase();
+  const x = norm(a);
+  return x !== '' && x === norm(b);
+}
 
 /** MASTER_STATUS_SWEEP_MS, read per run: unset / invalid = 30 min; 0 = off. */
 export function sweepIntervalMs(raw: string | undefined = process.env.MASTER_STATUS_SWEEP_MS): number {
@@ -186,34 +210,68 @@ export async function loadSweepRows(pool: Pick<Pool, 'query'>): Promise<Array<{ 
   return out;
 }
 
+/** What one locked sweep write did. */
+export type SweepWriteOutcome = 'archived' | 'deleted' | 'unhidden' | 'no_change' | 'owner_changed' | 'gone';
+
 /**
- * Mark a row 'deleted' and anonymise it, ONCE (row locked; a row already
- * 'deleted' is left alone). Resolves true when this call did it.
+ * Apply ONE answer to ONE row, as a locked read-check-write (review fix, S1 batch):
+ * the row is re-read FOR UPDATE and changed only while it still belongs to
+ * `askedMasterId` (canonical stats.masterUserId; never a merge tombstone). The new
+ * value comes from the LOCKED row's status (nextMasterStatus), not the sweep's earlier
+ * read. 'archived' / 'deleted' also bump token_version (resume + legacy tokens die);
+ * 'deleted' anonymises the row ONCE. Throws only on a DB error (rolled back).
  */
-export async function markDeletedAndAnonymise(pool: Pick<Pool, 'connect'>, id: number): Promise<boolean> {
+export async function applySweepAnswer(
+  pool: Pick<Pool, 'connect'>, id: number, askedMasterId: string, answer: AccountStatusAnswer,
+): Promise<SweepWriteOutcome> {
   const client: PoolClient = await (pool as Pool).connect();
   try {
     await client.query('BEGIN');
     const { rows } = await client.query('SELECT id, username, stats, master_status FROM users WHERE id = $1 FOR UPDATE', [id]);
     const row = rows[0];
-    if (!row || row.master_status === 'deleted') { await client.query('ROLLBACK'); return false; }
+    if (!row) { await client.query('ROLLBACK'); return 'gone'; }
     const stats = parseStatsColumn(row.stats);
-    for (const k of ANONYMISE_STATS_KEYS) delete stats[k];
-    stats.onlineAnonymisedAt = new Date().toISOString();
-    await client.query(
-      `UPDATE users SET master_status = 'deleted', master_status_at = NOW(), display_name = NULL,
-              stats = $2, customization = '{}', preferences = '{}', username = $3
-        WHERE id = $1`,
-      [id, JSON.stringify(stats), anonymisedUsername(row.username, id)],
-    );
+    if (stats.mergedInto != null || !sameMasterId(stats.masterUserId, askedMasterId)) {
+      await client.query('ROLLBACK');
+      return 'owner_changed';
+    }
+    const next = nextMasterStatus(row.master_status ?? null, answer);
+    if (next === undefined) { await client.query('ROLLBACK'); return 'no_change'; }
+    if (next === 'deleted') {
+      for (const k of ANONYMISE_STATS_KEYS) delete stats[k];
+      stats.onlineAnonymisedAt = new Date().toISOString();
+      await client.query(
+        `UPDATE users SET master_status = 'deleted', master_status_at = NOW(), display_name = NULL,
+                stats = $2, customization = '{}', preferences = '{}', username = $3,
+                token_version = COALESCE(token_version, 0) + 1
+          WHERE id = $1`,
+        [id, JSON.stringify(stats), anonymisedUsername(row.username, id)],
+      );
+    } else if (next === 'archived') {
+      await client.query(
+        `UPDATE users SET master_status = 'archived', master_status_at = NOW(), token_version = COALESCE(token_version, 0) + 1 WHERE id = $1`,
+        [id],
+      );
+    } else {
+      await client.query('UPDATE users SET master_status = NULL, master_status_at = NOW() WHERE id = $1', [id]);
+    }
     await client.query('COMMIT');
-    return true;
+    return next === 'deleted' ? 'deleted' : next === 'archived' ? 'archived' : 'unhidden';
   } catch (e) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
     throw e;
   } finally {
     client.release();
   }
+}
+
+/**
+ * Mark a row 'deleted' and anonymise it, ONCE (row locked; a row already
+ * 'deleted' is left alone, and so is a row that no longer belongs to
+ * `askedMasterId`). Resolves true when this call did it.
+ */
+export async function markDeletedAndAnonymise(pool: Pick<Pool, 'connect'>, id: number, askedMasterId: string): Promise<boolean> {
+  return (await applySweepAnswer(pool, id, askedMasterId, { id: askedMasterId, found: true, archived: true, deleted: true })) === 'deleted';
 }
 
 export interface MasterStatusSweepDeps {
@@ -233,7 +291,7 @@ export async function runMasterStatusSweep(deps: MasterStatusSweepDeps, st: Mast
   if (!st.columnReady) { st.lastError = 'column_not_ready'; return; }
   let rows: Array<{ id: number; masterUserId: string; masterStatus: string | null }>;
   try { rows = await loadSweepRows(deps.pool); } catch (e: any) { st.lastError = `load: ${String(e?.message || e).slice(0, 120)}`; return; }
-  const counts = { checked: 0, hiddenArchived: 0, hiddenDeleted: 0, unhidden: 0, anonymised: 0, failOpen: 0 };
+  const counts = { checked: 0, hiddenArchived: 0, hiddenDeleted: 0, unhidden: 0, anonymised: 0, failOpen: 0, ownerChanged: 0 };
   let lastError: string | null = null;
   for (let i = 0; i < rows.length; i += ACCOUNT_STATUS_BATCH) {
     const batch = rows.slice(i, i + ACCOUNT_STATUS_BATCH);
@@ -244,26 +302,18 @@ export async function runMasterStatusSweep(deps: MasterStatusSweepDeps, st: Mast
     for (let j = 0; j < batch.length; j++) {
       const row = batch[j];
       counts.checked++;
-      const next = nextMasterStatus(row.masterStatus, answers[j]);
-      if (next === undefined) continue;
+      // Cheap pre-filter on the earlier read; the write re-decides under the row lock.
+      if (nextMasterStatus(row.masterStatus, answers[j]) === undefined) continue;
       try {
-        if (next === 'deleted') {
-          if (await markDeletedAndAnonymise(deps.pool, row.id)) {
-            counts.hiddenDeleted++;
-            counts.anonymised++;
-            deps.audit('SYSTEM', ONLINE_ACCOUNT_ANONYMISED, { localUserId: row.id });
-          }
-        } else if (next === 'archived') {
-          const r = await deps.pool.query(
-            `UPDATE users SET master_status = 'archived', master_status_at = NOW() WHERE id = $1 AND master_status IS NULL`, [row.id],
-          );
-          if ((r.rowCount ?? 0) > 0) counts.hiddenArchived++;
-        } else {
-          const r = await deps.pool.query(
-            `UPDATE users SET master_status = NULL, master_status_at = NOW() WHERE id = $1 AND master_status = 'archived'`, [row.id],
-          );
-          if ((r.rowCount ?? 0) > 0) counts.unhidden++;
-        }
+        // Review fix (S1): written only while the row still belongs to the master asked.
+        const done = await applySweepAnswer(deps.pool, row.id, row.masterUserId, answers[j]);
+        if (done === 'deleted') {
+          counts.hiddenDeleted++;
+          counts.anonymised++;
+          deps.audit('SYSTEM', ONLINE_ACCOUNT_ANONYMISED, { localUserId: row.id });
+        } else if (done === 'archived') counts.hiddenArchived++;
+        else if (done === 'unhidden') counts.unhidden++;
+        else if (done === 'owner_changed') counts.ownerChanged++;
       } catch (e: any) {
         lastError = `write: ${String(e?.message || e).slice(0, 120)}`;
       }
@@ -275,6 +325,7 @@ export async function runMasterStatusSweep(deps: MasterStatusSweepDeps, st: Mast
   st.unhidden += counts.unhidden;
   st.anonymised += counts.anonymised;
   st.failOpen += counts.failOpen;
+  st.ownerChanged += counts.ownerChanged;
   st.lastError = lastError;
   log(`[master-status] ${JSON.stringify({ event: 'sweep_done', rows: rows.length, ...counts })}`);
 }

@@ -239,6 +239,13 @@ describe('resume token — row checks (revocation)', () => {
     expect(checkResumeRow(claims(), row({ stats: { masterUserId: 'someone-else' } }))).toBe('master_link_changed');
   });
 
+  it('ON-3 review fix: a row whose WEBSITE account is archived / deleted (users.master_status) → account_closed', () => {
+    expect(checkResumeRow(claims(), row({ master_status: 'archived' }))).toBe('account_closed');
+    expect(checkResumeRow(claims(), row({ master_status: 'deleted' }))).toBe('account_closed');
+    expect(checkResumeRow(claims(), row({ master_status: null }))).toBeNull();
+    expect(checkResumeRow(claims(), row())).toBeNull();   // the column absent (failed ALTER): today's rule
+  });
+
   it('a row retired by a guest carry-over → refused', () => {
     expect(checkResumeRow(claims(), row({ stats: { claimedBy: 9 } }))).toBe('row_retired');
   });

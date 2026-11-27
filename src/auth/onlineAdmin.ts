@@ -54,6 +54,21 @@ export const ADMIN_FROM_WEBSITE_ERROR =
   '.online admin comes from the website: give the person the Site Admin role in the admin site.';
 
 /**
+ * Review fix (2026-11-26, S1): may a sign-in's TRUE `is_admin` CLAIM set the local mirror?
+ * Only under the kill switch (ONLINE_ADMIN_FROM_MASTER=0, the legacy local-column rule).
+ * With the master deciding (default), the claim is NOT the site-admin rule: until the
+ * auth-server ships C7.3 it is siteAdmin OR leagueAdmin, so a leagueAdmin-only sign-in would
+ * set the mirror TRUE (admin dashboard shown, row unlisted), then the background decision
+ * would set it FALSE with a durable ADMIN_SYNC_REVOKED row - on EVERY sign-in. The background
+ * decision after each OIDC sign-in (afterSignInIdentitySync) sets the mirror both ways from
+ * the master's answer instead. A new site admin's first sign-in therefore shows the admin
+ * tools from his next sign-in / page reload on.
+ */
+export function loginClaimSetsAdminMirror(env: Record<string, string | undefined> = process.env): boolean {
+  return env.ONLINE_ADMIN_FROM_MASTER === '0';
+}
+
+/**
  * Pure: the decision a master /me answer (service shape) gives. `null` / not an
  * object = no answer.
  */
