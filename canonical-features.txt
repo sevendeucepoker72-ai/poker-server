@@ -2790,3 +2790,12 @@ masterIdsFor
 friendRequestsPending
 pendingFriendRequestCount
 pushFriendRequestCount
+# 2026-11-26 (players/profiles build, NAME-2 ".online"; contract names C-17 + R-7; owner DEC-3 (a) / DEC-21 (a)) - staff
+# (website site admins) rename a player's .online name: adminSetDisplayName {userId, name} (the player's set-time rules +
+# active-row uniqueness, not rate-limited, source 'staff'; null / '' = follow the website, NULL when none - never
+# 'Player'), live sessions + profileNameUpdated + seats; durable ADMIN_SET_DISPLAY_NAME (stdout without names). Rule 50.
+socket.on('adminSetDisplayName'
+adminSetDisplayNameResult
+'ADMIN_SET_DISPLAY_NAME'
+staffSetDisplayName
+isDisplayNameTakenByOther

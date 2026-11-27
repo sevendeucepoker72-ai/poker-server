@@ -40,7 +40,7 @@ import type { Pool, PoolClient } from 'pg';
 import { parseStatsColumn } from './loginIdentity';
 import {
   collapseName, isWhitelistDisplayName, toWhitelistDisplayName, publicNameFromParts, publicNameFromFullName,
-  websiteNameFromMe, looksLikeLoginSlug, DISPLAY_NAME_FALLBACK,
+  websiteNameFromMe, looksLikeLoginSlug, DISPLAY_NAME_FALLBACK, publicNameFromClaim,
 } from './displayName';
 
 export type NameSource = 'website' | 'player' | 'staff';
@@ -449,4 +449,101 @@ export async function runNameBackfill(
     log(`[name-backfill] ${JSON.stringify({ event: 'failed', error: String(e?.message || e).slice(0, 160) })}`);
   }
   return nameBackfillStats;
+}
+
+// ---------------------------------------------------------------------------
+// C-17 staff rename (NAME-2 ".online"; owner DEC-3 (a) / DEC-21 (a); R-7)
+// ---------------------------------------------------------------------------
+
+/** The refusal codes of `adminSetDisplayNameResult` (the C8.2 vocabulary + user_not_found / server_error). */
+export type StaffRenameCode =
+  | 'name_length' | 'name_chars' | 'name_no_alnum' | 'name_phone_like' | 'name_reserved' | 'name_taken'
+  | 'user_not_found' | 'server_error';
+
+export type StaffRenameResult =
+  | { success: true; userId: number; displayName: string | null; from: string | null; source: 'staff' | 'website' }
+  | { success: false; code: StaffRenameCode; error: string };
+
+export interface StaffRenameDeps {
+  readRow: (userId: number) => Promise<NameRow | null>;
+  /** authManager.displayNameRefusal: the player's set-time rule (whitelist, length, phone-like, 'Player'). */
+  refusal: (name: unknown) => { code: StaffRenameCode; error: string } | null;
+  /** authManager.isDisplayNameTakenByOther: the ACTIVE-row uniqueness rule (C-16). */
+  nameTaken: (name: string, exceptUserId: number) => Promise<boolean>;
+  /** fetchMasterMe (auth/masterMe.ts). */
+  fetchMe: (masterUserId: string) => Promise<unknown | null>;
+  /** applyDisplayNameIfUnchanged: locked compare-and-set of the name + a stats patch (+ keys dropped). */
+  applyName: (userId: number, oldName: string | null, newName: string | null, statsPatch: Record<string, string>, dropKeys: readonly string[]) => Promise<boolean>;
+}
+
+const STAFF_RENAME_ERRORS: Record<'user_not_found' | 'server_error' | 'name_taken', string> = {
+  user_not_found: 'User not found',
+  server_error: 'Server error',
+  name_taken: 'Name already taken',
+};
+
+/** "Follow the website again" asked: `name` null, or a blank string. */
+export function isFollowWebsiteRequest(name: unknown): boolean {
+  return name === null || (typeof name === 'string' && name.trim() === '');
+}
+
+/**
+ * The staff rename (socket `adminSetDisplayName {userId, name}`; the caller has passed the
+ * .online admin decision). Staff renames apply the SAME name rules as a player's
+ * (setDisplayName: whitelist, 2-20, a letter or digit, no phone number, not 'Player', not an
+ * ACTIVE row's name), are NOT rate-limited (DEC-3), and override the player's own choice.
+ *   - `name` a string: the name, stamped `displayNameSource:'staff'` (the website follow then
+ *     leaves it).
+ *   - `name` null / blank = "follow the website again": the website's public name
+ *     (websiteNameFromMe of the master's /me), else the "First L." of the full name the row's
+ *     OIDC sign-in carried (stats.masterDisplayName; never a login slug), stamped
+ *     `displayNameSource:'website'`. No valid name (an unlinked row, or a website account
+ *     with no name) stores NULL - never 'Player' (R-7; the player is asked at his next OIDC
+ *     sign-in). The master unreachable AND no local name -> server_error (nothing written;
+ *     staff retry).
+ * Locked compare-and-set; a rename that raced a concurrent write is re-read and tried once more.
+ */
+export async function staffSetDisplayName(deps: StaffRenameDeps, targetUserId: unknown, name: unknown): Promise<StaffRenameResult> {
+  const id = Number(targetUserId);
+  const fail = (code: StaffRenameCode, error?: string): StaffRenameResult => ({
+    success: false, code, error: error ?? (STAFF_RENAME_ERRORS as Record<string, string>)[code] ?? 'Server error',
+  });
+  if (!Number.isInteger(id) || id <= 0) return fail('user_not_found');
+  const follow = isFollowWebsiteRequest(name);
+  let next: string | null = null;
+  if (!follow) {
+    const r = deps.refusal(name);
+    if (r) return fail(r.code, r.error);
+    next = String(name).trim();
+    if (await deps.nameTaken(next, id)) return fail('name_taken');
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const row = await deps.readRow(id);
+    if (!row) return fail('user_not_found');
+    const cur = row.display_name ?? null;
+    if (!follow) {
+      if (await deps.applyName(id, cur, next, { displayNameSource: 'staff' }, [])) {
+        return { success: true, userId: id, displayName: next, from: cur, source: 'staff' };
+      }
+      continue;
+    }
+    const stats = parseStatsColumn(row.stats);
+    const master = stats.masterUserId == null ? '' : String(stats.masterUserId).trim();
+    let website: string | null = null;
+    let reached = false;
+    if (master && stats.mergedInto == null) {
+      const me = await deps.fetchMe(master);
+      reached = !!me;
+      website = me ? websiteNameFromMe(me) : null;
+    }
+    // The local fallback: the full name the row's own OIDC sign-in carried, shortened.
+    const local = master ? publicNameFromClaim(stats.masterDisplayName) : null;
+    const target = website ?? local;
+    if (master && !reached && !target) return fail('server_error');
+    const ok = target
+      ? await deps.applyName(id, cur, target, { displayNameSource: 'website', websiteName: target }, [])
+      : await deps.applyName(id, cur, null, { displayNameSource: 'website' }, ['websiteName']);
+    if (ok) return { success: true, userId: id, displayName: target, from: cur, source: 'website' };
+  }
+  return fail('server_error');
 }

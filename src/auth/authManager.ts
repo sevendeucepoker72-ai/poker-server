@@ -873,24 +873,32 @@ export interface RenameGate {
   reserve(firstName: boolean): { ok: true; release: () => void } | { ok: false; retryAfterSec: number };
 }
 
-export async function setDisplayName(userId: number, name: unknown, opts: { renameGate?: RenameGate } = {}): Promise<SetDisplayNameResult> {
-  const refusal = displayNameRefusal(name);
-  if (refusal) return { success: false, error: refusal.error, code: refusal.code };
-  const trimmed = String(name).trim();
-  // Check if name is already taken by another ACTIVE user (2026-11-26, players/profiles
-  // build ON-7, contract names C-16): a banned row, a merged-away tombstone ("mergedInto")
-  // and a carried-over guest row ("claimedBy") no longer reserve a name (134 names were
-  // blocked by such rows, incl. a re-case of a player's own name held by his own
-  // tombstone). Admin rows stay in the check (nobody takes an admin's name).
+/**
+ * Is `name` (trimmed, case-insensitive) already the display name of another ACTIVE row
+ * (2026-11-26, players/profiles build ON-7, contract names C-16)? A banned row, a merged-away
+ * tombstone ("mergedInto") and a carried-over guest row ("claimedBy") no longer reserve a name
+ * (134 names were blocked by such rows, incl. a re-case of a player's own name held by his own
+ * tombstone). Admin rows stay in the check (nobody takes an admin's name). The ONE rule of the
+ * player's setDisplayName and the staff rename (adminSetDisplayName, NAME-2 / C-17).
+ */
+export async function isDisplayNameTakenByOther(name: string, exceptUserId: number): Promise<boolean> {
   const existing = await pool.query(
     `SELECT 1 FROM users WHERE LOWER(TRIM(display_name)) = LOWER($1) AND id <> $2
         AND COALESCE(banned, FALSE) = FALSE
         AND position('"mergedInto"' in COALESCE(stats::text, '')) = 0
         AND position('"claimedBy"' in COALESCE(stats::text, '')) = 0
       LIMIT 1`,
-    [trimmed, userId],
+    [String(name).trim(), exceptUserId],
   );
-  if (existing.rows.length > 0) return { success: false, error: 'Name already taken', code: 'name_taken' };
+  return existing.rows.length > 0;
+}
+
+export async function setDisplayName(userId: number, name: unknown, opts: { renameGate?: RenameGate } = {}): Promise<SetDisplayNameResult> {
+  const refusal = displayNameRefusal(name);
+  if (refusal) return { success: false, error: refusal.error, code: refusal.code };
+  const trimmed = String(name).trim();
+  // Already taken by another ACTIVE user (C-16; isDisplayNameTakenByOther above)?
+  if (await isDisplayNameTakenByOther(trimmed, userId)) return { success: false, error: 'Name already taken', code: 'name_taken' };
   // The name and its source (displayNameSource 'player': the website follow never
   // overwrites a name the player chose) land in ONE locked write, so a concurrent
   // website sync (auth/onlineNames.ts, compare-and-set) can never stamp over it.

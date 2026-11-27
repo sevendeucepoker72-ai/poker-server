@@ -75,7 +75,7 @@ import { FiveCardDrawTable } from './game/variants/FiveCardDrawTable';
 import { SevenStudTable } from './game/variants/SevenStudTable';
 import type { PineappleTable } from './game/variants/PineappleTable';
 import { VariantType } from './game/variants/PokerVariant';
-import { initDB, registerUser, isUsernameTaken, getUserFromToken, saveProgress, loadProgress, isUserAdmin, isUserBanned, getUserChips, deductChips, bumpTokenVersion, getAllUsers, banUser as banUserDB, unbanUser as unbanUserDB, addChipsToUser, getTotalUsers, getLeaderboard, searchUsers, mergeUserStats, setDisplayName, getPool, loadInventory, grantItem as dbGrantItem, equipItem as dbEquipItem, hasClaimedToday, recordDailyClaim, updateLoginStreak, tickScratchProgress, consumeScratchCard, claimBattlePassTier as dbClaimBattlePassTier, loadBattlePassClaims, upsertCareerProgress, loadCareerProgress, claimCareerReward, persistCustomization, persistPreferences, recordHand, loadHandHistory, persistStars as dbPersistStars, addStarsToUser, deductStars, refillBrokeUser, loadDurableProgress, findUsersByDisplayName, getPublicNames, getListablePublicNames, DEFAULT_CHIPS, DEFAULT_LEVEL, DEFAULT_XP, getScopedSigningKey, verifyLegacyTokenClaims, loadBroadcastOptOuts, SCRATCH_CARDS_PER_DAY, scratchCapColumnState } from './auth/authManager';
+import { initDB, registerUser, isUsernameTaken, getUserFromToken, saveProgress, loadProgress, isUserAdmin, isUserBanned, getUserChips, deductChips, bumpTokenVersion, getAllUsers, banUser as banUserDB, unbanUser as unbanUserDB, addChipsToUser, getTotalUsers, getLeaderboard, searchUsers, mergeUserStats, setDisplayName, getPool, loadInventory, grantItem as dbGrantItem, equipItem as dbEquipItem, hasClaimedToday, recordDailyClaim, updateLoginStreak, tickScratchProgress, consumeScratchCard, claimBattlePassTier as dbClaimBattlePassTier, loadBattlePassClaims, upsertCareerProgress, loadCareerProgress, claimCareerReward, persistCustomization, persistPreferences, recordHand, loadHandHistory, persistStars as dbPersistStars, addStarsToUser, deductStars, refillBrokeUser, loadDurableProgress, findUsersByDisplayName, getPublicNames, getListablePublicNames, DEFAULT_CHIPS, DEFAULT_LEVEL, DEFAULT_XP, getScopedSigningKey, verifyLegacyTokenClaims, loadBroadcastOptOuts, SCRATCH_CARDS_PER_DAY, scratchCapColumnState, displayNameRefusal, isDisplayNameTakenByOther } from './auth/authManager';
 import { validateOAuthToken, preflightIntrospection, getPreflightStatus, getIntrospectionStats } from './auth/oauthValidator';
 import {
   resolveLoginIdentity, buildLoginFailure, normalizeRequestId,
@@ -91,7 +91,7 @@ import { cleanCustomization, cleanPreferences, customizationTooLarge, accountPre
 import { clearIdentityStampLocked } from './auth/identityStampClear';
 // 2026-11-26 (players/profiles build, PRIV-4 / ON-7, owner DEC-2 (a)) - the website name follow and
 // the one-time backfill of the full names stored by the OIDC door (contract names C-16 / C-18).
-import { createNameSync, applyDisplayNameIfUnchanged, runNameBackfill, nameBackfillMode, nameBackfillStats } from './auth/onlineNames';
+import { createNameSync, applyDisplayNameIfUnchanged, runNameBackfill, nameBackfillMode, nameBackfillStats, staffSetDisplayName, type StaffRenameResult, type StaffRenameDeps } from './auth/onlineNames';
 // 2026-10-11 (R1 contract #3; AUTH-10) — seat avatars are allowlisted (no photo, hex colors).
 import { sanitizeSeatAvatar } from './seatProfile';
 import {
@@ -1352,6 +1352,9 @@ const DURABLE_AUDIT_ACTIONS = new Set([
   'ONLINE_ACCOUNT_ANONYMISED',
   // 2026-11-26 (PRIV-4, DEC-2 (a)) - the one-time shortening of stored full names (counts only).
   'ONLINE_NAME_BACKFILL',
+  // 2026-11-26 (NAME-2 ".online", DEC-3 (a)) - a staff rename of a player's .online name (rare;
+  // the durable row keeps from / to, the stdout line ids only).
+  'ADMIN_SET_DISPLAY_NAME',
   // 2026-10-11 (.online R2, item 1) — one row per shutdown / crash flush: what it
   // cashed out and refunded (each credit's own durable row is in prize_payouts).
   'SHUTDOWN_FLUSH',
@@ -1438,8 +1441,11 @@ function auditActorLabel(actor: unknown): string {
   if (!PHONE_HANDLE_RE.test(a) || a.replace(/\D/g, '').length < 7) return a;
   return 'phone-handle';
 }
-function auditLog(actorUsername: string, action: string, details: Record<string, unknown> = {}) {
-  const entry = `[AUDIT] ${new Date().toISOString()} | ${auditActorLabel(actorUsername)} | ${action} | ${JSON.stringify(details)}`;
+// 2026-11-26 (players/profiles build, NAME-2 / C-17) — `opts.printed`: what the stdout [AUDIT] line
+// shows INSTEAD of `details` (the durable row keeps every detail). For a row whose details carry a
+// person's name (the staff rename's from / to): logs carry ids only (cross-repo log rule D-9).
+function auditLog(actorUsername: string, action: string, details: Record<string, unknown> = {}, opts: { printed?: Record<string, unknown> } = {}) {
+  const entry = `[AUDIT] ${new Date().toISOString()} | ${auditActorLabel(actorUsername)} | ${action} | ${JSON.stringify(opts.printed ?? details)}`;
   console.log(entry);
   // Only forensic-critical, low-frequency actions get the durable DB row (see
   // the DURABLE_AUDIT_ACTIONS note above re: the db-f1-micro connection ceiling).
@@ -8984,6 +8990,19 @@ const onlineNameSync = createNameSync({
     try { queueAccountSeatRename(userId, displayName); } catch (_) { /* best-effort */ }
   },
 });
+// 2026-11-26 (NAME-2 ".online", contract names C-17) — the staff rename's DB / master access
+// (auth/onlineNames.staffSetDisplayName): the player's set-time rule + ACTIVE-row uniqueness,
+// the shared cached /me, the locked compare-and-set (no source guard: staff override a choice).
+const staffRenameDeps: StaffRenameDeps = {
+  readRow: async (userId) => {
+    const { rows } = await getPool().query('SELECT id, display_name, stats::text AS stats, banned FROM users WHERE id = $1', [userId]);
+    return rows[0] ? { id: Number(rows[0].id), display_name: rows[0].display_name ?? null, stats: rows[0].stats, banned: rows[0].banned === true } : null;
+  },
+  refusal: (name) => displayNameRefusal(name),
+  nameTaken: (name, exceptUserId) => isDisplayNameTakenByOther(name, exceptUserId),
+  fetchMe: (m) => fetchMasterMe(m),
+  applyName: (userId, oldName, newName, patch, dropKeys) => applyDisplayNameIfUnchanged(getPool(), userId, oldName, newName, patch, dropKeys),
+};
 /**
  * 2026-11-26 (players/profiles build) - what every sign-in that carries a master id does
  * AFTER its loginResult, in the background (never blocks, never fails a sign-in): the
@@ -18687,6 +18706,44 @@ Give feedback in this JSON format:
       console.error('[adminClearIdentityStamp]', err);
       socket.emit('adminClearIdentityStampResult', { success: false, error: 'Server error' });
     }
+  });
+
+  // 2026-11-26 (players/profiles build, NAME-2 ".online"; contract names C-17 + R-7; owner DEC-3 (a):
+  // staff can rename display names, audited; DEC-21 (a): .online staff = website site admins).
+  // `adminSetDisplayName {userId, name}` -> `adminSetDisplayNameResult {success:true, userId,
+  // displayName}` | `{success:false, error, code}`. Gate: the per-action .online admin decision.
+  // `name` a string = that name (the player's set-time rules + ACTIVE-row uniqueness, not
+  // rate-limited, stamped displayNameSource 'staff' so the website follow leaves it); `name`
+  // null / '' = follow the website again (its public name; NULL when none - never 'Player').
+  // The target's live sessions take it + `profileNameUpdated {displayName, source}`, his seats at
+  // the next hand boundary. Durable ADMIN_SET_DISPLAY_NAME {targetUserId, from, to, source}; the
+  // stdout line carries no names (D-9). Staff had no way to see or fix a .online name before.
+  socket.on('adminSetDisplayName', async (data: { userId?: number; name?: string | null }) => {
+    const auth = authSessions.get(socket.id);
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
+    const targetUserId = Number(data?.userId);
+    let r: StaffRenameResult;
+    try {
+      r = await staffSetDisplayName(staffRenameDeps, targetUserId, data?.name);
+    } catch (e: any) {
+      console.warn(`[adminSetDisplayName] ${JSON.stringify({ event: 'staff_rename_failed', targetUserId: Number.isFinite(targetUserId) ? targetUserId : null, error: String(e?.message || e).slice(0, 160) })}`);
+      r = { success: false, code: 'server_error', error: 'Server error' };
+    }
+    if (!r.success) {
+      socket.emit('adminSetDisplayNameResult', { success: false, error: r.error, code: r.code, ...(Number.isInteger(targetUserId) ? { userId: targetUserId } : {}) });
+      return;
+    }
+    auditLog(auth.username, 'ADMIN_SET_DISPLAY_NAME',
+      { targetUserId: r.userId, from: r.from, to: r.displayName, source: r.source },
+      { printed: { targetUserId: r.userId, source: r.source, cleared: r.displayName === null } });
+    for (const [sid, a] of authSessions) {
+      if (!a || a.userId !== r.userId) continue;
+      a.displayName = r.displayName;
+      if (r.displayName) { try { io.to(sid).emit('profileNameUpdated', { displayName: r.displayName, source: r.source }); } catch (_) { /* gone */ } }
+    }
+    if (r.displayName) { try { queueAccountSeatRename(r.userId, r.displayName); } catch (_) { /* best-effort */ } }
+    socket.emit('adminSetDisplayNameResult', { success: true, userId: r.userId, displayName: r.displayName });
   });
 
   socket.on('adminBroadcast', async (data: { message: string }) => {
