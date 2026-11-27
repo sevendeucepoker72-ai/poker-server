@@ -60,6 +60,27 @@ const LISTABLE_BASE_SQL =
   + ` AND position('"claimedBy"' in COALESCE(stats::text, '')) = 0`;
 
 /**
+ * 2026-11-26 (players/profiles build, ON-11; contract R-9) - the predicate for the OTHER party
+ * of a friendship (friends lists, the pending-request count): LISTABLE without the "not an
+ * admin" clause. listFriends was unfiltered; applying the full LISTABLE would newly hide a site
+ * admin's existing friendships (a feature loss), so only banned rows, merge tombstones, retired
+ * guests and (with the column) closed website accounts drop out. Public discovery (boards,
+ * search, name / id lookups) keeps LISTABLE.
+ */
+const FRIEND_VISIBLE_BASE_SQL =
+  `COALESCE(banned, FALSE) = FALSE`
+  + ` AND position('"mergedInto"' in COALESCE(stats::text, '')) = 0`
+  + ` AND position('"claimedBy"' in COALESCE(stats::text, '')) = 0`;
+
+/**
+ * 2026-11-26 (ON-13; DEC-22 (a)) - the clause RANKABLE adds to LISTABLE: not a GUEST row (a
+ * GuestNNNN username with no master account stamp). The period boards always used it; the
+ * All-Time board now does too (economyDb.RANKABLE_USER_SQL is built from rankableUserSql()).
+ */
+export const UNCLAIMED_GUEST_EXCLUSION_SQL =
+  ` AND NOT (username ~ '^Guest[0-9]+$' AND position('"masterUserId"' in COALESCE(stats::text, '')) = 0)`;
+
+/**
  * 2026-11-26 (players/profiles build, ON-3; owner DEC-8 (a)) - a row whose WEBSITE
  * account is closed or archived (users.master_status, kept by the sweep in
  * auth/masterStatus.ts) is not listed. Unqualified column, like the clauses
@@ -76,6 +97,14 @@ export const MASTER_STATUS_LISTABLE_SQL = ` AND master_status IS NULL`;
  */
 export let LISTABLE_USER_SQL = LISTABLE_BASE_SQL;
 
+/** ON-11 (R-9) - the friendship predicate in force (a live binding: gains the master_status clause with LISTABLE). */
+export let FRIEND_VISIBLE_USER_SQL = FRIEND_VISIBLE_BASE_SQL;
+
+/** ON-13 - LISTABLE + not an unclaimed guest row: the predicate every leaderboard ranks by (read at call time). */
+export function rankableUserSql(): string {
+  return `${LISTABLE_USER_SQL}${UNCLAIMED_GUEST_EXCLUSION_SQL}`;
+}
+
 const listableListeners: Array<() => void> = [];
 let masterStatusFilterOn = false;
 
@@ -89,6 +118,7 @@ export function setListableMasterStatusFilter(on: boolean): void {
   if (masterStatusFilterOn === on) return;
   masterStatusFilterOn = on;
   LISTABLE_USER_SQL = LISTABLE_BASE_SQL + (on ? MASTER_STATUS_LISTABLE_SQL : '');
+  FRIEND_VISIBLE_USER_SQL = FRIEND_VISIBLE_BASE_SQL + (on ? MASTER_STATUS_LISTABLE_SQL : '');
   for (const fn of listableListeners) {
     try { fn(); } catch { /* a listener never blocks the switch */ }
   }

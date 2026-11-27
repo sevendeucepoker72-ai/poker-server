@@ -2751,3 +2751,11 @@ applyPendingSeatRenames
 seatSessionByIndex
 handHistoryPublicIds
 healthSection('identityGuard.renames'
+# 2026-11-26 (players/profiles build, ON-11 + ON-13) - id look-ups of OTHER players answer listed rows only (own id always),
+# friends lists drop closed rows (admins' friendships stay), per-account limits on profile look-ups / friend requests,
+# and the All-Time board ranks by RANKABLE (no unclaimed guests). Hard rule 45.
+getListablePublicNames
+FRIEND_VISIBLE_USER_SQL
+rankableUserSql
+Too many friend requests - try again later.
+healthSection('identityGuard.listedLookups'

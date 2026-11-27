@@ -57,7 +57,10 @@ describe('authManager readers (against a recording test double)', () => {
     ]);
     const out = await authManager.getLeaderboard(50, 'alltime', db);
     expect(db.calls[0].text).toContain('SELECT id, display_name, chips, level, stats FROM users WHERE ' + LISTABLE_USER_SQL);
-    expect(db.calls[0].text).not.toMatch(/\busername\b/);
+    // 2026-11-26 (ON-13): the All-Time board ranks by RANKABLE (LISTABLE + not an unclaimed GuestNNNN row): the
+    // predicate reads users.username, the SELECT list still never does.
+    expect(db.calls[0].text).toContain(" AND NOT (username ~ '^Guest[0-9]+$' AND position('\"masterUserId\"' in COALESCE(stats::text, '')) = 0)");
+    expect(db.calls[0].text.split(' FROM users ')[0]).not.toMatch(/\busername\b/);
     expect(out.map((e) => [e.rank, e.username, e.displayName, e.userId])).toEqual([[1, 'Josh Hall', 'Josh Hall', 5], [2, 'Player', 'Player', 6], [3, 'Player', 'Player', 7]]);
     expect(out[0]).toMatchObject({ handsPlayed: 10, handsWon: 4, winRate: 40 });
   });
@@ -105,6 +108,10 @@ function world() {
     searchUsers: async (q: string) => accounts.filter((a) => a.displayName.toLowerCase().includes(q.toLowerCase())).map((a) => ({ id: a.id, displayName: a.displayName, level: 3 })),
     findUsersByDisplayName: async (n: string, limit = 2) => accounts.filter((a) => a.displayName.toLowerCase() === n.trim().toLowerCase()).slice(0, limit),
     getPublicNames: async (ids: number[]) => new Map(ids.filter((i) => names.has(i)).map((i) => [i, names.get(i)!])),
+    // 2026-11-26 (ON-11): id look-ups of OTHER players answer listable rows (every account here is one) + the per-account limits.
+    getListablePublicNames: async (ids: number[]) => new Map(ids.filter((i) => names.has(i)).map((i) => [i, names.get(i)!])),
+    profileLookupLimiter: createWindowRateLimiter(30, 60_000), friendRequestLimiter: createWindowRateLimiter(20, 60 * 60_000),
+    listedLookupStats: { profileRateLimited: 0, friendRequestRateLimited: 0, profileNotListed: 0, friendTargetNotListed: 0 },
     sendFriendRequest: async (from: number, to: number) => { friendRequests.push([from, to]); return { ok: true, status: 'pending' }; },
     io: {
       to: (sid: string) => ({ emit: (ev: string, d: any) => { toEmits.push([sid, ev, d]); } }),

@@ -73,7 +73,7 @@ import { FiveCardDrawTable } from './game/variants/FiveCardDrawTable';
 import { SevenStudTable } from './game/variants/SevenStudTable';
 import type { PineappleTable } from './game/variants/PineappleTable';
 import { VariantType } from './game/variants/PokerVariant';
-import { initDB, registerUser, isUsernameTaken, getUserFromToken, saveProgress, loadProgress, isUserAdmin, isUserBanned, getUserChips, deductChips, bumpTokenVersion, getAllUsers, banUser as banUserDB, unbanUser as unbanUserDB, addChipsToUser, getTotalUsers, getLeaderboard, searchUsers, mergeUserStats, setDisplayName, getPool, loadInventory, grantItem as dbGrantItem, equipItem as dbEquipItem, hasClaimedToday, recordDailyClaim, updateLoginStreak, tickScratchProgress, consumeScratchCard, claimBattlePassTier as dbClaimBattlePassTier, loadBattlePassClaims, upsertCareerProgress, loadCareerProgress, claimCareerReward, persistCustomization, persistPreferences, recordHand, loadHandHistory, persistStars as dbPersistStars, addStarsToUser, deductStars, refillBrokeUser, loadDurableProgress, findUsersByDisplayName, getPublicNames, DEFAULT_CHIPS, DEFAULT_LEVEL, DEFAULT_XP, getScopedSigningKey, verifyLegacyTokenClaims, loadBroadcastOptOuts, SCRATCH_CARDS_PER_DAY, scratchCapColumnState } from './auth/authManager';
+import { initDB, registerUser, isUsernameTaken, getUserFromToken, saveProgress, loadProgress, isUserAdmin, isUserBanned, getUserChips, deductChips, bumpTokenVersion, getAllUsers, banUser as banUserDB, unbanUser as unbanUserDB, addChipsToUser, getTotalUsers, getLeaderboard, searchUsers, mergeUserStats, setDisplayName, getPool, loadInventory, grantItem as dbGrantItem, equipItem as dbEquipItem, hasClaimedToday, recordDailyClaim, updateLoginStreak, tickScratchProgress, consumeScratchCard, claimBattlePassTier as dbClaimBattlePassTier, loadBattlePassClaims, upsertCareerProgress, loadCareerProgress, claimCareerReward, persistCustomization, persistPreferences, recordHand, loadHandHistory, persistStars as dbPersistStars, addStarsToUser, deductStars, refillBrokeUser, loadDurableProgress, findUsersByDisplayName, getPublicNames, getListablePublicNames, DEFAULT_CHIPS, DEFAULT_LEVEL, DEFAULT_XP, getScopedSigningKey, verifyLegacyTokenClaims, loadBroadcastOptOuts, SCRATCH_CARDS_PER_DAY, scratchCapColumnState } from './auth/authManager';
 import { validateOAuthToken, preflightIntrospection, getPreflightStatus, getIntrospectionStats } from './auth/oauthValidator';
 import {
   resolveLoginIdentity, buildLoginFailure, normalizeRequestId,
@@ -3304,6 +3304,8 @@ app.get('/api/health', async (_req, res) => {
         // 2026-11-26 (ON-9) - player renames: the per-account limit (refusals) and the seat
         // follow-up at the hand boundary (queued / applied / dropped; tournaments skipped).
         renames: healthSection('identityGuard.renames', () => ({ ...renameLimiter.stats(), seats: { ...seatRenameStats } })),
+        // 2026-11-26 (ON-11) - id look-ups of OTHER players answer listable rows only; per-account limits.
+        listedLookups: healthSection('identityGuard.listedLookups', () => ({ ...listedLookupStats })),
       },
       // 2026-10-11 (R1 contract #6) — crash safety. Counts only. A climbing
       // socketListeners.handlerErrors / process.unhandledRejections is a bug to
@@ -15069,6 +15071,12 @@ const playerSearchLimiter = createWindowRateLimiter(30, 30_000);
 const usernameCheckLimiter = createWindowRateLimiter(20, 60_000);
 /** R3 (S1-5, contract I1) — friend table invites: 10 a minute per account. */
 const friendInviteLimiter = createWindowRateLimiter(10, 60_000);
+// 2026-11-26 (players/profiles build, ON-11; contract online C11) — per ACCOUNT: 30 profile
+// look-ups a minute (requestProfile; his own profile is not counted) and 20 friend requests an
+// hour (sendFriendRequest). In memory, reset on boot (designer picks, contract question 2).
+const profileLookupLimiter = createWindowRateLimiter(30, 60_000);
+const friendRequestLimiter = createWindowRateLimiter(20, 60 * 60_000);
+const listedLookupStats = { profileRateLimited: 0, friendRequestRateLimited: 0, profileNotListed: 0, friendTargetNotListed: 0 };
 // 2026-11-26 (ON-9) — setDisplayName: 3 renames / 24 h, 10 attempts / minute per ACCOUNT (auth/renameLimits.ts).
 const renameLimiter = createRenameLimiter();
 const publicNameCache = new Map<number, { name: string; at: number }>();
@@ -22957,6 +22965,12 @@ Give feedback in this JSON format:
   socket.on('sendFriendRequest', async (data: { name?: string; userId?: number; publicId?: string }) => {
     const auth = authSessions.get(socket.id);
     if (!auth?.userId) return;
+    // ON-11 (2026-11-26) — 20 friend requests an hour per account (the code invites already use).
+    if (!friendRequestLimiter.hit(String(auth.userId))) {
+      listedLookupStats.friendRequestRateLimited++;
+      socket.emit('friendError', { code: 'rate_limited', message: 'Too many friend requests - try again later.' });
+      return;
+    }
     try {
       // R1 (APPUI-14) — a name resolves only to an EXACT (case-insensitive)
       // display-name match of ONE listable account: never the first partial
@@ -22970,7 +22984,9 @@ Give feedback in this JSON format:
         targetId = (await userIdForPublicId(data.publicId)) ?? undefined;
       } else if (data?.userId !== undefined && data?.userId !== null) {
         const n = Number(data.userId);
-        if (Number.isInteger(n) && n > 0 && (await getPublicNames([n])).has(n)) targetId = n;
+        // ON-11 (2026-11-26) — the comment above said "listable"; the lookup was not filtered.
+        if (Number.isInteger(n) && n > 0 && (await getListablePublicNames([n])).has(n)) targetId = n;
+        else if (Number.isInteger(n) && n > 0) listedLookupStats.friendTargetNotListed++;
       } else if (typeof data?.name === 'string' && data.name.trim()) {
         const matches = await findUsersByDisplayName(data.name.trim(), 2);
         if (matches.length > 1) {
@@ -24701,6 +24717,13 @@ Give feedback in this JSON format:
     const uname = String(data?.username || '').trim().slice(0, 40);
     if (!byPublicId && !Number.isInteger(byUserId) && !uname) return;
     const echo = { username: uname, ...(byPublicId ? { publicId: byPublicId } : {}), ...(Number.isInteger(byUserId) ? { userId: byUserId } : {}) };
+    // ON-11 (2026-11-26, contract online C11) — 30 look-ups a minute per account (his own profile,
+    // by id, is not counted). The live client shows "That player could not be found." for it.
+    if (byUserId !== viewer.userId && !profileLookupLimiter.hit(String(viewer.userId))) {
+      listedLookupStats.profileRateLimited++;
+      socket.emit('profileData', { ...echo, notFound: true, code: 'rate_limited' });
+      return;
+    }
     const emptyProfile = {
       ...echo, level: 1, elo: 500, wins: 0, losses: 0, totalHands: 0,
       winRate: '0.0', netChips: 0, vpip: 0, pfr: 0, vipTier: 'Bronze', vipXp: 0,
@@ -24710,11 +24733,21 @@ Give feedback in this JSON format:
       let targetId: number | undefined;
       let displayName: string | undefined;
       if (byPublicId) {
-        const id = await userIdForPublicId(byPublicId);
+        let id = await userIdForPublicId(byPublicId);
+        // ON-11 — his OWN public id is always answered (an admin row is not listable).
+        if (!id) {
+          let own: string | undefined;
+          try { own = ((await publicIdsFor([viewer.userId])) || new Map()).get(viewer.userId); } catch { own = undefined; }
+          if (own && own === byPublicId) id = viewer.userId;
+        }
         if (id) { targetId = id; displayName = await publicNameForUser(id); }
       } else if (Number.isInteger(byUserId) && byUserId > 0) {
-        const names = await getPublicNames([byUserId]);
+        // ON-11 (2026-11-26, contract online C11) — another player's profile BY ID only for a
+        // LISTABLE row (getPublicNames answered banned / merged / admin / retired-guest rows);
+        // the viewer's OWN id is always answered (poker-3d asks {userId: myUserId}).
+        const names = byUserId === viewer.userId ? await getPublicNames([byUserId]) : await getListablePublicNames([byUserId]);
         if (names.has(byUserId)) { targetId = byUserId; displayName = names.get(byUserId); }
+        else listedLookupStats.profileNotListed++;
       } else {
         const match = isPublicDisplayName(uname) ? (await findUsersByDisplayName(uname, 1))[0] : undefined;
         if (match) { targetId = match.id; displayName = match.displayName; }

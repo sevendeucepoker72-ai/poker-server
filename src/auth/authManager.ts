@@ -10,7 +10,7 @@ import crypto from 'crypto';
 // JSON.parse is what stops mergeUserStats from silently wiping the column.
 import { parseStatsColumn } from './loginIdentity';
 // 2026-10-11 (R1, ECON-3) — what other players may see of an account.
-import { publicDisplayName, isPublicDisplayName, escapeLikePattern, LISTABLE_USER_SQL, isPhoneLike } from '../social/publicIdentity';
+import { publicDisplayName, isPublicDisplayName, escapeLikePattern, LISTABLE_USER_SQL, isPhoneLike, rankableUserSql } from '../social/publicIdentity';
 // 2026-11-26 (ON-9) — the account's FIRST name (none stored yet) is never rate-limited.
 import { signInDisplayName, isReservedDisplayName } from './displayName';
 // 2026-10-11 (R2, ECON-10) — counters merge, never last-writer-wins.
@@ -1187,8 +1187,12 @@ export async function getLeaderboard(limit = 50, period = 'alltime', db?: RowQue
   // R1 (ECON-3) — never an admin row (the seed admin sat at #1 with ~2B
   // chips), a banned row, an account-merge tombstone or a retired guest row;
   // the display name only (else 'Player').
+  // 2026-11-26 (players/profiles build ON-13; owner DEC-22 (a)) — the RANKABLE filter of the
+  // Daily / Weekly / Season boards (LISTABLE + not an unclaimed GuestNNNN row): an unclaimed
+  // guest, who can never play again, sat at #49 All-Time while the other boards hid it. Guests
+  // stay visible in search / profiles until the retire step (DEC-22 says All-Time only).
   const { rows } = await (db || pool).query(
-    `SELECT id, display_name, chips, level, stats FROM users WHERE ${LISTABLE_USER_SQL} ORDER BY chips DESC LIMIT $1`,
+    `SELECT id, display_name, chips, level, stats FROM users WHERE ${rankableUserSql()} ORDER BY chips DESC LIMIT $1`,
     [fetchLimit]
   );
 
@@ -1245,7 +1249,28 @@ export async function findUsersByDisplayName(name: string, limit = 2, db?: RowQu
   return rows.map((r: any) => ({ id: Number(r.id), displayName: String(r.display_name).trim() }));
 }
 
-/** 2026-10-11 (R1) — public names (publicDisplayName) of local user ids; unknown ids are absent. */
+/**
+ * 2026-11-26 (players/profiles build, ON-11; contract online C11) — public names of the local
+ * user ids ANOTHER player may look up by id (`requestProfile {userId}`, `sendFriendRequest
+ * {userId}`): LISTABLE rows only (not banned, not an admin, not a merge tombstone, not a retired
+ * guest, not a closed website account). getPublicNames (no filter) answered any id - a scripted
+ * client could read banned / merged / admin rows and map any local id to a public id. Unknown or
+ * unlisted ids are absent.
+ */
+export async function getListablePublicNames(userIds: number[], db?: RowQueryable): Promise<Map<number, string>> {
+  const ids = [...new Set(userIds.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+  const out = new Map<number, string>();
+  if (ids.length === 0) return out;
+  const { rows } = await (db || pool).query(`SELECT id, display_name FROM users WHERE id = ANY($1::int[]) AND ${LISTABLE_USER_SQL}`, [ids]);
+  for (const r of rows) out.set(Number(r.id), publicDisplayName(r.display_name));
+  return out;
+}
+
+/**
+ * 2026-10-11 (R1) — public names (publicDisplayName) of local user ids; unknown ids are absent.
+ * NOT filtered: for names of accounts the server already holds (the sender of a request, the
+ * entrants of a game). A lookup BY ID for another player uses getListablePublicNames (ON-11).
+ */
 export async function getPublicNames(userIds: number[], db?: RowQueryable): Promise<Map<number, string>> {
   const ids = [...new Set(userIds.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
   const out = new Map<number, string>();

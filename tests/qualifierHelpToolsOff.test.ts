@@ -19,6 +19,7 @@
  */
 import { PokerTable, GamePhase } from '../src/game/PokerTable';
 import { TournamentManager } from '../src/game/TournamentManager';
+import { createWindowRateLimiter } from '../src/auth/rateLimit';
 import { SRC, slice, fnSrc, handlerSrc, load, flush, SEAT_SESSION_FOR_SRC } from './helpers/indexSource';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const QS: Record<string, any> = require('../src/game/qualifierSchedule');
@@ -355,6 +356,10 @@ describe('HT8 (review fix-up) — requestProfile answers WITHOUT opponent VPIP /
       ...w.scope,
       getPool: () => ({ query: async (_t: string, p: unknown[]) => ({ rows: [1, 2].includes(p[0] as number) ? [row] : [] }) }),
       getPublicNames: async (ids: number[]) => new Map(ids.filter((i) => [1, 2].includes(i)).map((i) => [i, `Player ${i}`])),
+      // 2026-11-26 (ON-11): id look-ups of OTHER players answer listable rows (every account here is one) + the per-account limits.
+      getListablePublicNames: async (ids: number[]) => new Map(ids.filter((i) => [1, 2].includes(i)).map((i) => [i, `Player ${i}`])),
+      profileLookupLimiter: createWindowRateLimiter(30, 60_000), friendRequestLimiter: createWindowRateLimiter(20, 60 * 60_000),
+      listedLookupStats: { profileRateLimited: 0, friendRequestRateLimited: 0, profileNotListed: 0, friendTargetNotListed: 0 },
       publicIdsFor: async (ids: number[]) => new Map(ids.map((i) => [i, `p${String(i).padStart(15, '0')}`])),
       userIdForPublicId: async () => null, publicNameForUser: async (i: number) => `Player ${i}`,
       findUsersByDisplayName: async () => [], isPublicDisplayName: () => false,

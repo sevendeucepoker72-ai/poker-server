@@ -24,7 +24,7 @@
  */
 import { getPool } from '../auth/authManager';
 import { parseStatsColumn } from '../auth/loginIdentity';
-import { LISTABLE_USER_SQL, publicDisplayName, onListableUserSqlChange } from '../social/publicIdentity';
+import { LISTABLE_USER_SQL, publicDisplayName, onListableUserSqlChange, rankableUserSql } from '../social/publicIdentity';
 // ./schema also installs the BIGINT → number result parser at import time.
 import { PUBLIC_ID_SQL } from './schema';
 import {
@@ -819,8 +819,9 @@ export async function recordChipWins(userId: number, dayKey: string, net: number
  * (a GuestNNNN username with no master account stamp).
  */
 function buildRankableUserSql(): string {
-  return `${LISTABLE_USER_SQL}`
-    + ` AND NOT (username ~ '^Guest[0-9]+$' AND position('"masterUserId"' in COALESCE(stats::text, '')) = 0)`;
+  // 2026-11-26 (ON-13): the ONE rankable predicate lives in publicIdentity (the All-Time board,
+  // authManager.getLeaderboard, uses it too); same text as before.
+  return rankableUserSql();
 }
 // 2026-11-26 (ON-3) - a live binding, re-built when LISTABLE_USER_SQL gains the
 // master_status clause at boot (publicIdentity.setListableMasterStatusFilter).

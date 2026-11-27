@@ -7,7 +7,7 @@
 // for real). Client: components/ui/FriendSystem.jsx.
 import { getPool } from '../auth/authManager';
 // 2026-10-11 (R1, APPUI-14) — friends see each other's public display name, never users.username.
-import { publicDisplayName } from './publicIdentity';
+import { publicDisplayName, FRIEND_VISIBLE_USER_SQL } from './publicIdentity';
 
 export interface FriendRow {
   userId: number;
@@ -90,6 +90,10 @@ export async function removeFriend(userId: number, otherId: number): Promise<{ o
 
 // All relationships for a user, with the other party's username and a
 // per-viewer status (pending_in = they need to accept; pending_out = waiting).
+// 2026-11-26 (players/profiles build, ON-11; contract R-9): only rows whose OTHER party passes
+// FRIEND_VISIBLE_USER_SQL (not banned, not a merge tombstone, not a retired guest, not a closed
+// website account; an admin's friendships stay) - the list kept banned / retired rows. The
+// friendship rows themselves are never deleted (removeFriend still clears any id).
 export async function listFriends(userId: number): Promise<FriendRow[]> {
   if (!userId) return [];
   const pool = getPool();
@@ -97,7 +101,8 @@ export async function listFriends(userId: number): Promise<FriendRow[]> {
     `SELECT f.user_lo, f.user_hi, f.requested_by, f.status,
             u.id AS other_id, u.display_name AS other_name
        FROM friendships f
-       JOIN users u ON u.id = (CASE WHEN f.user_lo=$1 THEN f.user_hi ELSE f.user_lo END)
+       JOIN (SELECT id, display_name FROM users WHERE ${FRIEND_VISIBLE_USER_SQL}) u
+         ON u.id = (CASE WHEN f.user_lo=$1 THEN f.user_hi ELSE f.user_lo END)
       WHERE f.user_lo=$1 OR f.user_hi=$1
       ORDER BY f.status DESC, LOWER(COALESCE(u.display_name, '')) ASC, u.id ASC`,
     [userId]

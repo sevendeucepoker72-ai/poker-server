@@ -121,6 +121,10 @@ function world(over: Record<string, unknown> = {}) {
     durableTournamentResultsFor: jest.fn(async () => []),
     getPool: jest.fn(() => ({ query: async (_t: string, p: unknown[]) => ({ rows: users.has(p[0] as number) ? [{ level: 7, xp: 10, stats: '{"handsPlayed":40,"handsWon":10,"vpipHands":10,"pfrHands":4}', achievements: '[]' }] : [] }) })),
     getPublicNames: jest.fn(async (ids: number[]) => new Map(ids.filter((i) => users.has(i)).map((i) => [i, `Player ${i}`]))),
+    // 2026-11-26 (ON-11): id look-ups of OTHER players answer listable rows (every account here is one) + the per-account limits.
+    getListablePublicNames: jest.fn(async (ids: number[]) => new Map(ids.filter((i) => users.has(i)).map((i) => [i, `Player ${i}`]))),
+    profileLookupLimiter: createWindowRateLimiter(30, 60_000), friendRequestLimiter: createWindowRateLimiter(20, 60 * 60_000),
+    listedLookupStats: { profileRateLimited: 0, friendRequestRateLimited: 0, profileNotListed: 0, friendTargetNotListed: 0 },
     findUsersByDisplayName: jest.fn(async () => []),
     sendFriendRequest: jest.fn(async () => ({ ok: true, status: 'pending' })),
     listFriends: jest.fn(async () => [{ userId: 2, username: 'Bravo', status: 'accepted' }]),
