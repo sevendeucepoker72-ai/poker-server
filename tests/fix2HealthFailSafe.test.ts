@@ -68,6 +68,8 @@ function health(opts: Opts = {}) {
     listableMasterStatusFilterOn: () => true,
     onlineNameSync: { stats: () => ({ synced: 0, skippedPlayer: 0, skippedStaff: 0, fetchFailed: 0 }) },
     nameBackfillStats: { mode: 'off', status: null, candidates: 0, changed: 0, skipped: {} },
+    // 2026-11-26 (ON-6) — economy.achievementWindows (a healthSection).
+    achievementWindowsAreDenver: () => false, ACHIEVEMENT_WINDOWS_DENVER_FROM_ISO: '2026-12-01T07:00:00.000Z',
     console: { log() {}, warn() {}, error: (m: unknown) => errors.push(String(m)) },
   };
   load(`${HELPER}\n${ROUTE}`, scope, '{}');
@@ -103,6 +105,7 @@ describe('/api/health — the bots-review sections are built fail-safe; the depl
     expect(body.masterAccountStatus).toMatchObject({ columnReady: true, listableFilterOn: true });                                  // ON-3
     expect(body.identityGuard.nameSync).toMatchObject({ synced: 0, followWebsite: process.env.ONLINE_NAME_FOLLOW_WEBSITE !== '0' }); // ON-7
     expect(body.identityGuard.nameBackfill).toMatchObject({ mode: 'off', changed: 0 });                                             // PRIV-4
+    expect(body.economy.achievementWindows).toEqual({ calendar: 'utc', denverFrom: '2026-12-01T07:00:00.000Z' });                   // ON-6
     expect(body.healthSectionErrors).toBe(0);
     expect(h.errors).toEqual([]);
   });

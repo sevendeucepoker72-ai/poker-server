@@ -518,7 +518,7 @@ d('economy on a real Postgres', () => {
       const today = await denver(0);
       await pool.query(`INSERT INTO user_daily_claims (user_id, claim_type, claim_date) VALUES ($1, $2, $3::date), ($1, 'spin', (NOW() AT TIME ZONE 'America/Denver')::date)`, [id, `mission:${today}:win_3`, today]);
       await edb.purchaseBattlePassPremium(id, 'season_1_the_river', 950);
-      const b = await edb.loadProgressBundle(id, { utcToday: '2026-10-11', utcWeekStart: '2026-10-11', battlePassSeason: 'season_1_the_river' });
+      const b = await edb.loadProgressBundle(id, { achievementDay: '2026-10-11', achievementWeekStart: '2026-10-11', battlePassSeason: 'season_1_the_river' });
       expect(b).toMatchObject({
         userId: id, stars: 50, scratchCardsAvailable: 4, achievements: ['first_win'], lifetimeLedger: ['hands_100'],
         missionClaims: ['win_3'], spinClaimedToday: true, battlePassPremium: true, denverToday: today,

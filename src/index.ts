@@ -262,6 +262,7 @@ import {
 import { initEconomyTables, migrateUsersChipsToBigint } from './economy/schema';
 import { runInsuranceClawbackRefund, INSURANCE_REFUND_ID, InsuranceRefundOutcome } from './economy/insuranceClawbackRefund';
 import { userProgressKey, seasonXpOf } from './progression/ProgressionManager';
+import { achievementWindowsAreDenver, ACHIEVEMENT_WINDOWS_DENVER_FROM_ISO } from './progression/achievementWindow';
 
 // ========== Sentry (optional, prod-only crash reporting) ==========
 // Initialized BEFORE the express app + socket.io server so any synchronous
@@ -3513,6 +3514,12 @@ app.get('/api/health', async (_req, res) => {
         handRewards: healthSection('economy.handRewards', () => ({
           ...handRewardStats, idleHandsLimit: IDLE_HANDS_REWARD_LIMIT, scratchCardsPerDay: SCRATCH_CARDS_PER_DAY, handXpFullPerDay: HAND_XP_FULL_PER_DAY,
           scratchCapColumns: { ...scratchCapColumnState },
+        })),
+        // 2026-11-26 (ON-6) — the daily / weekly achievement + hand-XP windows: 'utc' until
+        // ACHIEVEMENT_WINDOWS_DENVER_FROM (2026-12-01 00:00 MT), 'denver' from it.
+        achievementWindows: healthSection('economy.achievementWindows', () => ({
+          calendar: achievementWindowsAreDenver() ? 'denver' : 'utc',
+          denverFrom: ACHIEVEMENT_WINDOWS_DENVER_FROM_ISO,
         })),
       },
       // 2026-10-11 (.online R2, S2 engine lane) — table lifecycle counters:
@@ -9260,8 +9267,9 @@ const handRewardStats = { xpSkipped: 0, xpReduced: 0, scratchTicksSkipped: 0, wa
 const scratchCapNotified = new Map<number, string>();
 /**
  * E12 — rewarded hands per day at full hand XP (HAND_XP); past it a rewarded hand earns
- * HAND_XP_AFTER_CAP. The day is the account's existing dailyStats window (UTC: it rolls at
- * 5-6 PM Denver). Env HAND_XP_FULL_PER_DAY (a non-negative integer); default 1000; 0 = off.
+ * HAND_XP_AFTER_CAP. The day is the account's dailyStats window (progression/achievementWindow.ts,
+ * ON-6: the Denver day from 2026-12-01 00:00 MT; before it a UTC day, rolling at 5-6 PM Denver).
+ * Env HAND_XP_FULL_PER_DAY (a non-negative integer); default 1000; 0 = off.
  */
 const HAND_XP_FULL_PER_DAY: number = ((raw: string | undefined): number => {
   const n = Number(raw);

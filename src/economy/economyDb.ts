@@ -356,9 +356,12 @@ export interface AchievementSettle { status: 'paid' | 'already'; chips: number; 
 /**
  * Pay an achievement ONLY when its ledger INSERT returns a row. Lifetime:
  * user_achievements (and an id already in users.achievements counts as paid);
- * daily: user_daily_achievements(windowKey = UTC date); weekly:
- * user_weekly_achievements(windowKey = UTC Sunday). The id is unioned into
- * users.achievements in the same statement as the credit (lifetime).
+ * daily: user_daily_achievements(windowKey = the achievement day); weekly:
+ * user_weekly_achievements(windowKey = the achievement week's Sunday). Both keys
+ * come from progression/achievementWindow.ts: UTC before 2026-12-01 00:00 MT,
+ * the Denver calendar from it (ON-6; the keys are equal across the cutover, so a
+ * window is never paid twice). The id is unioned into users.achievements in the
+ * same statement as the credit (lifetime).
  */
 export async function settleAchievementReward(
   userId: number, category: AchievementCategory, achId: string, windowKey: string,
@@ -724,9 +727,11 @@ export interface ProgressBundle {
  * Every DB read a progress entry needs, on ONE connection, THROWING on any
  * failure (the old per-table loaders swallowed errors and returned [] / null —
  * a failed read of today's daily achievements re-paid them all, ECON-12).
+ * `achievementDay` / `achievementWeekStart` = the achievement window keys of
+ * progression/achievementWindow.ts (UTC before 2026-12-01 00:00 MT, Denver from it; ON-6).
  */
 export async function loadProgressBundle(
-  userId: number, ctx: { utcToday: string; utcWeekStart: string; battlePassSeason: string }, pool: TxPool = defaultPool(),
+  userId: number, ctx: { achievementDay: string; achievementWeekStart: string; battlePassSeason: string }, pool: TxPool = defaultPool(),
 ): Promise<ProgressBundle | null> {
   const c = await pool.connect();
   // A table / column the boot DDL (economy/schema) has not created YET has no
@@ -754,8 +759,8 @@ export async function loadProgressBundle(
     const denverToday = String(u.denver_today);
     const denverMonth = String(u.denver_month);
     const inv = await c.query('SELECT item_type, item_id, equipped FROM user_inventory WHERE user_id = $1 ORDER BY acquired_at', [userId]);
-    const daily = await c.query('SELECT ach_id FROM user_daily_achievements WHERE user_id = $1 AND claim_date = $2::date', [userId, ctx.utcToday]);
-    const weekly = await c.query('SELECT ach_id FROM user_weekly_achievements WHERE user_id = $1 AND week_start_date = $2::date', [userId, ctx.utcWeekStart]);
+    const daily = await c.query('SELECT ach_id FROM user_daily_achievements WHERE user_id = $1 AND claim_date = $2::date', [userId, ctx.achievementDay]);
+    const weekly = await c.query('SELECT ach_id FROM user_weekly_achievements WHERE user_id = $1 AND week_start_date = $2::date', [userId, ctx.achievementWeekStart]);
     const ledger = await optional('SELECT ach_id FROM user_achievements WHERE user_id = $1', [userId]);
     const claims = await c.query(
       `SELECT claim_type FROM user_daily_claims

@@ -2732,3 +2732,9 @@ login_slug
 refuseSources
 RETIRE_LEGACY_ADMIN_SEED
 [retire-seed]
+# 2026-11-26 (players/profiles build, ON-6) - daily / weekly achievements + the daily hand-XP limit move to the
+# Denver calendar at a FIXED cutover (2026-12-01 00:00 MT); the window keys are equal across it, so nobody is paid
+# twice (src/progression/achievementWindow.ts; hard rule 43).
+ACHIEVEMENT_WINDOWS_DENVER_FROM_ISO
+2026-12-01T07:00:00.000Z
+healthSection('economy.achievementWindows'

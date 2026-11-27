@@ -13,6 +13,7 @@ import { parseStatsColumn } from './loginIdentity';
 import { publicDisplayName, isPublicDisplayName, escapeLikePattern, LISTABLE_USER_SQL } from '../social/publicIdentity';
 // 2026-10-11 (R2, ECON-10) — counters merge, never last-writer-wins.
 import { mergeProgressStats, isProgressRuleKey } from '../progression/progressMerge';
+import { achievementDayKey, achievementWeekKey } from '../progression/achievementWindow';
 
 // JWT secret. H1 (2026-07-01 audit): the old guard keyed the fatal check on
 // NODE_ENV==='production' ONLY, but Railway uses nixpacks and does NOT set
@@ -1726,20 +1727,21 @@ export async function loadHandHistory(userId: number, limit = 100): Promise<any[
 
 // ── Daily / Weekly achievement persistence ─────────────────────────────────
 //
-// Daily:  keyed by (user, ach_id, UTC date). PK is unique so a second insert
-//         for the same day is a no-op via ON CONFLICT DO NOTHING. Returns
-//         true if the row was actually inserted (first earn today).
-// Weekly: same pattern but keyed by week_start_date (Sunday 00:00 UTC).
+// Daily:  keyed by (user, ach_id, achievement day). PK is unique so a second
+//         insert for the same day is a no-op via ON CONFLICT DO NOTHING.
+//         Returns true if the row was actually inserted (first earn today).
+// Weekly: same pattern but keyed by week_start_date (the achievement week's Sunday).
+// 2026-11-26 (ON-6): both keys come from the ONE window-key function of
+// progression/achievementWindow.ts - UTC before 2026-12-01 00:00 MT, the Denver
+// calendar from it (equal across the cutover: nobody is paid twice).
 
-/** Return today's UTC date as a YYYY-MM-DD string. */
-function utcDateStr(d: Date = new Date()): string {
-  return d.toISOString().slice(0, 10);
+/** Today's achievement-day key (YYYY-MM-DD). */
+function utcDateStr(): string {
+  return achievementDayKey(Date.now());
 }
-/** Return the Sunday (week start) of the current UTC week as YYYY-MM-DD. */
-function utcWeekStartStr(d: Date = new Date()): string {
-  const dow = d.getUTCDay();
-  const sunday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - dow));
-  return sunday.toISOString().slice(0, 10);
+/** The Sunday (YYYY-MM-DD) that starts the current achievement week. */
+function utcWeekStartStr(): string {
+  return achievementWeekKey(Date.now());
 }
 
 export async function recordDailyAchievement(userId: number, achId: string): Promise<boolean> {

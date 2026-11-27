@@ -64,11 +64,12 @@ export interface PlayerProgress {
   chatMessagesSent: number;
 
   // ── Daily / weekly rolling stat windows (for daily/weekly achievements) ──
-  // Reset lazily on first stat-touch in a new window (UTC date / week).
+  // Reset lazily on first stat-touch in a new window: the achievement day / week of
+  // progression/achievementWindow.ts (UTC before 2026-12-01 00:00 MT, Denver from it; ON-6).
   dailyStats: DailyStats;
-  dailyStatsDate: string;        // 'YYYY-MM-DD' UTC
+  dailyStatsDate: string;        // 'YYYY-MM-DD' achievement day
   weeklyStats: WeeklyStats;
-  weeklyStatsWeekStart: string;  // 'YYYY-MM-DD' UTC Sunday
+  weeklyStatsWeekStart: string;  // 'YYYY-MM-DD' Sunday that starts the achievement week
 
   // Cached IDs of daily/weekly achievements already earned in the current
   // window — hydrated from DB on login, appended to on each new unlock.

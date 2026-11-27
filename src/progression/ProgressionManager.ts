@@ -17,6 +17,7 @@ import {
 } from './missions';
 import { mergeProgressStats } from './progressMerge';
 import { denverDateKey, nextDenverMidnightMs, denverMonthKey } from '../economy/denverTime';
+import { achievementDayKey, achievementWeekKey, achievementWindowEnds } from './achievementWindow';
 import {
   vipTierForSeasonXp, VIP_EMOTES, FREE_EMOTES, VIP_PASS_PERKS, VIP_MONTHLY_BONUS_CHIPS, VIP_LOGIN_MULTIPLIER,
   SHOP_PRICES, itemKey, normalizeItemType, CHIP_BOOSTED_REWARDS,
@@ -282,7 +283,8 @@ export function seasonXpOf(level: number, xp: number): number {
 }
 
 // ──────────────────────────────────────────────────────────────────────
-//   DAILY ACHIEVEMENTS — reset every UTC 00:00. (user, ach, date) PK
+//   DAILY ACHIEVEMENTS — reset every Denver midnight from 2026-12-01 00:00 MT
+//   (UTC 00:00 before it; achievementWindow.ts, ON-6). (user, ach, date) PK
 //   in DB prevents double-claim. Check functions read `p.dailyStats`.
 // ──────────────────────────────────────────────────────────────────────
 interface WindowedAchievementDef {
@@ -326,7 +328,8 @@ const DAILY_ACHIEVEMENTS: WindowedAchievementDef[] = [
 ];
 
 // ──────────────────────────────────────────────────────────────────────
-//   WEEKLY ACHIEVEMENTS — reset every Sunday 00:00 UTC.
+//   WEEKLY ACHIEVEMENTS — reset every Sunday 00:00 Denver from 2026-12-01
+//   00:00 MT (Sunday 00:00 UTC before it; achievementWindow.ts, ON-6).
 // ──────────────────────────────────────────────────────────────────────
 const WEEKLY_ACHIEVEMENTS: WindowedAchievementDef[] = [
   { id: 'w_play_100',      name: 'Weekly Grinder',     description: 'Play 100 hands this week',
@@ -355,15 +358,10 @@ const WEEKLY_ACHIEVEMENTS: WindowedAchievementDef[] = [
     check: (p) => p.weeklyStats.winStreakThisWeek >= 8, reward: { xp: 2500, chips: 25000, stars: 120 } },
 ];
 
-// Utility — UTC date and week-start in YYYY-MM-DD (the achievement windows).
-function utcDateKey(d: Date = new Date()): string {
-  return d.toISOString().slice(0, 10);
-}
-function utcWeekStartKey(d: Date = new Date()): string {
-  const dow = d.getUTCDay();
-  const sunday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - dow));
-  return sunday.toISOString().slice(0, 10);
-}
+// The achievement windows (daily / weekly, YYYY-MM-DD): 2026-11-26 (ON-6) the ONE
+// window-key function of progression/achievementWindow.ts - UTC days / weeks before
+// 2026-12-01 00:00 MT, the Denver calendar from it (the keys are equal across the
+// cutover, so nobody is paid twice). It replaced the local utcDateKey / utcWeekStartKey.
 
 // ── 2026-10-11 (.online R2) — the per-USER record ────────────────────────────
 
@@ -590,9 +588,9 @@ export class ProgressionManager {
       allInWins: 0,
       chatMessagesSent: 0,
       dailyStats: emptyDailyStats(),
-      dailyStatsDate: utcDateKey(new Date(now)),
+      dailyStatsDate: achievementDayKey(now),
       weeklyStats: emptyWeeklyStats(),
-      weeklyStatsWeekStart: utcWeekStartKey(new Date(now)),
+      weeklyStatsWeekStart: achievementWeekKey(now),
       dailyAchievementsToday: [],
       weeklyAchievementsThisWeek: [],
       straightFlushHits: 0,
@@ -792,7 +790,7 @@ export class ProgressionManager {
       if (delays[attempt] > 0) await new Promise((r) => setTimeout(r, delays[attempt]));
       try {
         const bundle = await loadProgressBundle(userId, {
-          utcToday: utcDateKey(new Date(now)), utcWeekStart: utcWeekStartKey(new Date(now)), battlePassSeason: this.battlePassSeason,
+          achievementDay: achievementDayKey(now), achievementWeekStart: achievementWeekKey(now), battlePassSeason: this.battlePassSeason,
         });
         if (!bundle) {
           console.warn(`[ProgressionManager.hydrateFromDB ${userId}] no users row — record stays un-hydrated`);
@@ -1421,10 +1419,11 @@ export class ProgressionManager {
 
   /**
    * 2026-11 (bots review, E12) — the XP of one rewarded hand: HAND_XP for the
-   * first `fullPerDay` rewarded hands of the account's UTC day
-   * (dailyStats.handsPlayed: the existing achievement window, which rolls at
-   * UTC midnight = 5-6 PM Denver, NOT a Denver day; only rewarded hands tick it
-   * since E5; persisted, so it survives a boot), then HAND_XP_AFTER_CAP.
+   * first `fullPerDay` rewarded hands of the account's achievement day
+   * (dailyStats.handsPlayed: the daily achievement window - since ON-6 the
+   * Denver day from 2026-12-01 00:00 MT, a UTC day (rolling at 5-6 PM Denver)
+   * before it; only rewarded hands tick it since E5; persisted, so it survives
+   * a boot), then HAND_XP_AFTER_CAP.
    * `fullPerDay` 0 (or not a positive number) = no cap. No record: HAND_XP.
    * Call it right after recordHandPlayed, which has already rolled the window
    * and counted this hand.
@@ -1888,16 +1887,20 @@ export class ProgressionManager {
     });
   }
 
-  /** Reset dailyStats / weeklyStats lazily if the window has rolled over. */
+  /**
+   * Reset dailyStats / weeklyStats lazily if the window has rolled over. The keys are
+   * progression/achievementWindow.ts's (ON-6): UTC before 2026-12-01 00:00 MT, Denver
+   * from it; equal across the cutover, so the cutover itself resets nothing.
+   */
   private rollAchievementWindows(progress: PlayerProgress): void {
-    const nowD = new Date(this.now());
-    const today = utcDateKey(nowD);
+    const nowMs = this.now();
+    const today = achievementDayKey(nowMs);
     if (progress.dailyStatsDate !== today) {
       progress.dailyStats = emptyDailyStats();
       progress.dailyStatsDate = today;
       progress.dailyAchievementsToday = [];
     }
-    const weekStart = utcWeekStartKey(nowD);
+    const weekStart = achievementWeekKey(nowMs);
     if (progress.weeklyStatsWeekStart !== weekStart) {
       progress.weeklyStats = emptyWeeklyStats();
       progress.weeklyStatsWeekStart = weekStart;
@@ -1964,9 +1967,9 @@ export class ProgressionManager {
     if (!progress) return null;
     this.rollAchievementWindows(progress);
 
-    const now = new Date(this.now());
-    const dailyEnd = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
-    const weekEnd = dailyEnd + (6 - now.getUTCDay()) * 24 * 60 * 60 * 1000;
+    // ON-6 (2026-11-26) — when the CURRENT windows end (achievementWindow.ts): the next
+    // Denver midnight / Denver Sunday 00:00 from 2026-12-01 00:00 MT (UTC before it).
+    const { daily: dailyEnd, weekly: weekEnd } = achievementWindowEnds(this.now());
 
     const summarize = (
       defs: WindowedAchievementDef[] | AchievementDef[],
