@@ -25,6 +25,7 @@
 import { getPool } from '../auth/authManager';
 import { parseStatsColumn } from '../auth/loginIdentity';
 import { LISTABLE_USER_SQL, publicDisplayName, onListableUserSqlChange, rankableUserSql } from '../social/publicIdentity';
+import { avatarRefOf } from '../social/avatarRef';
 // ./schema also installs the BIGINT → number result parser at import time.
 import { PUBLIC_ID_SQL } from './schema';
 import {
@@ -917,6 +918,24 @@ export async function publicIdsFor(userIds: number[], db: Queryable = defaultPoo
     ({ rows } = await db.query('SELECT id, public_id FROM users WHERE id = ANY($1::int[])', [ids]));
   }
   for (const r of rows) if (r.public_id) out.set(Number(r.id), String(r.public_id));
+  return out;
+}
+
+/**
+ * 2026-11-26 (players/profiles build, PIC-4; contract avatars C7 "SHOULD") - the MASTER account id
+ * of each user id (its `avatarRef`: the website photo key of a leaderboard row), canonical uuid
+ * spelling; rows without one are absent. Read from the TOP-LEVEL `stats.masterUserId` key
+ * (parsed, never a text search a client-written nested blob could spoof). One batched read.
+ */
+export async function masterIdsFor(userIds: number[], db: Queryable = defaultPool()): Promise<Map<number, string>> {
+  const ids = [...new Set(userIds.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+  const out = new Map<number, string>();
+  if (ids.length === 0) return out;
+  const { rows } = await db.query('SELECT id, stats::text AS stats FROM users WHERE id = ANY($1::int[])', [ids]);
+  for (const r of rows) {
+    const ref = avatarRefOf(parseStatsColumn(r.stats).masterUserId);
+    if (ref) out.set(Number(r.id), ref);
+  }
   return out;
 }
 

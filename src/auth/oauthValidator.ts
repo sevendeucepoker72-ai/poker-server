@@ -36,11 +36,15 @@ async function verifyJwtAccessToken(token: string): Promise<OAuthTokenResult> {
     if (!sub) return { valid: false, error: 'JWT missing sub' };
     // extraTokenClaims puts username/roles/is_admin on the access token; phone is
     // not present there, so oauthLogin's `phone || username` falls back to username.
+    // 2026-11-26 (players/profiles build, PRIV-13; contract auth C6) - a token NEVER carries a
+    // phone number: the auth-server drops the `phone_number` claim, and this reader no longer
+    // maps `phone` / `phone_number` (the live value was already absent: the master's
+    // X-Auth-Server-Key /me shape has no phone). `phone` stays undefined; resolveLoginIdentity
+    // keys the row by the username claim, exactly as every live sign-in already does.
     return {
       valid: true,
       sub,
       username: (payload.username as string) || (payload.preferred_username as string),
-      phone: (payload.phone as string) || (payload.phone_number as string),
       isAdmin: payload.is_admin === true,
     };
   } catch (err: any) {
@@ -199,12 +203,12 @@ async function introspectOnce(token: string, timeoutMs: number): Promise<{ resul
       return { result: { valid: false, error: 'Token is not active' }, timedOut: false };
     }
 
+    // PRIV-13 (2026-11-26, contract auth C6): no phone from the token (see verifyJwtAccessToken).
     return {
       result: {
         valid: true,
         sub: data.sub,
         username: data.username || data.preferred_username,
-        phone: data.phone || data.phone_number,
         isAdmin: data.is_admin === true,
       },
       timedOut: false,

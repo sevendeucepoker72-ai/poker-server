@@ -63,6 +63,8 @@ import { validateTableConfig, validateChallengeStakes } from './game/tableConfig
 import { createWindowRateLimiter } from './auth/rateLimit';
 import { createTicketReplayGuard, initUsedPlayTicketsTable, ticketReplayStats } from './auth/ticketReplay';
 import { publicNameOf, PUBLIC_NAME_FALLBACK, isPublicDisplayName, LISTABLE_USER_SQL } from './social/publicIdentity';
+// 2026-11-26 (players/profiles build, PIC-4; contract avatars C7) - the per-seat website photo key.
+import { firstAvatarRef, avatarRefOf } from './social/avatarRef';
 import { createHash, randomInt, timingSafeEqual } from 'crypto';
 // F19 review fix-up (2026-10-24) — the room elimination copy's opaque entrant tokens (roomEntrantToken).
 import { createHmac, randomBytes } from 'crypto';
@@ -248,7 +250,7 @@ import {
   withEconomyTx, readWallet, settleDailyLogin, settleDailySpin, settleScratchCard, settleMissionClaim, settleVipMonthly,
   settleCareerReward, purchaseCosmetic, purchaseBundle, purchaseChipPack, purchaseMysteryBox,
   purchaseBooster, purchaseVipPass, purchaseBattlePassPremium, hasBattlePassPremium, equipItemTx, recordChipWins,
-  chipsWonStandings, awardSeason, publicIdsFor, userIdForPublicId,
+  chipsWonStandings, awardSeason, publicIdsFor, userIdForPublicId, masterIdsFor,
   type Settled, type SeasonAwardResult,
 } from './economy/economyDb';
 import {
@@ -7101,6 +7103,10 @@ function getGameStateForPlayer(
   // account id). Never throws into the state build.
   let seatAccounts: Map<number, number> | undefined;
   try { seatAccounts = seatAccountsOfTable(table); } catch { seatAccounts = undefined; }
+  // PIC-4 (2026-11-26, contract avatars C7) — the MASTER id of each seat's account (`avatarRef`,
+  // the website photo key), resolved from the SAME seat accounts. Never throws into the state build.
+  let seatAvatarRefs: Map<number, string> | undefined;
+  try { seatAvatarRefs = seatAccounts ? seatAvatarRefsOfTable(table, seatAccounts) : undefined; } catch { seatAvatarRefs = undefined; }
 
   const seats = table.seats.map((seat) => {
     const seatData: any = {
@@ -7154,6 +7160,10 @@ function getGameStateForPlayer(
       badge: cos?.badge ?? null, vip: !!cos?.vip,
     };
     seatData.publicId = seatUid !== undefined ? (progressionManager.userRecord(seatUid)?.publicId ?? null) : null;
+    // PIC-4 (contract avatars C7) — ALWAYS present (null for an empty / AI / account-less seat or
+    // no known master id) so a delta clears it: the seat account's master id, the only key
+    // poker-3d looks a website photo up by (never the name).
+    seatData.avatarRef = seatUid !== undefined ? (seatAvatarRefs?.get(seat.seatIndex) ?? null) : null;
 
     // For Stud games: show face-up cards to everyone
     if (table instanceof SevenStudTable && seat.holeCards.length > 0 && !seat.folded) {
@@ -14733,6 +14743,55 @@ function seatAccountsOfTable(table: PokerTable): Map<number, number> {
   return out;
 }
 
+/**
+ * 2026-11-26 (players/profiles build, PIC-4; contract avatars C7) — each seat's `avatarRef`: the
+ * MASTER account id (website photo key) of the account seatAccountsOfTable picked for that seat
+ * (the one whose cosmetics + publicId the seat shows), so look, profile id and photo can never
+ * belong to two people. poker-3d looked photos up by DISPLAY NAME (never a real account's photo;
+ * a shared name showed someone else's). Synchronous, no DB read, in the order
+ * masterUserIdForSeat uses: the tournament entrant's masterUserId (when the entrant is that
+ * account), that account's bound session (attested masterUserId, then its statsMasterUserId
+ * stamp - a DISPLAY key here, never a grant), the reservation's snapshot, the absent-seat cache.
+ * Canonical uuid (social/avatarRef.ts) or absent (the seat sends null). Never from a name, never
+ * the local id, never a client value; broadcast frames never carry it (broadcastFrame.ts builds
+ * from the table). Never throws into the state build (the caller wraps it).
+ */
+function seatAvatarRefsOfTable(table: PokerTable, seatAccounts: Map<number, number>): Map<number, string> {
+  const out = new Map<number, string>();
+  if (!seatAccounts || seatAccounts.size === 0) return out;
+  const tableId = table.config.tableId;
+  const tid = tournamentIdOfTable(tableId);
+  const entrants = tid ? tournamentManager.getTournament(tid)?.players : undefined;
+  const candidates = new Map<number, unknown[]>();
+  for (const [seatIndex, uid] of seatAccounts) {
+    const seat = table.seats[seatIndex];
+    if (!seat || seat.isAI || seat.state === 'empty') continue;
+    const list: unknown[] = [];
+    const tp = entrants?.find((p) => p.playerId === seat.playerId);
+    if (tp && (tp.userId === undefined || tp.userId === uid)) list.push(tp.masterUserId);
+    candidates.set(seatIndex, list);
+  }
+  // Only THAT account's own session: an entrant's / reserved seat is his only while the
+  // session bound to it is his account (masterUserIdForSeat's F13 check).
+  const fromSession = (sid: string, seatIndex: number): void => {
+    const list = candidates.get(seatIndex);
+    const a = authSessions.get(sid);
+    if (list && a && a.userId === seatAccounts.get(seatIndex)) list.push(a.masterUserId, a.statsMasterUserId);
+  };
+  for (const [sid, s] of playerSessions) if (s.tableId === tableId) fromSession(sid, s.seatIndex);
+  for (const [sid, list] of multiTableSessions) {
+    if (!Array.isArray(list)) continue;
+    for (const s of list) if (s && s.tableId === tableId) fromSession(sid, s.seatIndex);
+  }
+  for (const [seatIndex, list] of candidates) {
+    const uid = seatAccounts.get(seatIndex)!;
+    list.push(reservedSeats.get(uid)?.masterUserId, absentSeatMasterIds.get(uid)?.masterId);
+    const ref = firstAvatarRef(list);
+    if (ref) out.set(seatIndex, ref);
+  }
+  return out;
+}
+
 /** Re-send the table state of every table the account sits at (its seat cosmetics changed). */
 function rebroadcastTablesOfUser(userId: number): void {
   const tables = new Set<string>();
@@ -14781,7 +14840,11 @@ async function periodLeaderboard(period: 'daily' | 'weekly' | 'season'): Promise
       rank: i + 1, username: r.displayName, displayName: r.displayName,
       chips: r.won, chipsWon: r.won, handsInWindow: r.hands, level: r.level,
       handsPlayed, handsWon, winRate: handsPlayed > 0 ? Math.round((handsWon / handsPlayed) * 1000) / 10 : 0,
-      biggestPot: Number(r.stats.biggestPot) || 0, publicId: pids.get(r.userId) ?? null, userId: r.userId,
+      biggestPot: Number(r.stats.biggestPot) || 0, publicId: pids.get(r.userId) ?? null,
+      // PIC-4 (2026-11-26, contract avatars C7) — the row account's master id (website photo
+      // key; top-level stats.masterUserId of the row already read), else null.
+      avatarRef: avatarRefOf(r.stats?.masterUserId) ?? null,
+      userId: r.userId,
     };
   });
   const value = { entries, meta: { ...meta, windowStart: first, windowEnd: last, windowEndsAt: endsAt } };
@@ -18159,9 +18222,15 @@ Give feedback in this JSON format:
       const entries = await getLeaderboard(50, period);
       let pids = new Map<number, string>();
       try { pids = (await publicIdsFor(entries.map((e) => e.userId))) || new Map(); } catch { /* ids are optional */ }
+      // PIC-4 (2026-11-26, contract avatars C7) — each row's master id (`avatarRef`, the website
+      // photo key), one batched read beside the public ids; optional (null when unknown).
+      let refs = new Map<number, string>();
+      try { refs = (await masterIdsFor(entries.map((e) => e.userId))) || new Map(); } catch { /* refs are optional */ }
       socket.emit('leaderboardData', {
         period,
-        entries: entries.map(({ userId, ...e }) => ({ ...e, publicId: pids.get(userId) ?? null, isYou: viewer !== undefined && userId === viewer })),
+        entries: entries.map(({ userId, ...e }) => ({
+          ...e, publicId: pids.get(userId) ?? null, avatarRef: refs.get(userId) ?? null, isYou: viewer !== undefined && userId === viewer,
+        })),
       });
     } catch {
       socket.emit('leaderboardData', { period: data?.period || 'alltime', entries: [] });

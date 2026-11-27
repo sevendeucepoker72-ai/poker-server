@@ -2777,3 +2777,10 @@ healthSection('identityGuard.accountPrefs'
 # 2026-11-26 (players/profiles build, ON-18) - adminClearIdentityStamp removes the stamp in ONE locked transaction
 # (no stale whole-stats rewrite). Hard rule 47.
 clearIdentityStampLocked
+# 2026-11-26 (players/profiles build, PIC-4; contract avatars C7) - every gameState seat carries avatarRef: the MASTER
+# account id of the account the seat shows (seatAccountsOfTable's pick, same as cosmetics / publicId), canonical
+# uuid, else null (never a name, never the local id); leaderboard rows carry it too (masterIdsFor). poker-3d looks
+# the website photo up by it only. Hard rule 48.
+seatAvatarRefsOfTable
+seatData.avatarRef
+masterIdsFor

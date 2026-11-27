@@ -33,6 +33,8 @@ import { accountDisplayName } from '../src/auth/displayName';
 import { publicNameOf, PUBLIC_NAME_FALLBACK, isPublicDisplayName } from '../src/social/publicIdentity';
 import { PokerTable, GamePhase } from '../src/game/PokerTable';
 import { missionTemplateIdsFor } from '../src/progression/missions';
+// 2026-11-26 (PIC-4) - the leaderboard rows' avatarRef (the real canonicaliser).
+import { avatarRefOf } from '../src/social/avatarRef';
 
 function between(start: string, end: string): string {
   const a = SRC.indexOf(start);
@@ -143,6 +145,8 @@ function world(over: Record<string, unknown> = {}) {
     profileLookupLimiter: createWindowRateLimiter(30, 60_000), friendRequestLimiter: createWindowRateLimiter(20, 60 * 60_000),
     listedLookupStats: { profileRateLimited: 0, friendRequestRateLimited: 0, profileNotListed: 0, friendTargetNotListed: 0 },
     cleanCustomization, cleanPreferences, customizationTooLarge, accountPrefsStats,
+    // 2026-11-26 (PIC-4): the leaderboard rows' avatarRef (period rows: their own stats; All-Time: one batched read).
+    avatarRefOf, masterIdsFor: jest.fn(async () => new Map()),
     progressionManager: pm, authSessions, playerSessions, multiTableSessions, reservedSeats, GamePhase,
     io: {
       sockets: { sockets },
