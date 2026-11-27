@@ -89,6 +89,7 @@
  */
 
 import { parseStatsColumn } from './loginIdentity';
+import { isPublicDisplayName } from '../social/publicIdentity';
 
 export type GuestClaimFailureCode =
   | 'not_signed_in'
@@ -101,7 +102,13 @@ export type GuestClaimFailureCode =
    * local row, or his master id) has already received a guest carry-over,
    * so a second guest row cannot be consolidated into the same account.
    */
-  | 'already_claimed_by_account';
+  | 'already_claimed_by_account'
+  /**
+   * 2026-11-26 (players/profiles build, ON-12; owner DEC-22 (a); contract online C12) - the
+   * carry-over window has closed (GUEST_CARRY_OVER_CLOSES_AT_ISO). Definitive: the client
+   * forgets the stored guest key.
+   */
+  | 'carry_over_closed';
 
 /** Short texts for the `error` field. The client keys on `code`. */
 export const GUEST_CLAIM_MESSAGES: Record<GuestClaimFailureCode, string> = {
@@ -111,7 +118,30 @@ export const GUEST_CLAIM_MESSAGES: Record<GuestClaimFailureCode, string> = {
   already_claimed: 'That guest account has already been carried over.',
   same_account: "That guest account is the one you're signed in with.",
   already_claimed_by_account: 'Your account has already received a guest carry-over — only one guest account can be brought over per account.',
+  carry_over_closed: 'Guest progress could be brought over until March 31, 2027.',
 };
+
+/**
+ * 2026-11-26 (players/profiles build, ON-12; owner DEC-22 (a): "keep guest carry-over open until
+ * 2027-03-31"; contract online C12) - the end of 2027-03-31 in Denver (MDT then: UTC-6). From
+ * this instant peek and claim answer `carry_over_closed`; scripts/retire-unclaimed-guests.ts may
+ * then (owner OK) retire the unclaimed guest rows - never before it. A code constant, never
+ * derived from a boot time.
+ */
+export const GUEST_CARRY_OVER_CLOSES_AT_ISO = '2027-04-01T06:00:00Z';
+const GUEST_CARRY_OVER_CLOSES_AT_MS = Date.parse(GUEST_CARRY_OVER_CLOSES_AT_ISO);
+
+/** Has the guest carry-over window closed (ON-12)? */
+export function guestCarryOverClosed(nowMs: number = Date.now()): boolean {
+  return nowMs >= GUEST_CARRY_OVER_CLOSES_AT_MS;
+}
+
+/**
+ * 2026-11-26 (ON-12, DEC-22) - the stats key the retire step (scripts/retire-unclaimed-guests.ts)
+ * stamps on an unclaimed guest row (ISO time): the row is no longer claimable and no longer listed
+ * (social/publicIdentity LISTABLE). Top-level only (the client can write nothing but clientData).
+ */
+export const GUEST_RETIRED_AT_KEY = 'guestRetiredAt';
 
 /**
  * 2026-10-09 (S4) — was this (retired) guest row carried over into the
@@ -173,6 +203,8 @@ export function guestRowState(row: Pick<ClaimUserRow, 'stats' | 'username' | 'cr
   const stats = parseStatsColumn(row.stats);
   if (stats.claimedBy != null) return 'already_claimed';
   if (!GUEST_USERNAME_PATTERN.test(String(row.username ?? '').trim())) return 'not_a_guest';
+  // ON-12 (DEC-22): a guest row the retire step retired is not claimable any more.
+  if (stats[GUEST_RETIRED_AT_KEY] != null && String(stats[GUEST_RETIRED_AT_KEY]).trim() !== '') return 'not_a_guest';
   for (const k of MASTER_STAMP_KEYS) {
     const v = stats[k];
     if (v != null && String(v).trim() !== '') return 'not_a_guest';
@@ -376,7 +408,8 @@ export type GuestPeekResult =
     level: number;
     xp: number;
     achievementsCount: number;
-    displayName: string | null;
+    /** ON-12: the guest row's public name, else its GuestNNNN username (never null on success). */
+    displayName: string;
   }
   | GuestClaimFailure;
 
@@ -422,7 +455,21 @@ function guestRowFailure(
   return null;
 }
 
+/**
+ * ON-12 (contract online C12) - the name the carry-over prompt shows ("Guest progress from <name>"):
+ * the guest row's display name when it is shown as itself (publicIdentity.isPublicDisplayName),
+ * else its GuestNNNN username (guestRowState already proved the username is one). Never null on
+ * success, never a phone number, never 'Player'.
+ */
+export function guestPeekDisplayName(g: Pick<ClaimUserRow, 'display_name' | 'username'>): string {
+  if (isPublicDisplayName(g.display_name)) return String(g.display_name).trim();
+  const u = String(g.username ?? '').trim();
+  return GUEST_USERNAME_PATTERN.test(u) ? u : 'Guest';
+}
+
 export async function peekGuestProgress(deps: GuestClaimDeps, input: GuestClaimInput): Promise<GuestPeekResult> {
+  // ON-12 (DEC-22): after 2027-03-31 (Denver) nothing is offered any more.
+  if (guestCarryOverClosed((deps.now || Date.now)())) return fail('carry_over_closed');
   const pre = precheck(deps, input);
   if (!pre.ok) return pre.failure;
   const guest = await deps.db.readUser(pre.guestUserId);
@@ -441,14 +488,16 @@ export async function peekGuestProgress(deps: GuestClaimDeps, input: GuestClaimI
     level: Math.max(1, nonNegInt(g.level, 1)),
     xp: nonNegInt(g.xp),
     achievementsCount: parseAchievements(g.achievements).length,
-    displayName: (g.display_name && String(g.display_name)) || (g.username && String(g.username)) || null,
+    displayName: guestPeekDisplayName(g),
   };
 }
 
 export async function claimGuestProgress(deps: GuestClaimDeps, input: GuestClaimInput): Promise<GuestClaimResult> {
+  const now = deps.now || Date.now;
+  // ON-12 (DEC-22): the window closed - definitive, before any read.
+  if (guestCarryOverClosed(now())) return fail('carry_over_closed');
   const pre = precheck(deps, input);
   if (!pre.ok) return pre.failure;
-  const now = deps.now || Date.now;
   return deps.db.transaction(async (tx): Promise<GuestClaimResult> => {
     // Lock order is ALWAYS guest then caller.
     const guest = await tx.lockUser(pre.guestUserId);

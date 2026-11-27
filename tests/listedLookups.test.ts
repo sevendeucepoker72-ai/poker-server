@@ -82,7 +82,8 @@ describe('ON-11 / ON-13 - the predicates', () => {
     const minusAdmin = (sql: string) => sql.replace(`${publicIdentity.LISTABLE_ONLY_ADMIN_CLAUSE_SQL} AND `, '');
     expect(publicIdentity.LISTABLE_ONLY_ADMIN_CLAUSE_SQL).toBe('COALESCE(is_admin, FALSE) = FALSE');
     // the predicate text is unchanged by the refactor (every query that embeds it, every index plan)
-    expect(publicIdentity.LISTABLE_USER_SQL).toBe(`COALESCE(banned, FALSE) = FALSE AND COALESCE(is_admin, FALSE) = FALSE AND position('"mergedInto"' in COALESCE(stats::text, '')) = 0 AND position('"claimedBy"' in COALESCE(stats::text, '')) = 0`);
+    // + ON-12 (2026-11-26, DEC-22): the retired-unclaimed-guest clause, appended at the END.
+    expect(publicIdentity.LISTABLE_USER_SQL).toBe(`COALESCE(banned, FALSE) = FALSE AND COALESCE(is_admin, FALSE) = FALSE AND position('"mergedInto"' in COALESCE(stats::text, '')) = 0 AND position('"claimedBy"' in COALESCE(stats::text, '')) = 0 AND position('"guestRetiredAt"' in COALESCE(stats::text, '')) = 0`);
     expect(publicIdentity.FRIEND_VISIBLE_USER_SQL).toBe(minusAdmin(publicIdentity.LISTABLE_USER_SQL));
     expect(publicIdentity.FRIEND_VISIBLE_USER_SQL).not.toBe(publicIdentity.LISTABLE_USER_SQL);
     publicIdentity.setListableMasterStatusFilter(true);

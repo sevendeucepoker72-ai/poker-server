@@ -59,13 +59,20 @@ const NOT_BANNED_SQL = `COALESCE(banned, FALSE) = FALSE`;
 const NOT_ADMIN_SQL = `COALESCE(is_admin, FALSE) = FALSE`;
 const NOT_MERGE_TOMBSTONE_SQL = `position('"mergedInto"' in COALESCE(stats::text, '')) = 0`;
 const NOT_CARRIED_OVER_GUEST_SQL = `position('"claimedBy"' in COALESCE(stats::text, '')) = 0`;
-/** Every clause, in the order the predicate text has always had. */
-const LISTABLE_CLAUSES: readonly string[] = [NOT_BANNED_SQL, NOT_ADMIN_SQL, NOT_MERGE_TOMBSTONE_SQL, NOT_CARRIED_OVER_GUEST_SQL];
+/**
+ * 2026-11-26 (players/profiles build, ON-12; owner DEC-22 (a); contract online C12) - not an
+ * unclaimed guest row the retire step retired after the carry-over window closed
+ * (scripts/retire-unclaimed-guests.ts stamps stats.guestRetiredAt; auth/guestClaim.ts). Inert
+ * until that step runs (no row carries the key before 2027-04-01).
+ */
+const NOT_RETIRED_GUEST_SQL = `position('"guestRetiredAt"' in COALESCE(stats::text, '')) = 0`;
+/** Every clause, in the order the predicate text has always had (new clauses at the end). */
+const LISTABLE_CLAUSES: readonly string[] = [NOT_BANNED_SQL, NOT_ADMIN_SQL, NOT_MERGE_TOMBSTONE_SQL, NOT_CARRIED_OVER_GUEST_SQL, NOT_RETIRED_GUEST_SQL];
 
 /**
  * SQL predicate (no parameters) for rows another player may be shown: not
  * banned, not an admin, not an account-merge tombstone, not a retired
- * (carried-over) guest row.
+ * (carried-over) guest row, not an unclaimed guest row retired after the carry-over closed (ON-12).
  */
 const LISTABLE_BASE_SQL = LISTABLE_CLAUSES.join(' AND ');
 

@@ -129,8 +129,12 @@ import {
 } from './auth/resumeToken';
 import {
   claimGuestProgress, peekGuestProgress, createPgGuestClaimDb, parseAchievements, claimResultFrame, isClaimableGuestRow,
+  GUEST_CARRY_OVER_CLOSES_AT_ISO, guestCarryOverClosed,
   type GuestClaimDeps, type PgPoolLike,
 } from './auth/guestClaim';
+// 2026-11-26 (players/profiles build, ON-12; owner DEC-22 (a)) - the dated, dry-run-first retirement
+// of the unclaimed guest rows (boot op RETIRE_UNCLAIMED_GUESTS, refused before the carry-over closes).
+import { guestRetireMode, guestRetireMax, guestRetireStats, runGuestRetireBootOp } from './auth/guestRetire';
 import { notifyPlayer, notifyClientStats } from './notifyClient';
 // 2026-10-11 (R1 contract #6) — crash safety: every socket listener is wrapped
 // (sync + async errors caught, non-object payloads refused before the body) and
@@ -3492,8 +3496,9 @@ app.get('/api/health', async (_req, res) => {
       // used before a restart or by the other process of a deploy overlap) /
       // durableErrors (claims the DB could not answer: in-memory guard only).
       ticketReplayGuard: { ...ticketReplayStats },
-      // 2026-10-09 — R2 guest carry-over.
-      guestClaims: { ...guestClaimStats },
+      // 2026-10-09 — R2 guest carry-over. 2026-11-26 (ON-12, DEC-22) — + closesAt (peek / claim answer
+      // carry_over_closed from then on), closed, and the retire boot op's counts (RETIRE_UNCLAIMED_GUESTS).
+      guestClaims: { ...guestClaimStats, closesAt: GUEST_CARRY_OVER_CLOSES_AT_ISO, closed: guestCarryOverClosed(), retire: { ...guestRetireStats } },
       // 2026-10-11 (.online R1, ECON-1) — all-in insurance: decision windows
       // opened / seats quoted / accepted / declined / refused accepts, windows
       // ended by timeout vs every seat deciding, settlements, voided records
@@ -33748,6 +33753,22 @@ initDB().then(async () => {
       seedRetireStats.status = 'pending';
       const t = setTimeout(() => {
         runSeedRetireBootOp(getPool(), seedMode, seedRetireMax()).catch(() => undefined);
+      }, 90_000);
+      if (typeof t.unref === 'function') t.unref();
+    }
+  }
+  // 2026-11-26 (ON-12, owner DEC-22 (a): carry-over open until 2027-03-31, then retire the unclaimed
+  // guest rows - NEVER deleted; a dated, dry-run-first step, not an automatic job) - a boot-time op,
+  // OFF unless RETIRE_UNCLAIMED_GUESTS is set (the Railway DB is not reachable from the dev box):
+  // 'dry-run' (counts + sample local ids, nothing changed) -> owner OK -> 'apply' (refused before
+  // 2027-04-01T06:00Z and above RETIRE_UNCLAIMED_GUESTS_MAX, default 250) -> unset. 90 s after boot.
+  {
+    const guestMode = guestRetireMode();
+    guestRetireStats.mode = guestMode;
+    if (guestMode !== 'off') {
+      guestRetireStats.status = 'pending';
+      const t = setTimeout(() => {
+        runGuestRetireBootOp(getPool(), guestMode, guestRetireMax()).catch(() => undefined);
       }, 90_000);
       if (typeof t.unref === 'function') t.unref();
     }

@@ -2799,3 +2799,14 @@ adminSetDisplayNameResult
 'ADMIN_SET_DISPLAY_NAME'
 staffSetDisplayName
 isDisplayNameTakenByOther
+# 2026-11-26 (players/profiles build, ON-12; owner DEC-22 (a); contract online C12) - the guest carry-over stays open until
+# 2027-03-31 Denver (peek / claim answer carry_over_closed from 2027-04-01T06:00Z); the prompt's displayName is the guest
+# row's public name, else GuestNNNN; the dated, dry-run-first retire step (boot op RETIRE_UNCLAIMED_GUESTS + CLI script)
+# stamps guestRetiredAt + token_version (never deletes), LISTABLE hides retired rows. Hard rule 51.
+carry_over_closed
+GUEST_CARRY_OVER_CLOSES_AT_ISO
+guestPeekDisplayName
+guestRetiredAt
+GUEST_ROWS_RETIRED
+RETIRE_UNCLAIMED_GUESTS
+[retire-guests]
