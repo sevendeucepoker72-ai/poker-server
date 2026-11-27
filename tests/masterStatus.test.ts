@@ -19,6 +19,7 @@ import {
 import * as publicIdentity from '../src/social/publicIdentity';
 import * as economyDb from '../src/economy/economyDb';
 import { SRC, slice } from './helpers/indexSource';
+import * as stampClear from '../src/auth/identityStampClear';
 
 const A = 'aaaaaaaa-1111-4111-8111-111111111111';
 const B = 'bbbbbbbb-2222-4222-8222-222222222222';
@@ -72,10 +73,12 @@ describe('pure rules', () => {
 
   it('S1 review fix: adminClearIdentityStamp clears an archived status with the stamp (deleted stays), only when the column is proven', () => {
     const h = slice("socket.on('adminClearIdentityStamp'", "auditLog(auth.username, 'ADMIN_CLEAR_IDENTITY_STAMP'");
-    expect(h).toContain('masterAccountStatusStats.columnReady');
-    expect(h).toContain("master_status = CASE WHEN master_status = 'archived' THEN NULL ELSE master_status END");
-    expect(h).toContain("master_status_at = CASE WHEN master_status = 'archived' THEN NOW() ELSE master_status_at END");
-    expect(h).toContain("'UPDATE users SET stats = $1 WHERE id = $2'");
+    // 2026-11-26 (ON-18): the write moved into ONE locked transaction (auth/identityStampClear.ts); same SQL.
+    expect(h).toContain('{ masterStatusColumn: masterAccountStatusStats.columnReady }');
+    expect(h).toContain('clearIdentityStampLocked(getPool(),');
+    expect(stampClear.STAMP_CLEAR_UPDATE_WITH_STATUS_SQL).toContain("master_status = CASE WHEN master_status = 'archived' THEN NULL ELSE master_status END");
+    expect(stampClear.STAMP_CLEAR_UPDATE_WITH_STATUS_SQL).toContain("master_status_at = CASE WHEN master_status = 'archived' THEN NOW() ELSE master_status_at END");
+    expect(stampClear.STAMP_CLEAR_UPDATE_SQL).toBe('UPDATE users SET stats = $1 WHERE id = $2');
   });
 
   it('the anonymise list removes the name / phone / slug / client keys, never masterUserId', () => {

@@ -86,6 +86,7 @@ import { createOrAdoptMasterRow, masterRowStats } from './auth/masterRow';
 import { accountDisplayName, publicNameFromClaim, websiteNameFromMe, signInNameFields, signInDisplayName } from './auth/displayName';
 import { createRenameLimiter, renameWaitText } from './auth/renameLimits';
 import { cleanCustomization, cleanPreferences, customizationTooLarge, accountPrefsStats } from './auth/accountPrefs';
+import { clearIdentityStampLocked } from './auth/identityStampClear';
 // 2026-11-26 (players/profiles build, PRIV-4 / ON-7, owner DEC-2 (a)) - the website name follow and
 // the one-time backfill of the full names stored by the OIDC door (contract names C-16 / C-18).
 import { createNameSync, applyDisplayNameIfUnchanged, runNameBackfill, nameBackfillMode, nameBackfillStats } from './auth/onlineNames';
@@ -18456,15 +18457,23 @@ Give feedback in this JSON format:
       return;
     }
     try {
-      const { rows } = targetUserId != null && Number.isFinite(targetUserId)
-        ? await getPool().query('SELECT id, username, stats, is_admin FROM users WHERE id = $1 LIMIT 1', [targetUserId])
-        : await getPool().query('SELECT id, username, stats, is_admin FROM users WHERE LOWER(username) = LOWER($1) LIMIT 1', [targetUsername]);
-      const row = rows[0];
-      if (!row) {
+      // 2026-11-26 (players/profiles build, ON-18) — ONE locked transaction (SELECT ... FOR
+      // UPDATE, then the key removed from THAT value): the old plain read + whole-stats rewrite
+      // lost the counters of a hand that completed in between (auth/identityStampClear.ts).
+      // 2026-11-26 (ON-3 review fix, kept): the website status the sweep kept was the CLEARED
+      // master's. The sweep only asks stamped rows, so an 'archived' mark would hide this row for
+      // good - even when the stamp was the wrong master the admin is correcting. Cleared in the
+      // same UPDATE when the column is proven. A 'deleted' row stays hidden (it was anonymised).
+      const res = await clearIdentityStampLocked(getPool(), {
+        userId: targetUserId != null && Number.isFinite(targetUserId) ? targetUserId : null,
+        username: targetUsername,
+      }, { masterStatusColumn: masterAccountStatusStats.columnReady });
+      if (!res.found) {
         socket.emit('adminClearIdentityStampResult', { success: false, error: 'User not found' });
         return;
       }
-      const { stats, clearedMasterUserId } = clearMasterIdentityStamp(row.stats);
+      const row = { id: res.userId, is_admin: res.isAdmin };
+      const clearedMasterUserId = res.clearedMasterUserId;
       if (!clearedMasterUserId) {
         socket.emit('adminClearIdentityStampResult', {
           success: true, userId: row.id, cleared: false,
@@ -18472,19 +18481,6 @@ Give feedback in this JSON format:
         });
         return;
       }
-      // 2026-11-26 (ON-3 review fix): the website status the sweep kept was the CLEARED master's.
-      // The sweep only asks stamped rows, so an 'archived' mark would hide this row for good -
-      // even when the stamp was the wrong master the admin is correcting. Cleared in the same
-      // UPDATE. A 'deleted' row stays hidden: it was anonymised and is never un-deleted.
-      await getPool().query(
-        masterAccountStatusStats.columnReady
-          ? `UPDATE users SET stats = $1,
-                    master_status_at = CASE WHEN master_status = 'archived' THEN NOW() ELSE master_status_at END,
-                    master_status = CASE WHEN master_status = 'archived' THEN NULL ELSE master_status END
-              WHERE id = $2`
-          : 'UPDATE users SET stats = $1 WHERE id = $2',
-        [JSON.stringify(stats), row.id],
-      );
       auditLog(auth.username, 'ADMIN_CLEAR_IDENTITY_STAMP', {
         targetUserId: row.id, clearedMasterUserId, targetIsAdmin: !!row.is_admin,
       });

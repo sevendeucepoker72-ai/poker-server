@@ -2765,3 +2765,6 @@ cleanCustomization
 cleanPreferences
 CUSTOMIZATION_MAX_BYTES
 healthSection('identityGuard.accountPrefs'
+# 2026-11-26 (players/profiles build, ON-18) - adminClearIdentityStamp removes the stamp in ONE locked transaction
+# (no stale whole-stats rewrite). Hard rule 47.
+clearIdentityStampLocked
