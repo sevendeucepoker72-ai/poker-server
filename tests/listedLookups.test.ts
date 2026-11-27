@@ -78,6 +78,20 @@ describe('ON-11 / ON-13 - the predicates', () => {
     expect(publicIdentity.FRIEND_VISIBLE_USER_SQL).not.toContain('master_status');
   });
 
+  it('review fix: FRIEND_VISIBLE is DERIVED from LISTABLE - exactly LISTABLE minus the admin clause, before and after the master_status switch', () => {
+    const minusAdmin = (sql: string) => sql.replace(`${publicIdentity.LISTABLE_ONLY_ADMIN_CLAUSE_SQL} AND `, '');
+    expect(publicIdentity.LISTABLE_ONLY_ADMIN_CLAUSE_SQL).toBe('COALESCE(is_admin, FALSE) = FALSE');
+    // the predicate text is unchanged by the refactor (every query that embeds it, every index plan)
+    expect(publicIdentity.LISTABLE_USER_SQL).toBe(`COALESCE(banned, FALSE) = FALSE AND COALESCE(is_admin, FALSE) = FALSE AND position('"mergedInto"' in COALESCE(stats::text, '')) = 0 AND position('"claimedBy"' in COALESCE(stats::text, '')) = 0`);
+    expect(publicIdentity.FRIEND_VISIBLE_USER_SQL).toBe(minusAdmin(publicIdentity.LISTABLE_USER_SQL));
+    expect(publicIdentity.FRIEND_VISIBLE_USER_SQL).not.toBe(publicIdentity.LISTABLE_USER_SQL);
+    publicIdentity.setListableMasterStatusFilter(true);
+    expect(publicIdentity.FRIEND_VISIBLE_USER_SQL).toBe(minusAdmin(publicIdentity.LISTABLE_USER_SQL));
+    expect(publicIdentity.FRIEND_VISIBLE_USER_SQL.endsWith(' AND master_status IS NULL')).toBe(true);
+    publicIdentity.setListableMasterStatusFilter(false);
+    expect(publicIdentity.FRIEND_VISIBLE_USER_SQL).toBe(minusAdmin(publicIdentity.LISTABLE_USER_SQL));
+  });
+
   it('rankableUserSql = LISTABLE + the unclaimed-guest clause = economyDb.RANKABLE_USER_SQL (same text as before)', () => {
     expect(publicIdentity.rankableUserSql()).toBe(`${publicIdentity.LISTABLE_USER_SQL} AND NOT (username ~ '^Guest[0-9]+$' AND position('"masterUserId"' in COALESCE(stats::text, '')) = 0)`);
     expect(economyDb.RANKABLE_USER_SQL).toBe(publicIdentity.rankableUserSql());
@@ -188,7 +202,7 @@ describe('ON-11 - the REAL requestProfile / sendFriendRequest handlers', () => {
     expect(w.scope.listedLookupStats.profileRateLimited).toBe(1);
   });
 
-  it('sendFriendRequest {userId}: an unlisted row is "Player not found"; the 21st request in an hour is rate_limited', async () => {
+  it('sendFriendRequest {userId}: an unlisted row is "Player not found"; the 21st request in an hour is friend_rate_limited', async () => {
     const w = world();
     await w.sock.handlers.sendFriendRequest({ userId: 9 });
     expect(last(w.sock)).toEqual(['friendError', { message: 'Player not found', code: 'friend_not_found' }]);
@@ -197,8 +211,19 @@ describe('ON-11 - the REAL requestProfile / sendFriendRequest handlers', () => {
     expect(w.sock.emitted.some(([e]) => e === 'friendRequestSent')).toBe(true);
     for (let i = 0; i < 18; i++) await w.sock.handlers.sendFriendRequest({ userId: 8 });
     await w.sock.handlers.sendFriendRequest({ userId: 8 });
-    expect(last(w.sock)).toEqual(['friendError', { code: 'rate_limited', message: 'Too many friend requests - try again later.' }]);
+    expect(last(w.sock)).toEqual(['friendError', { code: 'friend_rate_limited', message: 'Too many friend requests - try again later.' }]);
     expect(w.scope.listedLookupStats.friendRequestRateLimited).toBe(1);
+  });
+
+  it("review fix: the friend-request limit's code is NOT the invites' rate_limited (the live FriendSystem words that 'Wait a minute' and drops its invite-sent state)", () => {
+    // Live poker-3d a233db2: FriendSystem shows inviteErrorText(d) || FRIEND_ERRORS[d.code] || d.message, and
+    // inviteErrorText knows exactly these codes; an unknown code reaches `message` (the 1-hour wording).
+    const INVITE_CODES = ['invite_not_seated', 'invite_not_joinable', 'not_friends', 'rate_limited', 'invite_target_offline'];
+    const FRIEND_PANEL_CODES = ['friend_not_found', 'friend_name_ambiguous', ...INVITE_CODES];
+    const FRIEND = handlerSrc('sendFriendRequest', '\n  });\n');
+    const codes = [...FRIEND.matchAll(/friendRequestLimiter[\s\S]*?code: '([a-z_]+)'/g)].map((m) => m[1]);
+    expect(codes).toEqual(['friend_rate_limited']);
+    expect(FRIEND_PANEL_CODES).not.toContain(codes[0]);
   });
 });
 

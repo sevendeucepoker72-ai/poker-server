@@ -867,6 +867,7 @@ export interface SetDisplayNameResult {
 /**
  * ON-9 - the per-account rename limit, asked UNDER the row lock with whether this is the
  * account's first name. ok -> the rename is counted (`release()` if the write then fails).
+ * Not asked at all when the name sent is exactly the one stored (a no-op save).
  */
 export interface RenameGate {
   reserve(firstName: boolean): { ok: true; release: () => void } | { ok: false; retryAfterSec: number };
@@ -902,7 +903,13 @@ export async function setDisplayName(userId: number, name: unknown, opts: { rena
     await client.query('BEGIN');
     const { rows } = await client.query('SELECT stats, display_name FROM users WHERE id = $1 FOR UPDATE', [userId]);
     firstName = signInDisplayName(rows[0]?.display_name) === null;
-    if (opts.renameGate) {
+    // ON-9 review (2026-11-26) - saving the name he already has (the .online editor opens
+    // filled in with it; Save / Enter with no edit still sends it) is not a rename: it never
+    // takes one of the 3-per-24 h slots. Exact text only - a re-case is a rename. The write
+    // below still runs (it stamps displayNameSource 'player', as any save always did).
+    const stored = rows[0]?.display_name;
+    const unchanged = typeof stored === 'string' && stored.trim() === trimmed;
+    if (opts.renameGate && !unchanged) {
       const gate = opts.renameGate.reserve(firstName);
       if (!gate.ok) {
         await client.query('ROLLBACK');

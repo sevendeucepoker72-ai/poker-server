@@ -50,14 +50,24 @@ export function escapeLikePattern(text: string): string {
 }
 
 /**
+ * The clauses of the listed-row predicates, ONE list (ON-11 review, 2026-11-26): LISTABLE is
+ * every clause; FRIEND_VISIBLE is every clause except the "not an admin" one. A new clause
+ * (e.g. ON-12's retired-guest rule) is added HERE and reaches both predicates; only
+ * `NOT_ADMIN_SQL` is LISTABLE-only. TEXT-safe on users.stats (it is TEXT in prod).
+ */
+const NOT_BANNED_SQL = `COALESCE(banned, FALSE) = FALSE`;
+const NOT_ADMIN_SQL = `COALESCE(is_admin, FALSE) = FALSE`;
+const NOT_MERGE_TOMBSTONE_SQL = `position('"mergedInto"' in COALESCE(stats::text, '')) = 0`;
+const NOT_CARRIED_OVER_GUEST_SQL = `position('"claimedBy"' in COALESCE(stats::text, '')) = 0`;
+/** Every clause, in the order the predicate text has always had. */
+const LISTABLE_CLAUSES: readonly string[] = [NOT_BANNED_SQL, NOT_ADMIN_SQL, NOT_MERGE_TOMBSTONE_SQL, NOT_CARRIED_OVER_GUEST_SQL];
+
+/**
  * SQL predicate (no parameters) for rows another player may be shown: not
  * banned, not an admin, not an account-merge tombstone, not a retired
- * (carried-over) guest row. TEXT-safe on users.stats (it is TEXT in prod).
+ * (carried-over) guest row.
  */
-const LISTABLE_BASE_SQL =
-  `COALESCE(banned, FALSE) = FALSE AND COALESCE(is_admin, FALSE) = FALSE`
-  + ` AND position('"mergedInto"' in COALESCE(stats::text, '')) = 0`
-  + ` AND position('"claimedBy"' in COALESCE(stats::text, '')) = 0`;
+const LISTABLE_BASE_SQL = LISTABLE_CLAUSES.join(' AND ');
 
 /**
  * 2026-11-26 (players/profiles build, ON-11; contract R-9) - the predicate for the OTHER party
@@ -65,12 +75,13 @@ const LISTABLE_BASE_SQL =
  * admin" clause. listFriends was unfiltered; applying the full LISTABLE would newly hide a site
  * admin's existing friendships (a feature loss), so only banned rows, merge tombstones, retired
  * guests and (with the column) closed website accounts drop out. Public discovery (boards,
- * search, name / id lookups) keeps LISTABLE.
+ * search, name / id lookups) keeps LISTABLE. DERIVED from LISTABLE's clause list (never a
+ * hand-written copy), so it can never miss a clause LISTABLE gains.
  */
-const FRIEND_VISIBLE_BASE_SQL =
-  `COALESCE(banned, FALSE) = FALSE`
-  + ` AND position('"mergedInto"' in COALESCE(stats::text, '')) = 0`
-  + ` AND position('"claimedBy"' in COALESCE(stats::text, '')) = 0`;
+const FRIEND_VISIBLE_BASE_SQL = LISTABLE_CLAUSES.filter((c) => c !== NOT_ADMIN_SQL).join(' AND ');
+
+/** The one clause LISTABLE has and FRIEND_VISIBLE does not (tests pin the derivation). */
+export const LISTABLE_ONLY_ADMIN_CLAUSE_SQL = NOT_ADMIN_SQL;
 
 /**
  * 2026-11-26 (ON-13; DEC-22 (a)) - the clause RANKABLE adds to LISTABLE: not a GUEST row (a

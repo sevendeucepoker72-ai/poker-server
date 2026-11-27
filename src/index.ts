@@ -83,7 +83,7 @@ import {
 // 2026-10-11 (AUTH-1 / AUTH-11) — a master with no local row: a new `m:<sub>`
 // row, or an unowned row only with an attested phone (never by a name).
 import { createOrAdoptMasterRow, masterRowStats } from './auth/masterRow';
-import { accountDisplayName, publicNameFromClaim, websiteNameFromMe, signInNameFields, signInDisplayName } from './auth/displayName';
+import { accountDisplayName, publicNameFromClaim, websiteNameFromMe, signInNameFields } from './auth/displayName';
 import { createRenameLimiter, renameWaitText } from './auth/renameLimits';
 import { cleanCustomization, cleanPreferences, customizationTooLarge, accountPrefsStats } from './auth/accountPrefs';
 import { clearIdentityStampLocked } from './auth/identityStampClear';
@@ -112,7 +112,7 @@ import { fetchMasterMe, masterMe } from './auth/masterMe';
 import { createOnlineAdmin, stillAdminFromMe, loginClaimSetsAdminMirror, ADMIN_FROM_WEBSITE_ERROR, type OnlineAdminDecision } from './auth/onlineAdmin';
 import { seedRetireMode, seedRetireMax, seedRetireStats, runSeedRetireBootOp } from './auth/legacyAdminSeed';
 // 2026-11-26 (ON-3) - the website account status of every linked row (users.master_status).
-import { ensureMasterStatusColumns, startMasterStatusSweep, masterAccountStatusStats } from './auth/masterStatus';
+import { ensureMasterStatusColumns, startMasterStatusSweep, masterAccountStatusStats, sameMasterId } from './auth/masterStatus';
 import { setListableMasterStatusFilter, listableMasterStatusFilterOn } from './social/publicIdentity';
 import {
   createPlayStatusClient, createAssertPlayable, resolveSessionMasterId, masterIdFromStats,
@@ -9361,27 +9361,53 @@ function recordBotFlow(tableId: string, table: PokerTable, dealtInSeats: Set<num
  * the account's SEATS kept the old name until he left (players/profiles audit ONLINE-11). Now
  * each seat of the account - its main and extra-table (Multi-Table View) sessions' seats and
  * an absent seat it holds by reservation - takes the new name at the next HAND BOUNDARY: the
- * table's pre-deal hook ('beforeHandStart') applies it, or at once when the table has no hand
- * running (WaitingForPlayers). The engine seat, the sessions that hold it and the account's
- * reservation of it change together (the restore paths compare a reservation's name with the
- * seat's). Never mid-hand: the hand's own record and its viewers' copies keep the name it
- * was dealt with.
- * TOURNAMENT tables are left alone (the entrant keeps his registration name for that
- * tournament: the tournament's rosters, moves and results carry it - batch rule: no
- * tournament / league engine change); the next tournament uses the new name.
+ * table's pre-deal hook ('beforeHandStart') applies it, or at once when no hand is running and
+ * none is about to be dealt (seatRenameAppliesNow: WaitingForPlayers, or a finished hand on a
+ * table that cannot deal - a lone player waiting for opponents). The engine seat, the sessions
+ * that hold it and the account's reservation of it change together (the restore paths compare
+ * a reservation's name with the seat's). Never mid-hand: the hand's own record and its viewers'
+ * copies keep the name it was dealt with.
+ * TOURNAMENT tables too (ON-9 review, contract C8.2 "each seat of that account"): with the seat,
+ * the entrant's TournamentManager record (alive, holding that seat, provably this account's)
+ * takes the name - standings, results and every rebalance move read it, so a moved seat keeps
+ * the new name and the session / reservation names keep matching the seat. A registration that
+ * has no seat yet (sign-up lists, a qualifier re-entry) keeps its sign-up name.
  * Rank and avatar are attached by SEAT INDEX since ON-10, so a renamed seat keeps them.
  */
 /** tableId -> (account -> the name its seats there take at the next hand boundary). Keyed by ACCOUNT, so a
  *  seat move executed at the same boundary (autoStartNextHand runs queued moves first) still renames. */
 const pendingSeatRenames = new Map<string, Map<number, string>>();
-const seatRenameStats = { queued: 0, applied: 0, appliedAtOnce: 0, dropped: 0, tournamentSkipped: 0, errors: 0 };
+const seatRenameStats = {
+  queued: 0, applied: 0, appliedAtOnce: 0, dropped: 0, tournamentEntrants: 0, otherAccountEntrant: 0,
+  carriedOnMove: 0, staleTablesPruned: 0, errors: 0,
+};
+
+/**
+ * May a queued rename take the seats of this table NOW (no hand running, none about to be dealt)?
+ * WaitingForPlayers (never dealt), or HandComplete outside the hand's own completion / a deal in
+ * progress with fewer than 2 seats able to play (occupied, not out, chips, not sitting out: the
+ * deal would be refused, so the pre-deal hook may not run for a long time - he renamed while
+ * alone at the table). A table that can deal keeps the pre-deal hook (a few seconds away).
+ */
+function seatRenameAppliesNow(table: PokerTable): boolean {
+  if (table.isCompletingHand() || table.isStartingHand()) return false;
+  if (table.currentPhase === GamePhase.WaitingForPlayers) return true;
+  if (table.currentPhase !== GamePhase.HandComplete) return false;
+  const out = new Set(table.sittingOutSeatIndices());
+  const able = table.seats.filter((s) => s.state === 'occupied' && !s.eliminated && s.chipCount > 0 && !out.has(s.seatIndex)).length;
+  return able < 2;
+}
 
 function queueAccountSeatRename(userId: number, name: string): void {
   if (!(userId > 0) || !name) return;
+  // A table closed before its next deal leaves its entry behind (the teardown paths do not
+  // know this map): drop those first, so the map only ever holds live tables.
+  for (const tid of [...pendingSeatRenames.keys()]) {
+    if (!tableManager.getTable(tid)) { pendingSeatRenames.delete(tid); seatRenameStats.staleTablesPruned++; }
+  }
   const touched = new Set<string>();
   const queue = (tableId: string | undefined): void => {
     if (!tableId || touched.has(tableId)) return;
-    if (isTournamentTable(tableId)) { seatRenameStats.tournamentSkipped++; return; }
     let m = pendingSeatRenames.get(tableId);
     if (!m) { m = new Map(); pendingSeatRenames.set(tableId, m); }
     m.set(userId, name);   // the latest rename wins
@@ -9395,7 +9421,7 @@ function queueAccountSeatRename(userId: number, name: string): void {
   queue(reservedSeats.get(userId)?.tableId);
   for (const tableId of touched) {
     const table = tableManager.getTable(tableId);
-    if (!table || table.currentPhase !== GamePhase.WaitingForPlayers) continue;   // the pre-deal hook applies it
+    if (!table || !seatRenameAppliesNow(table)) continue;   // the pre-deal hook applies it
     const n = applyPendingSeatRenames(table, tableId);
     if (n > 0) {
       seatRenameStats.appliedAtOnce += n;
@@ -9413,6 +9439,9 @@ function applyPendingSeatRenames(table: PokerTable, tableId: string): number {
   const m = pendingSeatRenames.get(tableId);
   if (!m || m.size === 0) return 0;
   pendingSeatRenames.delete(tableId);
+  // ON-9 review — a tournament table: the entrant record holding the seat follows it (see above).
+  const tournamentId = tournamentIdOfTable(tableId);
+  const tournament = tournamentId ? tournamentManager.getTournament(tournamentId) : undefined;
   let n = 0;
   for (const [userId, name] of m) {
     const seatsOf = new Map<number, PlayerSession[]>();   // seatIndex -> the account's sessions holding it
@@ -9431,18 +9460,59 @@ function applyPendingSeatRenames(table: PokerTable, tableId: string): number {
       && (r.playerId ? r.playerId === rSeat.playerId : r.playerName === rSeat.playerName);
     if (reservationHolds && r && !seatsOf.has(r.seatIndex)) seatsOf.set(r.seatIndex, []);
     if (seatsOf.size === 0) { seatRenameStats.dropped++; continue; }
+    const masterIds: string[] = [];
+    for (const sid of socketIdsOfUser(userId)) {
+      const a = authSessions.get(sid);
+      if (a?.masterUserId) masterIds.push(String(a.masterUserId));
+    }
     for (const [seatIndex, holders] of seatsOf) {
       const seat = table.seats[seatIndex];
-      const old = seat.playerName;
-      if (old === name) continue;
+      const entrant = tournament && seat.playerId
+        ? tournament.players.find((p) => p.playerId === seat.playerId && !p.eliminated) : undefined;
+      // Never another account's entry (moveTournamentSeatPointers' rule): the local id when the
+      // entry has one, else its master id (any spelling) when this account's sessions carry one.
+      if (entrant && (entrant.userId !== undefined ? entrant.userId !== userId
+        : (!!entrant.masterUserId && masterIds.length > 0 && !masterIds.some((mid) => sameMasterId(mid, entrant.masterUserId))))) {
+        seatRenameStats.otherAccountEntrant++;
+        continue;
+      }
+      if (seat.playerName === name && (!entrant || entrant.playerName === name)) continue;
       seat.playerName = name;
       for (const h of holders) h.playerName = name;
       if (reservationHolds && r && r.seatIndex === seatIndex) r.playerName = name;
+      if (entrant && entrant.playerName !== name) { entrant.playerName = name; seatRenameStats.tournamentEntrants++; }
       seatRenameStats.applied++;
       n++;
     }
   }
   return n;
+}
+
+/**
+ * ON-9 review — a TOURNAMENT move (moveTournamentSeatPointers: a table break, the lone-table
+ * feed, the balance, the short-table fill) takes the account's stack to another table BEFORE
+ * the source table's pre-deal hook runs (a broken source never deals again). The rename queued
+ * for the seat being moved goes with it to the target table, whose next pre-deal hook applies
+ * it. Until then the seat, its sessions, its reservation and the entrant all still carry the
+ * old name, so they keep matching. Called before the pointers move (it finds the account by
+ * its session / extra-table session / reservation AT the source seat).
+ */
+function carryPendingSeatRename(fromTableId: string, fromSeat: number, toTableId: string): void {
+  const from = pendingSeatRenames.get(fromTableId);
+  if (!from || from.size === 0 || fromTableId === toTableId || !(fromSeat >= 0)) return;
+  for (const [accountId, name] of [...from]) {
+    const atSeat = (s: { tableId: string; seatIndex: number } | null | undefined): boolean =>
+      !!s && s.tableId === fromTableId && s.seatIndex === fromSeat;
+    const holds = socketIdsOfUser(accountId).some((sid) => atSeat(playerSessions.get(sid))
+      || (multiTableSessions.get(sid) || []).some((ms) => atSeat(ms))) || atSeat(reservedSeats.get(accountId));
+    if (!holds) continue;
+    from.delete(accountId);
+    let to = pendingSeatRenames.get(toTableId);
+    if (!to) { to = new Map(); pendingSeatRenames.set(toTableId, to); }
+    to.set(accountId, name);
+    seatRenameStats.carriedOnMove++;
+  }
+  if (from.size === 0) pendingSeatRenames.delete(fromTableId);
 }
 // ===== end seat names follow a rename =====
 
@@ -15908,29 +15978,40 @@ io.on('connection', (socket: Socket) => {
   // `code` (not_authenticated, name_length, name_chars, name_no_alnum, name_phone_like,
   // name_reserved, name_taken, rename_rate_limited + retryAfterSec) next to today's `error`;
   // a phone-like name and 'Player' are refused (they were accepted, then shown as "Player");
-  // renames are limited per ACCOUNT (3 per 24 h, 10 attempts a minute; the FIRST name of an
-  // account with none is never limited); the session's login handle (`auth.username`) is no
+  // renames are limited per ACCOUNT (3 per 24 h - the FIRST name of an account with none and a
+  // save of the unchanged name never count - and 10 attempts a minute, every attempt); a DB
+  // error answers `code: 'server_error'`; the session's login handle (`auth.username`) is no
   // longer overwritten with the name (audit actors drifted); the account's SEATS take the
   // new name at the next hand boundary (queueAccountSeatRename).
   socket.on('setDisplayName', async (data: { name: string }) => {
     const auth = authSessions.get(socket.id);
     if (!auth) { socket.emit('setDisplayNameResult', { success: false, error: 'Not authenticated', code: 'not_authenticated' }); return; }
     const userId = auth.userId;
-    // The session has no valid name yet (a needsUsername sign-in): its first pick is never limited.
-    const firstNameHint = signInDisplayName(auth.displayName) === null;
-    if (!firstNameHint) {
-      const wait = renameLimiter.attempt(userId);
-      if (wait !== null) {
-        socket.emit('setDisplayNameResult', {
-          success: false, code: 'rename_rate_limited', retryAfterSec: wait,
-          error: `Too many name changes - try again in ${renameWaitText(wait)}.`,
-        });
-        return;
-      }
+    // ON-9 review (2026-11-26) — EVERY attempt counts toward the 10-a-minute cap (each one
+    // costs a uniqueness query), a nameless account's too: a refused pick (name_taken) leaves
+    // him nameless, so exempting first picks let him loop unbounded. His FIRST name is exempt
+    // only from the 3-renames-per-24-h count (the renameGate below, asked under the row lock).
+    const wait = renameLimiter.attempt(userId);
+    if (wait !== null) {
+      socket.emit('setDisplayNameResult', {
+        success: false, code: 'rename_rate_limited', retryAfterSec: wait,
+        error: `Too many name changes - try again in ${renameWaitText(wait)}.`,
+      });
+      return;
     }
-    const result = await setDisplayName(userId, data?.name, {
-      renameGate: { reserve: (firstName) => (firstName ? { ok: true as const, release: () => undefined } : renameLimiter.reserveRename(userId)) },
-    });
+    // ON-9 review — a DB error (the uniqueness query, the locked write) is ANSWERED, never left
+    // to spin the client's Save button (the live client has no timeout); `code: 'server_error'`
+    // is additive (the old client shows `error`).
+    let result: Awaited<ReturnType<typeof setDisplayName>>;
+    try {
+      result = await setDisplayName(userId, data?.name, {
+        renameGate: { reserve: (firstName) => (firstName ? { ok: true as const, release: () => undefined } : renameLimiter.reserveRename(userId)) },
+      });
+    } catch (e: any) {
+      console.warn(`[setDisplayName] ${JSON.stringify({ event: 'set_display_name_failed', error: String(e?.message || e).slice(0, 200) })}`);
+      socket.emit('setDisplayNameResult', { success: false, error: 'Could not save your name - try again.', code: 'server_error' });
+      return;
+    }
     if (!result.success) {
       if (result.code === 'rename_rate_limited' && result.retryAfterSec) {
         result.error = `You can change your name again in ${renameWaitText(result.retryAfterSec)}.`;
@@ -22986,10 +23067,13 @@ Give feedback in this JSON format:
   socket.on('sendFriendRequest', async (data: { name?: string; userId?: number; publicId?: string }) => {
     const auth = authSessions.get(socket.id);
     if (!auth?.userId) return;
-    // ON-11 (2026-11-26) — 20 friend requests an hour per account (the code invites already use).
+    // ON-11 (2026-11-26) — 20 friend requests an hour per account. Review fix: its OWN code,
+    // `friend_rate_limited` - not the invites' `rate_limited`, which the live FriendSystem panel
+    // words "Wait a minute" (its invite text wins over `message`) and which clears its "invite
+    // sent" state. An unknown code falls through to `message` in every live friendError reader.
     if (!friendRequestLimiter.hit(String(auth.userId))) {
       listedLookupStats.friendRequestRateLimited++;
-      socket.emit('friendError', { code: 'rate_limited', message: 'Too many friend requests - try again later.' });
+      socket.emit('friendError', { code: 'friend_rate_limited', message: 'Too many friend requests - try again later.' });
       return;
     }
     try {
@@ -29898,6 +29982,8 @@ function moveTournamentSeatPointers(
   // FIX 1 (2026-11-25) — additive 'playerMoved' reason ('short_table': the move filled a held short table).
   reason?: string,
 ): void {
+  // ON-9 review (2026-11-26) — a rename queued for this seat follows the stack (before the pointers move).
+  try { carryPendingSeatRename(fromTableId, fromSeat, toTableId); } catch (_) { seatRenameStats.errors++; }
   const notTheirs = (auth: { userId: number; masterUserId?: string } | undefined): boolean => {
     if (!tp || !auth) return false;
     if (tp.userId !== undefined) return auth.userId !== tp.userId;

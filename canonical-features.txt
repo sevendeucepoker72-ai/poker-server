@@ -2759,6 +2759,15 @@ FRIEND_VISIBLE_USER_SQL
 rankableUserSql
 Too many friend requests - try again later.
 healthSection('identityGuard.listedLookups'
+# 2026-11-26 (players/profiles build, ON-9 / ON-11 review fixes) - a DB error answers setDisplayName (code server_error);
+# a finished hand on a table that cannot deal renames the seat at once; tournament seats rename with their entrant and a
+# tournament move carries the queued rename; the friend-request limit has its own code; FRIEND_VISIBLE is derived from
+# LISTABLE's clause list. Hard rules 44 / 45.
+Could not save your name - try again.
+seatRenameAppliesNow
+carryPendingSeatRename
+friend_rate_limited
+LISTABLE_CLAUSES
 # 2026-11-26 (players/profiles build, ON-17) - updateAvatar / updatePreferences store (and durableState sends) only
 # the keys poker-3d uses; unknown keys dropped; an avatar patch over 2 KB is refused too_large. Hard rule 46.
 cleanCustomization

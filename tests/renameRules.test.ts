@@ -193,6 +193,32 @@ describe('ON-9 - authManager.setDisplayName (real module, fake pg)', () => {
     }
   });
 
+  it('review fix: saving the UNCHANGED name (the editor opens filled in) never takes a slot - 4 no-op saves, then 3 real renames still pass', async () => {
+    const lim = rl.createRenameLimiter();
+    const gate = { reserve: (first: boolean) => (first ? { ok: true as const, release: () => undefined } : lim.reserveRename(5)) };
+    let stored = 'Ace High';
+    mockPg.reply = (sql, params) => {
+      if (/FOR UPDATE/.test(sql)) return { rows: [{ stats: '{}', display_name: stored }], rowCount: 1 };
+      if (/^UPDATE users SET display_name/.test(norm(sql))) { stored = String((params as unknown[])[0]); return { rows: [], rowCount: 1 }; }
+      return undefined;
+    };
+    for (let i = 0; i < 4; i++) expect(await am.setDisplayName(5, 'Ace High', { renameGate: gate })).toEqual({ success: true, firstName: false });
+    expect(await am.setDisplayName(5, ' Ace High ', { renameGate: gate })).toEqual({ success: true, firstName: false });   // trimmed = unchanged
+    expect(lim.stats().renamesHeld).toBe(0);
+    // the no-op save still writes (the 'player' source stamp, as any save did)
+    expect(mockPg.queries.filter((q) => /^UPDATE users SET display_name/.test(norm(q.sql))).length).toBe(5);
+    for (const n of ['Ace Low', 'Ace Mid', 'Ace Top']) expect(await am.setDisplayName(5, n, { renameGate: gate })).toMatchObject({ success: true });
+    expect(await am.setDisplayName(5, 'Ace Again', { renameGate: gate })).toMatchObject({ success: false, code: 'rename_rate_limited' });
+    expect(lim.stats().renamesHeld).toBe(3);
+  });
+
+  it('a re-case of the stored name counts as a rename (others see it)', async () => {
+    mockPg.reply = lockedRow('ace high');
+    const asked: boolean[] = [];
+    await am.setDisplayName(5, 'Ace High', { renameGate: { reserve: (first) => { asked.push(first); return { ok: true, release: () => undefined }; } } });
+    expect(asked).toEqual([false]);
+  });
+
   it('a write that throws after the slot was taken releases it', async () => {
     mockPg.reply = (sql) => (/FOR UPDATE/.test(sql) ? { rows: [{ stats: '{}', display_name: 'Ace High' }], rowCount: 1 }
       : /^UPDATE users SET display_name/.test(norm(sql)) ? new Error('db blip') : undefined);
