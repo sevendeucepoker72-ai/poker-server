@@ -15941,10 +15941,11 @@ io.on('connection', (socket: Socket) => {
       });
       return;
     }
-    const name = String(data.name).trim();
+    // (a success means data.name was a valid string: displayNameRefusal refuses anything else)
+    const name: string = data.name.trim();
     // R1 contract #3 — seats / chat show the account's display name: every
-    // live session of this account takes the new (validated) one.
-    for (const a of authSessions.values()) if (a.userId === userId) a.displayName = name;
+    // live session of this account takes the new (validated) one. (canonical-features locks this line)
+    for (const a of authSessions.values()) if (a.userId === userId) a.displayName = data.name.trim();
     queueAccountSeatRename(userId, name);   // ON-9 — its seats, at the next hand boundary
     socket.emit('setDisplayNameResult', { success: true, displayName: name });
   });
