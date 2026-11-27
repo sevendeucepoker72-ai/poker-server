@@ -28,6 +28,7 @@ import { ProgressionManager, userProgressKey, seasonXpOf } from '../src/progress
 import * as catalog from '../src/economy/catalog';
 import * as denver from '../src/economy/denverTime';
 import { createWindowRateLimiter } from '../src/auth/rateLimit';
+import { cleanCustomization, cleanPreferences, customizationTooLarge, accountPrefsStats } from '../src/auth/accountPrefs';
 import { accountDisplayName } from '../src/auth/displayName';
 import { publicNameOf, PUBLIC_NAME_FALLBACK, isPublicDisplayName } from '../src/social/publicIdentity';
 import { PokerTable, GamePhase } from '../src/game/PokerTable';
@@ -123,8 +124,6 @@ function world(over: Record<string, unknown> = {}) {
     getPublicNames: jest.fn(async (ids: number[]) => new Map(ids.filter((i) => users.has(i)).map((i) => [i, `Player ${i}`]))),
     // 2026-11-26 (ON-11): id look-ups of OTHER players answer listable rows (every account here is one) + the per-account limits.
     getListablePublicNames: jest.fn(async (ids: number[]) => new Map(ids.filter((i) => users.has(i)).map((i) => [i, `Player ${i}`]))),
-    profileLookupLimiter: createWindowRateLimiter(30, 60_000), friendRequestLimiter: createWindowRateLimiter(20, 60 * 60_000),
-    listedLookupStats: { profileRateLimited: 0, friendRequestRateLimited: 0, profileNotListed: 0, friendTargetNotListed: 0 },
     findUsersByDisplayName: jest.fn(async () => []),
     sendFriendRequest: jest.fn(async () => ({ ok: true, status: 'pending' })),
     listFriends: jest.fn(async () => [{ userId: 2, username: 'Bravo', status: 'accepted' }]),
@@ -140,6 +139,10 @@ function world(over: Record<string, unknown> = {}) {
   const scope: Record<string, unknown> = {
     ...catalog, ...denver, ...fakes,
     createWindowRateLimiter, accountDisplayName, publicNameOf, PUBLIC_NAME_FALLBACK, isPublicDisplayName, userProgressKey, seasonXpOf,
+    // 2026-11-26 (ON-11) — the per-account look-up limits; (ON-17) the avatar / settings allowlists (the real ones).
+    profileLookupLimiter: createWindowRateLimiter(30, 60_000), friendRequestLimiter: createWindowRateLimiter(20, 60 * 60_000),
+    listedLookupStats: { profileRateLimited: 0, friendRequestRateLimited: 0, profileNotListed: 0, friendTargetNotListed: 0 },
+    cleanCustomization, cleanPreferences, customizationTooLarge, accountPrefsStats,
     progressionManager: pm, authSessions, playerSessions, multiTableSessions, reservedSeats, GamePhase,
     io: {
       sockets: { sockets },

@@ -2759,3 +2759,9 @@ FRIEND_VISIBLE_USER_SQL
 rankableUserSql
 Too many friend requests - try again later.
 healthSection('identityGuard.listedLookups'
+# 2026-11-26 (players/profiles build, ON-17) - updateAvatar / updatePreferences store (and durableState sends) only
+# the keys poker-3d uses; unknown keys dropped; an avatar patch over 2 KB is refused too_large. Hard rule 46.
+cleanCustomization
+cleanPreferences
+CUSTOMIZATION_MAX_BYTES
+healthSection('identityGuard.accountPrefs'

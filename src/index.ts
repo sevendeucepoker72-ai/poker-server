@@ -85,6 +85,7 @@ import {
 import { createOrAdoptMasterRow, masterRowStats } from './auth/masterRow';
 import { accountDisplayName, publicNameFromClaim, websiteNameFromMe, signInNameFields, signInDisplayName } from './auth/displayName';
 import { createRenameLimiter, renameWaitText } from './auth/renameLimits';
+import { cleanCustomization, cleanPreferences, customizationTooLarge, accountPrefsStats } from './auth/accountPrefs';
 // 2026-11-26 (players/profiles build, PRIV-4 / ON-7, owner DEC-2 (a)) - the website name follow and
 // the one-time backfill of the full names stored by the OIDC door (contract names C-16 / C-18).
 import { createNameSync, applyDisplayNameIfUnchanged, runNameBackfill, nameBackfillMode, nameBackfillStats } from './auth/onlineNames';
@@ -3306,6 +3307,8 @@ app.get('/api/health', async (_req, res) => {
         renames: healthSection('identityGuard.renames', () => ({ ...renameLimiter.stats(), seats: { ...seatRenameStats } })),
         // 2026-11-26 (ON-11) - id look-ups of OTHER players answer listable rows only; per-account limits.
         listedLookups: healthSection('identityGuard.listedLookups', () => ({ ...listedLookupStats })),
+        // 2026-11-26 (ON-17) - avatar / settings keys dropped by the allowlists; avatar patches refused as too large.
+        accountPrefs: healthSection('identityGuard.accountPrefs', () => ({ ...accountPrefsStats })),
       },
       // 2026-10-11 (R1 contract #6) — crash safety. Counts only. A climbing
       // socketListeners.handlerErrors / process.unhandledRejections is a bug to
@@ -20911,9 +20914,17 @@ Give feedback in this JSON format:
       // any `photo` here so a stale/hostile client can't inject an unmoderated,
       // table-wide image through the socket path (the client already strips it;
       // this is the server-side backstop).
-      const clean = { ...(data || {}) };
-      if ('photo' in clean) delete clean.photo;
-      await persistCustomization(ctx.userId, clean);
+      // 2026-11-26 (players/profiles build, ON-17; contract online C17) — only the customizer's
+      // keys are stored (auth/accountPrefs.ts: style ids, #hex colours, the face sliders 0..1;
+      // `photo` never); unknown keys are DROPPED, not refused; a cleaned patch over 2 KB is not
+      // stored. It stored ANY client JSON before (a scripted client could grow the row without bound).
+      const clean = cleanCustomization(data, { count: true });
+      if (customizationTooLarge(clean)) {
+        accountPrefsStats.avatarTooLarge++;
+        socket.emit('customizationUpdated', { success: false, code: 'too_large' });
+        return;
+      }
+      if (Object.keys(clean).length > 0) await persistCustomization(ctx.userId, clean);
       socket.emit('customizationUpdated', { success: true, customization: clean });
     } catch (err: any) {
       console.error('updateAvatar error:', err);
@@ -20925,7 +20936,10 @@ Give feedback in this JSON format:
     try {
       const ctx = await ensureHydrated(socket);
       if (!ctx) return;
-      await persistPreferences(ctx.userId, data || {});
+      // ON-17 (2026-11-26) — only the Settings panel's keys (volumes 0..100, the switches, the
+      // font size; auth/accountPrefs.ts); unknown keys are dropped. Ack unchanged.
+      const clean = cleanPreferences(data, { count: true });
+      if (Object.keys(clean).length > 0) await persistPreferences(ctx.userId, clean);
       socket.emit('preferencesUpdated', { success: true });
     } catch (err: any) {
       console.error('updatePreferences error:', err);
@@ -20969,8 +20983,9 @@ Give feedback in this JSON format:
         battlePassClaims: bpClaims,
         battlePassPremium: !!rec?.battlePassPremium,
         careerProgress,
-        customization: durable?.customization || {},
-        preferences: durable?.preferences || {},
+        // ON-17 (2026-11-26) — the same allowlists on the way out: junk stored before is never sent.
+        customization: cleanCustomization(durable?.customization),
+        preferences: cleanPreferences(durable?.preferences),
         stars: durable?.stars || 0,
         loginStreak: durable?.loginStreak || 0,
         lastLoginClaimDate: durable?.lastLoginClaimDate || null,
