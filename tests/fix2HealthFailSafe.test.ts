@@ -60,6 +60,14 @@ function health(opts: Opts = {}) {
     // 2026-11-25 (owner: lobby lists) — r2Play.lobbyLists (a healthSection) reads the REAL
     // TournamentManager's kept finished rosters.
     tournamentManager: new TournamentManager(),
+    // 2026-11-26 (players/profiles build) — onlineAdmin (ON-2), masterAccountStatus (ON-3) and
+    // identityGuard.nameSync / nameBackfill (PRIV-4 / ON-7) are healthSections reading these.
+    onlineAdmin: { stats: () => ({ allowed: 1, notSiteAdmin: 0, unavailable: 0, notSignedIn: 0 }) },
+    masterMe: { stats: () => ({ fetched: 1, cacheHits: 2, failed: 0, noKey: 0, joined: 0, cached: 1 }) },
+    masterAccountStatusStats: { enabled: true, intervalMs: 1_800_000, sweeps: 0, failOpen: 0, columnReady: true },
+    listableMasterStatusFilterOn: () => true,
+    onlineNameSync: { stats: () => ({ synced: 0, skippedPlayer: 0, skippedStaff: 0, fetchFailed: 0 }) },
+    nameBackfillStats: { mode: 'off', status: null, candidates: 0, changed: 0, skipped: {} },
     console: { log() {}, warn() {}, error: (m: unknown) => errors.push(String(m)) },
   };
   load(`${HELPER}\n${ROUTE}`, scope, '{}');
@@ -91,6 +99,10 @@ describe('/api/health — the bots-review sections are built fail-safe; the depl
     expect(body.r2Play.quickGames).toMatchObject({ live: 1, byFormat: { spinGo: { started: 1, humanWins: 1 } } });
     expect(body.r2Play.clubTables).toMatchObject({ idleDealsSkipped: 4 });
     expect(body.r2Play.lobbyLists).toEqual({ noted: 0, served: 0, expired: 0, evicted: 0, noteErrors: 0, persisted: 0, persistErrors: 0, restored: 0, kept: 0 });   // 2026-11-25 (+ persistence 11-26)
+    expect(body.onlineAdmin).toMatchObject({ allowed: 1, cacheHits: 2, fromMaster: process.env.ONLINE_ADMIN_FROM_MASTER !== '0' });   // 2026-11-26 ON-2
+    expect(body.masterAccountStatus).toMatchObject({ columnReady: true, listableFilterOn: true });                                  // ON-3
+    expect(body.identityGuard.nameSync).toMatchObject({ synced: 0, followWebsite: process.env.ONLINE_NAME_FOLLOW_WEBSITE !== '0' }); // ON-7
+    expect(body.identityGuard.nameBackfill).toMatchObject({ mode: 'off', changed: 0 });                                             // PRIV-4
     expect(body.healthSectionErrors).toBe(0);
     expect(h.errors).toEqual([]);
   });

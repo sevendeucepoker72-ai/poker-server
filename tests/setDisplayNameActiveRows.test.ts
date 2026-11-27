@@ -7,6 +7,8 @@
  *   name (the website follow never overwrites a name the player chose).
  * Runs on a fake pg Pool (the real module, its initDB on the fake).
  */
+export {};   // a module (its own scope): econScratchDailyCap.test.ts declares the same harness names
+
 interface Captured { sql: string; params: unknown[] | undefined }
 const mockPg: { queries: Captured[]; reply: ((sql: string, params: unknown[] | undefined) => unknown) | null } = { queries: [], reply: null };
 
