@@ -9371,28 +9371,28 @@ function recordBotFlow(tableId: string, table: PokerTable, dealtInSeats: Set<num
  * tournament / league engine change); the next tournament uses the new name.
  * Rank and avatar are attached by SEAT INDEX since ON-10, so a renamed seat keeps them.
  */
-const pendingSeatRenames = new Map<string, Map<number, { userId: number; name: string }>>();
+/** tableId -> (account -> the name its seats there take at the next hand boundary). Keyed by ACCOUNT, so a
+ *  seat move executed at the same boundary (autoStartNextHand runs queued moves first) still renames. */
+const pendingSeatRenames = new Map<string, Map<number, string>>();
 const seatRenameStats = { queued: 0, applied: 0, appliedAtOnce: 0, dropped: 0, tournamentSkipped: 0, errors: 0 };
 
 function queueAccountSeatRename(userId: number, name: string): void {
   if (!(userId > 0) || !name) return;
   const touched = new Set<string>();
-  const queue = (tableId: string | undefined, seatIndex: number | undefined): void => {
-    if (!tableId || !Number.isInteger(seatIndex) || (seatIndex as number) < 0) return;
+  const queue = (tableId: string | undefined): void => {
+    if (!tableId || touched.has(tableId)) return;
     if (isTournamentTable(tableId)) { seatRenameStats.tournamentSkipped++; return; }
     let m = pendingSeatRenames.get(tableId);
     if (!m) { m = new Map(); pendingSeatRenames.set(tableId, m); }
-    m.set(seatIndex as number, { userId, name });
+    m.set(userId, name);   // the latest rename wins
     seatRenameStats.queued++;
     touched.add(tableId);
   };
   for (const sid of socketIdsOfUser(userId)) {
-    const main = playerSessions.get(sid);
-    if (main) queue(main.tableId, main.seatIndex);
-    for (const extra of multiTableSessions.get(sid) || []) if (extra) queue(extra.tableId, extra.seatIndex);
+    queue(playerSessions.get(sid)?.tableId);
+    for (const extra of multiTableSessions.get(sid) || []) if (extra) queue(extra.tableId);
   }
-  const r = reservedSeats.get(userId);
-  if (r) queue(r.tableId, r.seatIndex);
+  queue(reservedSeats.get(userId)?.tableId);
   for (const tableId of touched) {
     const table = tableManager.getTable(tableId);
     if (!table || table.currentPhase !== GamePhase.WaitingForPlayers) continue;   // the pre-deal hook applies it
@@ -9404,34 +9404,43 @@ function queueAccountSeatRename(userId: number, name: string): void {
   }
 }
 
-/** Apply the renames queued for one table (pre-deal hook / idle table). Returns how many seats took a new name. */
+/**
+ * Apply the renames queued for one table (pre-deal hook / idle table): every seat the account
+ * holds there NOW - a live session of the account that holds its seat (main or extra-table), or
+ * its reservation of a seat the same occupant still sits in. Returns how many seats took a new name.
+ */
 function applyPendingSeatRenames(table: PokerTable, tableId: string): number {
   const m = pendingSeatRenames.get(tableId);
   if (!m || m.size === 0) return 0;
   pendingSeatRenames.delete(tableId);
   let n = 0;
-  for (const [seatIndex, { userId, name }] of m) {
-    const seat = table.seats[seatIndex];
-    if (!seat || seat.state !== 'occupied' || seat.isAI) { seatRenameStats.dropped++; continue; }
-    // Still THIS account's seat: a live session of the account holds it, or its reservation does.
-    const holders: PlayerSession[] = [];
+  for (const [userId, name] of m) {
+    const seatsOf = new Map<number, PlayerSession[]>();   // seatIndex -> the account's sessions holding it
     for (const sid of socketIdsOfUser(userId)) {
-      const main = playerSessions.get(sid);
-      if (main && main.tableId === tableId && main.seatIndex === seatIndex && sessionHoldsSeat(main, seat)) holders.push(main);
-      for (const extra of multiTableSessions.get(sid) || []) {
-        if (extra && extra.tableId === tableId && extra.seatIndex === seatIndex && sessionHoldsSeat(extra, seat)) holders.push(extra);
+      for (const s of [playerSessions.get(sid), ...(multiTableSessions.get(sid) || [])]) {
+        if (!s || s.tableId !== tableId) continue;
+        const seat = table.seats[s.seatIndex];
+        if (!seat || seat.state !== 'occupied' || seat.isAI || !sessionHoldsSeat(s, seat)) continue;
+        if (!seatsOf.has(s.seatIndex)) seatsOf.set(s.seatIndex, []);
+        seatsOf.get(s.seatIndex)!.push(s);
       }
     }
     const r = reservedSeats.get(userId);
-    const reservationHolds = !!r && r.tableId === tableId && r.seatIndex === seatIndex
-      && (r.playerId ? r.playerId === seat.playerId : r.playerName === seat.playerName);
-    if (holders.length === 0 && !reservationHolds) { seatRenameStats.dropped++; continue; }
-    if (seat.playerName === name) continue;
-    seat.playerName = name;
-    for (const h of holders) h.playerName = name;
-    if (reservationHolds && r) r.playerName = name;
-    seatRenameStats.applied++;
-    n++;
+    const rSeat = r && r.tableId === tableId ? table.seats[r.seatIndex] : undefined;
+    const reservationHolds = !!r && !!rSeat && rSeat.state === 'occupied' && !rSeat.isAI
+      && (r.playerId ? r.playerId === rSeat.playerId : r.playerName === rSeat.playerName);
+    if (reservationHolds && r && !seatsOf.has(r.seatIndex)) seatsOf.set(r.seatIndex, []);
+    if (seatsOf.size === 0) { seatRenameStats.dropped++; continue; }
+    for (const [seatIndex, holders] of seatsOf) {
+      const seat = table.seats[seatIndex];
+      const old = seat.playerName;
+      if (old === name) continue;
+      seat.playerName = name;
+      for (const h of holders) h.playerName = name;
+      if (reservationHolds && r && r.seatIndex === seatIndex) r.playerName = name;
+      seatRenameStats.applied++;
+      n++;
+    }
   }
   return n;
 }

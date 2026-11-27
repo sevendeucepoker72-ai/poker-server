@@ -172,12 +172,26 @@ describe('ON-9 - the seats follow a rename at the hand boundary (REAL source)', 
     expect(w.table.startNewHand()).toBe(true);
     w.queueAccountSeatRename(7, 'Ace Low');
     expect(w.table.seats[0].playerName).toBe('Ace High');
-    expect(w.pendingSeatRenames.get(T).get(0)).toEqual({ userId: 7, name: 'Ace Low' });
+    expect([...w.pendingSeatRenames.get(T)]).toEqual([[7, 'Ace Low']]);
     expect(w.broadcasts).toEqual([]);
     expect(w.applyPendingSeatRenames(w.table, T)).toBe(1);   // what 'beforeHandStart' runs
     expect(w.table.seats[0].playerName).toBe('Ace Low');
     expect(w.playerSessions.get('s1').playerName).toBe('Ace Low');
     expect(w.pendingSeatRenames.has(T)).toBe(false);
+  });
+
+  it('a seat move executed at the same boundary: the account\'s NEW seat takes the name (renames are keyed by account)', () => {
+    const w = world();
+    w.table.startNewHand();
+    w.queueAccountSeatRename(7, 'Ace Low');
+    // the queued moveSeat runs first at the boundary: seat 0 -> seat 4 (same playerId)
+    w.table.seats[4].state = 'occupied'; w.table.seats[4].playerId = 'user_7'; w.table.seats[4].playerName = 'Ace High'; w.table.seats[4].isAI = false;
+    w.table.seats[0].state = 'empty'; w.table.seats[0].playerId = ''; w.table.seats[0].playerName = '';
+    w.playerSessions.get('s1').seatIndex = 4;
+    expect(w.applyPendingSeatRenames(w.table, T)).toBe(1);
+    expect(w.table.seats[4].playerName).toBe('Ace Low');
+    expect(w.playerSessions.get('s1').playerName).toBe('Ace Low');
+    expect(w.table.seats[1].playerName).toBe('Ace High');
   });
 
   it('the seat changed hands before the boundary (another account sits there now): never renamed', () => {
