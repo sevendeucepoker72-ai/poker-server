@@ -2738,3 +2738,16 @@ RETIRE_LEGACY_ADMIN_SEED
 ACHIEVEMENT_WINDOWS_DENVER_FROM_ISO
 2026-12-01T07:00:00.000Z
 healthSection('economy.achievementWindows'
+# 2026-11-26 (players/profiles build, ON-8 / ON-9 / ON-10) - 'Player' is never stored (needsUsername asks for a name),
+# every sign-in answer uses signInNameFields; renames carry codes, are limited per account and reach the seats at the
+# hand boundary; a seat's rank / look and hand-record rows are keyed by account (publicId), never by name. Hard rule 44.
+signInNameFields
+storableDisplayName
+name_phone_like
+name_reserved
+rename_rate_limited
+queueAccountSeatRename
+applyPendingSeatRenames
+seatSessionByIndex
+handHistoryPublicIds
+healthSection('identityGuard.renames'

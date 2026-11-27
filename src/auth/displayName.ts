@@ -61,6 +61,56 @@ export function accountDisplayName(raw: unknown): string {
 }
 
 // ---------------------------------------------------------------------------
+// 2026-11-26 (players/profiles build, ON-8; contract online C8.1 + R-7) - the server
+// never STORES 'Player'. 'Player' is the SHOW-time fallback (seats, lists); a row with
+// no valid name stores NULL, so the next OIDC sign-in answers needsUsername:true and the
+// player is asked to pick a name (before, an unwhitelistable sign-in name was stored as
+// 'Player' and he was never asked: everyone saw "Player" for good).
+// ---------------------------------------------------------------------------
+
+/** True for the fallback itself ('Player', any case) - a placeholder, never a chosen name. */
+export function isReservedDisplayName(v: unknown): boolean {
+  return typeof v === 'string' && v.trim().toLowerCase() === DISPLAY_NAME_FALLBACK.toLowerCase();
+}
+
+/** What a row may STORE for a raw sign-in name: its whitelist-valid form, never 'Player'; else null. */
+export function storableDisplayName(raw: unknown): string | null {
+  const v = toWhitelistDisplayName(raw);
+  return v && !isReservedDisplayName(v) ? v : null;
+}
+
+/**
+ * The account's OWN name in a sign-in answer: the stored display_name when it passes the
+ * display-name rule and is not 'Player', else null (= no name yet).
+ */
+export function signInDisplayName(stored: unknown): string | null {
+  if (typeof stored !== 'string') return null;
+  const t = stored.trim();
+  return isWhitelistDisplayName(t) && !isReservedDisplayName(t) ? t : null;
+}
+
+/**
+ * The name fields of EVERY sign-in answer (`loginResult.userData`; contract online C8.1):
+ *  - `displayName`: signInDisplayName(stored) (valid, not 'Player') or null;
+ *  - `username`: displayName ?? 'Player' - never the login key (`m:<id>`, a phone, a slug);
+ *  - `needsUsername`: displayName === null on the OIDC sign-ins (oauthLogin / tokenLogin,
+ *    `askForName: true`); ALWAYS false on the ticket-family frames (authWithTicket,
+ *    resumeSession, the waitlist link): the live client keeps a player the waitlist ticket
+ *    just SEATED on the choose-a-name screen otherwise (App.jsx `isWaitlist && !needsUsername`)
+ *    while his seat is blinded off - he is asked at his next OIDC sign-in.
+ */
+export function signInNameFields(stored: unknown, opts: { askForName: boolean }): {
+  displayName: string | null; username: string; needsUsername: boolean;
+} {
+  const displayName = signInDisplayName(stored);
+  return {
+    displayName,
+    username: displayName ?? DISPLAY_NAME_FALLBACK,
+    needsUsername: opts.askForName ? displayName === null : false,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // 2026-11-26 (players/profiles build, PRIV-4 / ON-7; owner DEC-2 (a)) - the ONE
 // public-name rule shared with every repo (contract names C-1; canonical
 // implementation poker-api utils/publicName.js; same vector table in
@@ -68,13 +118,10 @@ export function accountDisplayName(raw: unknown): string {
 // it passes the display-name rule, otherwise "First L." built from the LEGAL
 // names (Title Case, accents folded, never "First ." / "First ?."), otherwise
 // the fallback. poker-server STORES names, so every storage caller passes
-// `fallback = null` (contract R-7; null = no valid name). NOTE (review fix
-// 2026-11-26): a NEW or phone-ADOPTED row whose name is null still stores
-// 'Player' today - createOrAdoptMasterRow (masterRow.ts) runs the name through
-// accountDisplayName, whose fallback is 'Player' - until ON-8 (contract C8.1)
-// changes exactly those two call sites. The website follow and the backfill
-// never write 'Player'. Full surnames are staff-only: a new .online row never
-// stores one.
+// `fallback = null` (contract R-7; null = no valid name). Since ON-8 (2026-11-26,
+// contract C8.1) createOrAdoptMasterRow (masterRow.ts insert + adoption COALESCE)
+// stores storableDisplayName (NULL, never 'Player') too: no storage path writes
+// 'Player'. Full surnames are staff-only: a new .online row never stores one.
 // ---------------------------------------------------------------------------
 
 /** All whitespace runs -> one space, trimmed. Non-strings -> ''. */
@@ -153,7 +200,8 @@ export function looksLikeLoginSlug(v: unknown): boolean {
  */
 export function publicNameFromClaim(claim: unknown): string | null {
   if (looksLikeLoginSlug(claim)) return null;
-  return publicNameFromFullName(claim, null);
+  const v = publicNameFromFullName(claim, null);
+  return isReservedDisplayName(v) ? null : v;   // ON-8: 'Player' is never stored
 }
 
 /**
@@ -168,5 +216,6 @@ export function websiteNameFromMe(me: unknown): string | null {
   const own = collapseName(m.displayName);
   // The API's own fallback ('Player') is not a name: never stored (R-7).
   if (own && isWhitelistDisplayName(own) && own.toLowerCase() !== DISPLAY_NAME_FALLBACK.toLowerCase()) return own;
-  return publicNameFromParts(m.firstName, m.lastName, null);
+  const v = publicNameFromParts(m.firstName, m.lastName, null);
+  return isReservedDisplayName(v) ? null : v;   // ON-8: 'Player' is never stored
 }

@@ -33,6 +33,7 @@ import path from 'path';
 import { PokerTable, GamePhase, PlayerAction } from '../src/game/PokerTable';
 import { TournamentManager, DEFAULT_BLIND_LEVELS } from '../src/game/TournamentManager';
 import { sanitizeSeatAvatar } from '../src/seatProfile';
+import { signInNameFields } from '../src/auth/displayName';
 import { SEAT_TEARDOWN_SRC, SEAT_RESTORE_SRC } from './helpers/indexSource';
 import {
   createLoginTracker, seatRestoreAction, planHandStartGate, masterIdFromStats, resolveSessionMasterId,
@@ -343,6 +344,8 @@ function world(opts: WorldOpts = {}) {
     hydrateAndPushProgress: async () => {},
     // 2026-11-26 (ON-2 / PRIV-4): the background identity sync after a sign-in (admin mirror + name follow).
     afterSignInIdentitySync: () => {},
+    // 2026-11-26 (ON-8): every sign-in answer's name fields (the real rule).
+    signInNameFields,
     // 2026-10-10 — trackLogin awaits the account-merge identity gate (open here).
     awaitIdentityGate: async () => {},
     validateOAuthToken: async (tok: string) => (tok === 'oidc-alice'

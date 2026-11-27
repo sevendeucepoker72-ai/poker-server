@@ -208,6 +208,8 @@ describe('wiring — every seat / registration / chat path names the seat throug
       'displayName: row.display_name || row.username,   // R1 contract #3',
       'displayName: wlRow.display_name || wlRow.username };',
     ]) expect({ needle, found: SRC.includes(needle) }).toEqual({ needle, found: true });
-    expect(SRC).toContain('for (const a of authSessions.values()) if (a.userId === auth.userId) a.displayName = data.name.trim();');
+    // 2026-11-26 (ON-9): the validated name (trimmed once), every live session of the account; the seats follow at the hand boundary.
+    expect(SRC).toContain('for (const a of authSessions.values()) if (a.userId === userId) a.displayName = name;');
+    expect(SRC).toContain('queueAccountSeatRename(userId, name);');
   });
 });

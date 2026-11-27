@@ -278,10 +278,14 @@ describe('AUTH-1 — a sign-in never binds or adopts a row because of a name (re
     expect(parseStatsColumn(short.user.stats)).toMatchObject({ masterUserId: 'short-name', displayNameSource: 'website', websiteName: 'John S.' });
     const single = await signIn('single-name', 'john');
     expect(single.user.display_name).toBe('John');
+    // 2026-11-26 (ON-8, contract C8.1): no valid name -> NULL, never 'Player' (the next OIDC
+    // sign-in answers needsUsername:true and he picks one).
     const odd = await signIn('odd-name', '美琪 王');
-    expect(odd.user.display_name).toBe('Player');
+    expect(odd.user.display_name).toBeNull();
     const phoney = await signIn('phone-name', '7205551234');
-    expect(phoney.user.display_name).toBe('Player');
+    expect(phoney.user.display_name).toBeNull();
+    const fallback = await signIn('fallback-name', 'Player');
+    expect(fallback.user.display_name).toBeNull();
   });
 
   it('a master lookup that cannot be answered refuses the sign-in (user_upsert_failed) and inserts nothing', async () => {

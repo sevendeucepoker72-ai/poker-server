@@ -2617,7 +2617,7 @@ describe('P-b — what a sign-in tells about kept seats (tellKeptTournamentSeats
     const oauth = slice("socket.on('oauthLogin', trackLogin(socket, 'oauthLogin', async", '\n  }));\n');
     after(oauth, "socket.emit('loginResult', {\n        success: true,", "if (!data?.skipSeatRecovery) tellKeptTournamentSeats(socket, oauthSession, 'voluntary', 'oauthLogin');");
     const tl = slice("socket.on('tokenLogin', trackLogin(socket, 'tokenLogin', async", '\n  }));\n');
-    after(tl, 'success: true, token: data.token, userData: progress.userData,', "tellKeptTournamentSeats(socket, tlSession, 'voluntary', 'tokenLogin');");
+    after(tl, 'success: true, token: data.token, userData: { ...progress.userData, ...signInNameFields(', "tellKeptTournamentSeats(socket, tlSession, 'voluntary', 'tokenLogin');");
     after(tl, "socket.emit('loginResult', { ...result,", "tellKeptTournamentSeats(socket, legacyAuthNow, 'voluntary', 'tokenLogin_legacy');");
     const rs = slice('  let resumeWindowStart = 0;', '\n    })\n  );\n');
     after(rs, "socket.emit('loginResult', {\n          success: true,", "if (!data?.skipSeatRecovery) tellKeptTournamentSeats(socket, rsSession, 'voluntary', 'resumeSession');");

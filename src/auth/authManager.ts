@@ -10,7 +10,9 @@ import crypto from 'crypto';
 // JSON.parse is what stops mergeUserStats from silently wiping the column.
 import { parseStatsColumn } from './loginIdentity';
 // 2026-10-11 (R1, ECON-3) — what other players may see of an account.
-import { publicDisplayName, isPublicDisplayName, escapeLikePattern, LISTABLE_USER_SQL } from '../social/publicIdentity';
+import { publicDisplayName, isPublicDisplayName, escapeLikePattern, LISTABLE_USER_SQL, isPhoneLike } from '../social/publicIdentity';
+// 2026-11-26 (ON-9) — the account's FIRST name (none stored yet) is never rate-limited.
+import { signInDisplayName, isReservedDisplayName } from './displayName';
 // 2026-10-11 (R2, ECON-10) — counters merge, never last-writer-wins.
 import { mergeProgressStats, isProgressRuleKey } from '../progression/progressMerge';
 import { achievementDayKey, achievementWeekKey } from '../progression/achievementWindow';
@@ -81,6 +83,9 @@ export interface AuthResult {
     stats: Record<string, any>;
     achievements: string[];
     isAdmin?: boolean;
+    /** formatUserData: the stored display_name (null = none). The sign-in answers pass it through signInNameFields (ON-8). */
+    displayName?: string | null;
+    needsUsername?: boolean;
   };
 }
 
@@ -817,17 +822,60 @@ export async function isUserAdmin(userId: number): Promise<boolean> {
 // get echoed back unescaped (chat lines, leaderboard, hand history).
 const DISPLAY_NAME_RE = /^[A-Za-z0-9 _.'-]+$/;
 
-export async function setDisplayName(userId: number, name: string): Promise<{ success: boolean; error?: string }> {
-  const trimmed = (name || '').trim();
-  if (trimmed.length < 2 || trimmed.length > 20) return { success: false, error: 'Name must be 2-20 characters' };
+/**
+ * 2026-11-26 (players/profiles build, ON-9; contract online C8.2) - the machine codes of a
+ * refused rename (`setDisplayNameResult.code`, additive: the live client shows `error`).
+ */
+export type DisplayNameRefusalCode =
+  | 'name_length' | 'name_chars' | 'name_no_alnum' | 'name_phone_like' | 'name_reserved' | 'name_taken';
+
+/**
+ * The refusal for a raw name, or null when it may be stored (pure). The whitelist above
+ * plus, since ON-9 (R-6: set-time and show-time rules agree), the two rules the SHOW-time
+ * name already applied: 7+ digits = a phone number (it was accepted, then everyone else saw
+ * "Player"), and 'Player' itself (the fallback, any case) is reserved.
+ */
+export function displayNameRefusal(name: unknown): { code: DisplayNameRefusalCode; error: string } | null {
+  const trimmed = (typeof name === 'string' ? name : '').trim();
+  if (trimmed.length < 2 || trimmed.length > 20) return { code: 'name_length', error: 'Name must be 2-20 characters' };
   if (!DISPLAY_NAME_RE.test(trimmed)) {
-    return { success: false, error: 'Name can only contain English letters, numbers, spaces, and _ . - \'' };
+    return { code: 'name_chars', error: 'Name can only contain English letters, numbers, spaces, and _ . - \'' };
   }
   // Reject all-whitespace / all-punctuation names (would pass the regex
   // but look blank when rendered). Require at least one letter OR digit.
   if (!/[A-Za-z0-9]/.test(trimmed)) {
-    return { success: false, error: 'Name must contain at least one letter or number' };
+    return { code: 'name_no_alnum', error: 'Name must contain at least one letter or number' };
   }
+  if (isPhoneLike(trimmed)) {
+    return { code: 'name_phone_like', error: 'Name cannot contain 7 or more digits (it looks like a phone number)' };
+  }
+  if (isReservedDisplayName(trimmed)) {
+    return { code: 'name_reserved', error: '"Player" is reserved - choose another name' };
+  }
+  return null;
+}
+
+export interface SetDisplayNameResult {
+  success: boolean;
+  error?: string;
+  code?: DisplayNameRefusalCode | 'rename_rate_limited';
+  retryAfterSec?: number;
+  /** Success only: the account had NO valid name before (its first name; never rate-limited). */
+  firstName?: boolean;
+}
+
+/**
+ * ON-9 - the per-account rename limit, asked UNDER the row lock with whether this is the
+ * account's first name. ok -> the rename is counted (`release()` if the write then fails).
+ */
+export interface RenameGate {
+  reserve(firstName: boolean): { ok: true; release: () => void } | { ok: false; retryAfterSec: number };
+}
+
+export async function setDisplayName(userId: number, name: unknown, opts: { renameGate?: RenameGate } = {}): Promise<SetDisplayNameResult> {
+  const refusal = displayNameRefusal(name);
+  if (refusal) return { success: false, error: refusal.error, code: refusal.code };
+  const trimmed = String(name).trim();
   // Check if name is already taken by another ACTIVE user (2026-11-26, players/profiles
   // build ON-7, contract names C-16): a banned row, a merged-away tombstone ("mergedInto")
   // and a carried-over guest row ("claimedBy") no longer reserve a name (134 names were
@@ -841,24 +889,41 @@ export async function setDisplayName(userId: number, name: string): Promise<{ su
       LIMIT 1`,
     [trimmed, userId],
   );
-  if (existing.rows.length > 0) return { success: false, error: 'Name already taken' };
+  if (existing.rows.length > 0) return { success: false, error: 'Name already taken', code: 'name_taken' };
   // The name and its source (displayNameSource 'player': the website follow never
   // overwrites a name the player chose) land in ONE locked write, so a concurrent
   // website sync (auth/onlineNames.ts, compare-and-set) can never stamp over it.
+  // ON-9: the rename limit is asked under the same lock, with whether the row had a valid
+  // name (its FIRST name is never limited): two renames in flight cannot both take the last slot.
   const client = await pool.connect();
+  let held: { release: () => void } | null = null;
+  let firstName = false;
   try {
     await client.query('BEGIN');
-    const { rows } = await client.query('SELECT stats FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    const { rows } = await client.query('SELECT stats, display_name FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    firstName = signInDisplayName(rows[0]?.display_name) === null;
+    if (opts.renameGate) {
+      const gate = opts.renameGate.reserve(firstName);
+      if (!gate.ok) {
+        await client.query('ROLLBACK');
+        return {
+          success: false, code: 'rename_rate_limited', retryAfterSec: gate.retryAfterSec,
+          error: 'You have changed your name too often - try again later.',
+        };
+      }
+      held = gate;
+    }
     const stats = { ...parseStatsColumn(rows[0]?.stats), displayNameSource: 'player' };
     await client.query('UPDATE users SET display_name = $1, stats = $2 WHERE id = $3', [trimmed, JSON.stringify(stats), userId]);
     await client.query('COMMIT');
   } catch (e) {
     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+    if (held) held.release();
     throw e;
   } finally {
     client.release();
   }
-  return { success: true };
+  return { success: true, firstName };
 }
 
 export async function isUserBanned(userId: number): Promise<boolean> {

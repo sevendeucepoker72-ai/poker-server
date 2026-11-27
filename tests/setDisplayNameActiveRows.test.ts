@@ -48,7 +48,8 @@ const norm = (s: string) => s.replace(/\s+/g, ' ').trim();
 describe('setDisplayName — active-row uniqueness + the player source stamp', () => {
   it('the taken-check ignores banned rows, tombstones and claimed guests (admins still count); trimmed + case-insensitive', async () => {
     mockPg.reply = (sql) => (/FOR UPDATE/.test(sql) ? { rows: [{ stats: '{"masterUserId":"m1","handsPlayed":3}' }], rowCount: 1 } : undefined);
-    expect(await am.setDisplayName(5, '  Ace High ')).toEqual({ success: true });
+    // + ON-9: firstName (the locked row had no valid name: this is his first pick).
+    expect(await am.setDisplayName(5, '  Ace High ')).toEqual({ success: true, firstName: true });
     const check = norm(mockPg.queries[0].sql);
     expect(check).toContain('LOWER(TRIM(display_name)) = LOWER($1) AND id <> $2');
     expect(check).toContain('COALESCE(banned, FALSE) = FALSE');
@@ -66,7 +67,7 @@ describe('setDisplayName — active-row uniqueness + the player source stamp', (
     const at = seq.indexOf('BEGIN');
     expect(seq.slice(at)).toEqual([
       'BEGIN',
-      'SELECT stats FROM users WHERE id = $1 FOR UPDATE',
+      'SELECT stats, display_name FROM users WHERE id = $1 FOR UPDATE',   // + display_name (ON-9: first name or a rename)
       'UPDATE users SET display_name = $1, stats = $2 WHERE id = $3',
       'COMMIT',
     ]);
@@ -78,12 +79,12 @@ describe('setDisplayName — active-row uniqueness + the player source stamp', (
 
   it('a name held by an ACTIVE row is refused and nothing is written', async () => {
     mockPg.reply = (sql) => (/LOWER\(TRIM\(display_name\)\)/.test(sql) ? { rows: [{ '?column?': 1 }], rowCount: 1 } : undefined);
-    expect(await am.setDisplayName(5, 'Taken')).toEqual({ success: false, error: 'Name already taken' });
+    expect(await am.setDisplayName(5, 'Taken')).toEqual({ success: false, error: 'Name already taken', code: 'name_taken' });   // + code (ON-9)
     expect(mockPg.queries.map((q) => norm(q.sql))).not.toContain('BEGIN');
   });
 
-  it('the whitelist refusals are unchanged (no query)', async () => {
-    expect(await am.setDisplayName(5, 'A')).toEqual({ success: false, error: 'Name must be 2-20 characters' });
+  it('the whitelist refusals are unchanged (no query; + their ON-9 code)', async () => {
+    expect(await am.setDisplayName(5, 'A')).toEqual({ success: false, error: 'Name must be 2-20 characters', code: 'name_length' });
     expect(await am.setDisplayName(5, 'Bob<')).toMatchObject({ success: false });
     expect(mockPg.queries).toEqual([]);
   });

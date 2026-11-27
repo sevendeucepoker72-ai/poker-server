@@ -34,14 +34,15 @@
  * real player loses an adoption.
  *
  * Players see `display_name`, never `username` (auth/displayName.ts): a new
- * row's display_name is the whitelist-valid form of the sign-in's name.
+ * row's display_name is the whitelist-valid form of the sign-in's name, or NULL
+ * when it has none (ON-8: never 'Player' - he is asked to pick one).
  */
 
 import crypto from 'crypto';
 import type { Pool, PoolClient } from 'pg';
 import { parseStatsColumn } from './loginIdentity';
 import { findLocalUserByMasterId, isMergedTombstone } from './accountMerge';
-import { accountDisplayName } from './displayName';
+import { storableDisplayName } from './displayName';
 
 export const MASTER_ROW_USERNAME_PREFIX = 'm:';
 
@@ -104,7 +105,7 @@ export interface MasterRowArgs {
   /**
    * The sign-in's name for this person; stored whitelist-safe. 2026-11-26 (PRIV-4, DEC-2):
    * every caller passes the PUBLIC name ("First L." or the website display name), never the
-   * full legal name; null = no valid name (accountDisplayName's fallback applies, as before).
+   * full legal name; null = no valid name -> NULL is stored (ON-8: never 'Player').
    */
   displayName: string | null;
   /**
@@ -167,7 +168,8 @@ async function adoptByVerifiedPhone(deps: MasterRowDeps, args: MasterRowArgs, ph
     const stats = { ...parseStatsColumn(row.stats), ...stampOf(args) };
     const { rows: upd } = await client.query(
       'UPDATE users SET stats = $2, display_name = COALESCE(display_name, $3) WHERE id = $1 RETURNING *',
-      [row.id, JSON.stringify(stats), accountDisplayName(args.displayName)],
+      // ON-8 (2026-11-26): never 'Player' - NULL keeps the row's own name (or none: the player is asked).
+      [row.id, JSON.stringify(stats), storableDisplayName(args.displayName)],
     );
     await client.query('COMMIT');
     masterRowStats.adoptedByPhone++;
@@ -199,7 +201,9 @@ export async function createOrAdoptMasterRow(deps: MasterRowDeps, args: MasterRo
       if (adopted) return { ok: true, user: adopted, how: 'adopted_phone' };
     }
     const stats = JSON.stringify({ ...(args.newRowStats || {}), ...stampOf({ ...args, masterUserId: masterId }) });
-    const displayName = accountDisplayName(args.displayName);
+    // ON-8 (2026-11-26, contract C8.1): no valid name -> NULL (never 'Player'); the next OIDC
+    // sign-in answers needsUsername:true and the player picks one.
+    const displayName = storableDisplayName(args.displayName);
     for (let attempt = 0; attempt < 3; attempt++) {
       const username = attempt === 0
         ? masterRowUsername(masterId)

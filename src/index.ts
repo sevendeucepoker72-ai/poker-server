@@ -83,7 +83,8 @@ import {
 // 2026-10-11 (AUTH-1 / AUTH-11) — a master with no local row: a new `m:<sub>`
 // row, or an unowned row only with an attested phone (never by a name).
 import { createOrAdoptMasterRow, masterRowStats } from './auth/masterRow';
-import { accountDisplayName, publicNameFromClaim, websiteNameFromMe } from './auth/displayName';
+import { accountDisplayName, publicNameFromClaim, websiteNameFromMe, signInNameFields, signInDisplayName } from './auth/displayName';
+import { createRenameLimiter, renameWaitText } from './auth/renameLimits';
 // 2026-11-26 (players/profiles build, PRIV-4 / ON-7, owner DEC-2 (a)) - the website name follow and
 // the one-time backfill of the full names stored by the OIDC door (contract names C-16 / C-18).
 import { createNameSync, applyDisplayNameIfUnchanged, runNameBackfill, nameBackfillMode, nameBackfillStats } from './auth/onlineNames';
@@ -3300,6 +3301,9 @@ app.get('/api/health', async (_req, res) => {
           followWebsite: process.env.ONLINE_NAME_FOLLOW_WEBSITE !== '0',
         })),
         nameBackfill: healthSection('identityGuard.nameBackfill', () => ({ ...nameBackfillStats, skipped: { ...nameBackfillStats.skipped } })),
+        // 2026-11-26 (ON-9) - player renames: the per-account limit (refusals) and the seat
+        // follow-up at the hand boundary (queued / applied / dropped; tournaments skipped).
+        renames: healthSection('identityGuard.renames', () => ({ ...renameLimiter.stats(), seats: { ...seatRenameStats } })),
       },
       // 2026-10-11 (R1 contract #6) — crash safety. Counts only. A climbing
       // socketListeners.handlerErrors / process.unhandledRejections is a bug to
@@ -7066,15 +7070,25 @@ function getGameStateForPlayer(
 ): object {
   const variantInfo = getVariantInfo(table);
 
-  // Build a name→session lookup for rank enrichment and avatar passthrough
-  const nameToPlayerId = new Map<string, string>();
-  const nameToAvatar = new Map<string, any>();
+  // ON-10 (2026-11-26, players/profiles build; contract online C10) — the session behind
+  // each seat, by SEAT INDEX, for the seat's rank and 3D avatar. They were looked up by
+  // DISPLAY NAME (a name -> session map): two players sharing a public name at one table
+  // (two 'Player's, two "John S.") got each other's rank and look. Main sessions first,
+  // then extra-table (Multi-Table View) sessions. Never throws into the state build.
+  const seatSessionByIndex = new Map<number, PlayerSession>();
   for (const [, session] of playerSessions) {
-    if (session.tableId === table.config.tableId) {
-      nameToPlayerId.set(session.playerName, session.playerId);
-      if (session.avatar) nameToAvatar.set(session.playerName, session.avatar);
-    }
+    if (session.tableId === table.config.tableId) seatSessionByIndex.set(session.seatIndex, session);
   }
+  try {
+    for (const [, list] of multiTableSessions) {
+      if (!Array.isArray(list)) continue;
+      for (const session of list) {
+        if (session && session.tableId === table.config.tableId && !seatSessionByIndex.has(session.seatIndex)) {
+          seatSessionByIndex.set(session.seatIndex, session);
+        }
+      }
+    }
+  } catch { /* extra-table sessions are optional here */ }
   // 2026-10-11 (R2, C7 / C8) — the account behind each human seat, for the
   // seat's EQUIPPED cosmetics (server-validated ids from the account's record)
   // and its opaque public id (profile / friend request by id, never the
@@ -7114,13 +7128,15 @@ function getGameStateForPlayer(
       dealtOut: table.isDealtOut(seat.seatIndex),
     };
 
-    // Attach rank and avatar for display on nameplates/seats
+    // Attach rank and avatar for display on nameplates/seats — ON-10: from the session that
+    // sits in THIS seat (it holds the seat by playerId, or carries the seat's own name), never
+    // from another seat whose player shares the name.
     if (seat.playerName && !seat.isAI) {
-      const pid = nameToPlayerId.get(seat.playerName);
-      const prog = pid ? progressionManager.getProgress(pid) : null;
+      const ss = seatSessionByIndex.get(seat.seatIndex);
+      const holds = !!ss && (sessionHoldsSeat(ss, seat) || ss.playerName === seat.playerName);
+      const prog = holds ? progressionManager.getProgress(ss!.playerId) : null;
       if (prog) seatData.rank = prog.rank;
-      const av = nameToAvatar.get(seat.playerName);
-      if (av) seatData.avatar = av;
+      if (holds && ss!.avatar) seatData.avatar = ss!.avatar;
     }
 
     // C7 / C8 — ALWAYS present (all null / false for an empty, AI or
@@ -8948,6 +8964,8 @@ const onlineNameSync = createNameSync({
       a.displayName = displayName;
       try { io.to(sid).emit('profileNameUpdated', { displayName, source: 'website' }); } catch (_) { /* gone */ }
     }
+    // ON-9 (2026-11-26) — the account's seats take the new name at the next hand boundary too.
+    try { queueAccountSeatRename(userId, displayName); } catch (_) { /* best-effort */ }
   },
 });
 /**
@@ -9331,6 +9349,88 @@ function recordBotFlow(tableId: string, table: PokerTable, dealtInSeats: Set<num
 }
 // ===== end hand rewards + bot flow =====
 
+// ===== Seat names follow a rename (2026-11-26, players/profiles build ON-9; contract online C8.2) =====
+/**
+ * A rename (setDisplayName, or the website follow) reached the SESSIONS at once (chat), but
+ * the account's SEATS kept the old name until he left (players/profiles audit ONLINE-11). Now
+ * each seat of the account - its main and extra-table (Multi-Table View) sessions' seats and
+ * an absent seat it holds by reservation - takes the new name at the next HAND BOUNDARY: the
+ * table's pre-deal hook ('beforeHandStart') applies it, or at once when the table has no hand
+ * running (WaitingForPlayers). The engine seat, the sessions that hold it and the account's
+ * reservation of it change together (the restore paths compare a reservation's name with the
+ * seat's). Never mid-hand: the hand's own record and its viewers' copies keep the name it
+ * was dealt with.
+ * TOURNAMENT tables are left alone (the entrant keeps his registration name for that
+ * tournament: the tournament's rosters, moves and results carry it - batch rule: no
+ * tournament / league engine change); the next tournament uses the new name.
+ * Rank and avatar are attached by SEAT INDEX since ON-10, so a renamed seat keeps them.
+ */
+const pendingSeatRenames = new Map<string, Map<number, { userId: number; name: string }>>();
+const seatRenameStats = { queued: 0, applied: 0, appliedAtOnce: 0, dropped: 0, tournamentSkipped: 0, errors: 0 };
+
+function queueAccountSeatRename(userId: number, name: string): void {
+  if (!(userId > 0) || !name) return;
+  const touched = new Set<string>();
+  const queue = (tableId: string | undefined, seatIndex: number | undefined): void => {
+    if (!tableId || !Number.isInteger(seatIndex) || (seatIndex as number) < 0) return;
+    if (isTournamentTable(tableId)) { seatRenameStats.tournamentSkipped++; return; }
+    let m = pendingSeatRenames.get(tableId);
+    if (!m) { m = new Map(); pendingSeatRenames.set(tableId, m); }
+    m.set(seatIndex as number, { userId, name });
+    seatRenameStats.queued++;
+    touched.add(tableId);
+  };
+  for (const sid of socketIdsOfUser(userId)) {
+    const main = playerSessions.get(sid);
+    if (main) queue(main.tableId, main.seatIndex);
+    for (const extra of multiTableSessions.get(sid) || []) if (extra) queue(extra.tableId, extra.seatIndex);
+  }
+  const r = reservedSeats.get(userId);
+  if (r) queue(r.tableId, r.seatIndex);
+  for (const tableId of touched) {
+    const table = tableManager.getTable(tableId);
+    if (!table || table.currentPhase !== GamePhase.WaitingForPlayers) continue;   // the pre-deal hook applies it
+    const n = applyPendingSeatRenames(table, tableId);
+    if (n > 0) {
+      seatRenameStats.appliedAtOnce += n;
+      try { broadcastGameState(tableId); } catch (_) { /* best-effort */ }
+    }
+  }
+}
+
+/** Apply the renames queued for one table (pre-deal hook / idle table). Returns how many seats took a new name. */
+function applyPendingSeatRenames(table: PokerTable, tableId: string): number {
+  const m = pendingSeatRenames.get(tableId);
+  if (!m || m.size === 0) return 0;
+  pendingSeatRenames.delete(tableId);
+  let n = 0;
+  for (const [seatIndex, { userId, name }] of m) {
+    const seat = table.seats[seatIndex];
+    if (!seat || seat.state !== 'occupied' || seat.isAI) { seatRenameStats.dropped++; continue; }
+    // Still THIS account's seat: a live session of the account holds it, or its reservation does.
+    const holders: PlayerSession[] = [];
+    for (const sid of socketIdsOfUser(userId)) {
+      const main = playerSessions.get(sid);
+      if (main && main.tableId === tableId && main.seatIndex === seatIndex && sessionHoldsSeat(main, seat)) holders.push(main);
+      for (const extra of multiTableSessions.get(sid) || []) {
+        if (extra && extra.tableId === tableId && extra.seatIndex === seatIndex && sessionHoldsSeat(extra, seat)) holders.push(extra);
+      }
+    }
+    const r = reservedSeats.get(userId);
+    const reservationHolds = !!r && r.tableId === tableId && r.seatIndex === seatIndex
+      && (r.playerId ? r.playerId === seat.playerId : r.playerName === seat.playerName);
+    if (holders.length === 0 && !reservationHolds) { seatRenameStats.dropped++; continue; }
+    if (seat.playerName === name) continue;
+    seat.playerName = name;
+    for (const h of holders) h.playerName = name;
+    if (reservationHolds && r) r.playerName = name;
+    seatRenameStats.applied++;
+    n++;
+  }
+  return n;
+}
+// ===== end seat names follow a rename =====
+
 function ensureTableProgressListener(table: PokerTable, tableId: string): void {
   if (tableProgressListeners.has(tableId)) return;
   tableProgressListeners.add(tableId);
@@ -9345,6 +9445,9 @@ function ensureTableProgressListener(table: PokerTable, tableId: string): void {
       playGateHandStart.errors++;
       console.error(`[play-gate] beforeHandStart gate failed on ${tableId} (hand continues):`, e?.message || e);
     }
+    // ON-9 (2026-11-26) — a rename waiting for this table's hand boundary takes the seat now,
+    // before anything of the new hand is dealt, posted or logged. Never throws into the deal.
+    try { applyPendingSeatRenames(table, tableId); } catch (_) { seatRenameStats.errors++; }
   });
 
   // 2026-11-02 (broadcast P5, owner: hole cards on a 5-minute delayed feed; built dark) —
@@ -9585,6 +9688,7 @@ function ensureTableProgressListener(table: PokerTable, tableId: string): void {
       display: cardToString(c),
     });
 
+    const historyPublicIds = handHistoryPublicIds(table, tableId, history.players);   // ON-10
     const serializedHistory = {
       ...history,
       // C2 review fix-up (2026-10-24) — the table's kind (+ tournamentId at a
@@ -9592,9 +9696,13 @@ function ensureTableProgressListener(table: PokerTable, tableId: string): void {
       ...handRecordKindOf(tableId),
       communityCards: history.communityCards.map(serializeCard),
       // G165 (2026-10-21) — an insured seat's row carries insuranceDelta / insuranceCashout.
+      // ON-10 (2026-11-26, contract online C10) — + publicId (additive): the opaque public id of
+      // the ACCOUNT behind each row (null for a bot or an account-less seat), so poker-3d keys
+      // its HUD stats / notes by account, never by a name two players can share.
       players: withInsuranceSettlement(tableId, history.handNumber, history.players.map((p) => ({
         ...p,
         holeCards: p.holeCards ? p.holeCards.map(serializeCard) : null,
+        publicId: historyPublicIds?.get(p.seatIndex) ?? null,
       }))),
     };
 
@@ -9639,6 +9747,31 @@ function ensureTableProgressListener(table: PokerTable, tableId: string): void {
     // away player): persisted only, no socket emit.
     recordHandHistoryCopiesForEverySeat(table, tableId, history, serializedHistory, copiesWritten);
   });
+}
+
+/**
+ * ON-10 (2026-11-26, players/profiles build; contract online C10) — seat index -> the opaque
+ * public id (`p` + 15 hex) of the account behind each row of a finished hand's record, or
+ * null: a bot, an account-less seat, or a seat whose account is not known here. The account
+ * is the one the seat's cosmetics use (seatAccountsOfTable: live session, extra-table seat,
+ * reservation), else dealtInSeatAccount (an absent player dealt in). Only the PUBLIC id -
+ * never the account id, the login handle or a phone. Read synchronously at the hand's end
+ * (the seats still hold that hand's players). Never throws (a failure = every id null).
+ */
+function handHistoryPublicIds(table: PokerTable, tableId: string, rows: Array<{ seatIndex: number }>): Map<number, string | null> {
+  const out = new Map<number, string | null>();
+  try {
+    let accounts: Map<number, number>;
+    try { accounts = seatAccountsOfTable(table); } catch { accounts = new Map(); }
+    for (const row of rows) {
+      const seat = table.seats[row.seatIndex];
+      if (!seat || seat.isAI) { out.set(row.seatIndex, null); continue; }
+      let uid: number | null | undefined = accounts.get(row.seatIndex);
+      if (!uid) uid = dealtInSeatAccount(tableId, seat);
+      out.set(row.seatIndex, uid ? (progressionManager.userRecord(uid)?.publicId ?? null) : null);
+    }
+  } catch { /* every id stays null */ }
+  return out;
 }
 
 /**
@@ -14936,6 +15069,8 @@ const playerSearchLimiter = createWindowRateLimiter(30, 30_000);
 const usernameCheckLimiter = createWindowRateLimiter(20, 60_000);
 /** R3 (S1-5, contract I1) — friend table invites: 10 a minute per account. */
 const friendInviteLimiter = createWindowRateLimiter(10, 60_000);
+// 2026-11-26 (ON-9) — setDisplayName: 3 renames / 24 h, 10 attempts / minute per ACCOUNT (auth/renameLimits.ts).
+const renameLimiter = createRenameLimiter();
 const publicNameCache = new Map<number, { name: string; at: number }>();
 const PUBLIC_NAME_CACHE_MS = 60_000;
 /** The public name of a local account (cached 60s; 'Player' when unknown or on a DB error). */
@@ -15748,19 +15883,49 @@ io.on('connection', (socket: Socket) => {
   });
 
   // Choose display name (after first login with phone)
+  // 2026-11-26 (players/profiles build, ON-9; contract online C8.2): failures carry an additive
+  // `code` (not_authenticated, name_length, name_chars, name_no_alnum, name_phone_like,
+  // name_reserved, name_taken, rename_rate_limited + retryAfterSec) next to today's `error`;
+  // a phone-like name and 'Player' are refused (they were accepted, then shown as "Player");
+  // renames are limited per ACCOUNT (3 per 24 h, 10 attempts a minute; the FIRST name of an
+  // account with none is never limited); the session's login handle (`auth.username`) is no
+  // longer overwritten with the name (audit actors drifted); the account's SEATS take the
+  // new name at the next hand boundary (queueAccountSeatRename).
   socket.on('setDisplayName', async (data: { name: string }) => {
     const auth = authSessions.get(socket.id);
-    if (!auth) { socket.emit('setDisplayNameResult', { success: false, error: 'Not authenticated' }); return; }
-    const result = await setDisplayName(auth.userId, data.name);
-    if (result.success) {
-      auth.username = data.name.trim(); // Update session
-      // R1 contract #3 — seats / chat show the account's display name: every
-      // live session of this account takes the new (validated) one.
-      for (const a of authSessions.values()) if (a.userId === auth.userId) a.displayName = data.name.trim();
-      socket.emit('setDisplayNameResult', { success: true, displayName: data.name.trim() });
-    } else {
-      socket.emit('setDisplayNameResult', result);
+    if (!auth) { socket.emit('setDisplayNameResult', { success: false, error: 'Not authenticated', code: 'not_authenticated' }); return; }
+    const userId = auth.userId;
+    // The session has no valid name yet (a needsUsername sign-in): its first pick is never limited.
+    const firstNameHint = signInDisplayName(auth.displayName) === null;
+    if (!firstNameHint) {
+      const wait = renameLimiter.attempt(userId);
+      if (wait !== null) {
+        socket.emit('setDisplayNameResult', {
+          success: false, code: 'rename_rate_limited', retryAfterSec: wait,
+          error: `Too many name changes - try again in ${renameWaitText(wait)}.`,
+        });
+        return;
+      }
     }
+    const result = await setDisplayName(userId, data?.name, {
+      renameGate: { reserve: (firstName) => (firstName ? { ok: true as const, release: () => undefined } : renameLimiter.reserveRename(userId)) },
+    });
+    if (!result.success) {
+      if (result.code === 'rename_rate_limited' && result.retryAfterSec) {
+        result.error = `You can change your name again in ${renameWaitText(result.retryAfterSec)}.`;
+      }
+      socket.emit('setDisplayNameResult', {
+        success: false, error: result.error, ...(result.code ? { code: result.code } : {}),
+        ...(result.retryAfterSec ? { retryAfterSec: result.retryAfterSec } : {}),
+      });
+      return;
+    }
+    const name = String(data.name).trim();
+    // R1 contract #3 — seats / chat show the account's display name: every
+    // live session of this account takes the new (validated) one.
+    for (const a of authSessions.values()) if (a.userId === userId) a.displayName = name;
+    queueAccountSeatRename(userId, name);   // ON-9 — its seats, at the next hand boundary
+    socket.emit('setDisplayNameResult', { success: true, displayName: name });
   });
 
   // Qualifier status: the logged-in player checks if they're qualified.
@@ -17217,6 +17382,10 @@ Give feedback in this JSON format:
       };
       const userData = {
         ...baseUserData,
+        // ON-8 (2026-11-26, contract C8.1): the ONE sign-in name rule - displayName valid (not
+        // 'Player') or null, username = that name or 'Player' (never the login key), and
+        // needsUsername when there is no valid name (an OIDC sign-in asks him to pick one).
+        ...signInNameFields(baseUserData.displayName, { askForName: true }),
         phone: String(phone),
         phoneNumber: String(phone),
       };
@@ -17635,7 +17804,8 @@ Give feedback in this JSON format:
           }
 
           socket.emit('loginResult', {
-            success: true, token: data.token, userData: progress.userData,
+            // ON-8 (contract C8.1): the ONE sign-in name rule (needsUsername when no valid name).
+            success: true, token: data.token, userData: { ...progress.userData, ...signInNameFields(progress.userData.displayName, { askForName: true }) },
             // 2026-10-09 (D1) — no resume token for an OIDC session (own refresh flow).
             ...(tlRequestId ? { requestId: tlRequestId } : {}),
           });
@@ -17712,7 +17882,9 @@ Give feedback in this JSON format:
       // all return above, including the loadProgress failure, which used to
       // fall through and get mislabelled as a dead legacy token).
       if (result?.success) {
-        socket.emit('loginResult', { ...result, ...(tlRequestId ? { requestId: tlRequestId } : {}) });
+        // ON-8 (contract C8.1): the ONE sign-in name rule on the legacy answer too.
+        const legacyUserData = result.userData ? { ...result.userData, ...signInNameFields(result.userData.displayName, { askForName: true }) } : result.userData;
+        socket.emit('loginResult', { ...result, userData: legacyUserData, ...(tlRequestId ? { requestId: tlRequestId } : {}) });
         if (legacySeatRestoreRefusal) emitPlayRefusal(socket, legacySeatRestoreRefusal); // 2026-10-07
         // P-b (S2 fixed protocol) — his voluntarily left tournament seats: told, not restored.
         const legacyAuthNow = authSessions.get(socket.id);
@@ -21108,8 +21280,9 @@ Give feedback in this JSON format:
         authSessions.set(socket.id, { userId: localUser.id, username: localUser.username, masterUserId: String(remoteUserId), phone: String(phone), displayName: localUser.display_name || localUser.username });
         const userData = {
           id: localUser.id,
-          username: localUser.username,
-          displayName: localUser.display_name,
+          // ON-8 (contract C8.1): username = the public name or 'Player' (never the login key);
+          // needsUsername stays false on a ticket sign-in (he is asked at his next OIDC sign-in).
+          ...signInNameFields(localUser.display_name, { askForName: false }),
           chips: localUser.chips,
           level: localUser.level,
           xp: localUser.xp,
@@ -21246,8 +21419,8 @@ Give feedback in this JSON format:
         // socket behind a failure answer.
         const userData = {
           id: row.id,
-          username: row.username,
-          displayName: row.display_name,
+          // ON-8 (contract C8.1): the ONE sign-in name rule; needsUsername false on a resume.
+          ...signInNameFields(row.display_name, { askForName: false }),
           chips: row.chips,
           level: row.level,
           xp: row.xp,
@@ -21932,8 +22105,9 @@ Give feedback in this JSON format:
                 token: data.token,
                 userData: {
                   id: lu.id,
-                  username: lu.username,
-                  displayName: lu.display_name,
+                  // ON-8 (contract C8.1): the ONE sign-in name rule; needsUsername false on the
+                  // waitlist link (the live client would hold a just-SEATED player on the name screen).
+                  ...signInNameFields(lu.display_name, { askForName: false }),
                   chips: lu.chips,
                   level: lu.level,
                   xp: lu.xp,
