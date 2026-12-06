@@ -43,6 +43,8 @@ import {
   qualifierWindows, qualifierStatusOf, seatsForTopWith, qualifierStructure, QUALIFIER_BASE_STACK,
   QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, qualifierEventConfig, seatsWonAt, leagueFinishFrameFields,
   qualifierBlindLevels, qualifierBreakConfig, qualifierTestTimeScale,
+  // 2026-12-06 — qualifierListItem reads the 1 PM / package-size late-entry close rule.
+  qualifierLateRegCloseRule,
 } from '../src/game/qualifierSchedule';
 import { SRC, slice, fnSrc, handlerSrc, load } from './helpers/indexSource';
 
@@ -748,7 +750,7 @@ function qualWorld() {
     tournamentManager: tm, qualifierTournaments, authSessions,
     tableManager: { getTable: () => undefined },
     qualifierWindows, qualifierStatusOf, seatsForTopWith, qualifierStructure, QUALIFIER_BASE_STACK,
-    QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, qualifiedPlayers: new Map(), qualifierEventConfig,
+    QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, qualifiedPlayers: new Map(), qualifierEventConfig, qualifierLateRegCloseRule,
     registrantNamesOf, qualifierResultsPointer, publicNameOf, createHash,
     onlineLeagueStats: { listRequests: 0 },
     app: { get: (p: string, fn: any) => { routes.set(p, fn); } },

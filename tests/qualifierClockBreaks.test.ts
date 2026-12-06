@@ -26,6 +26,8 @@ import {
   qualifierWindows, qualifierStatusOf, qualifierReEntriesLeft, QUALIFIER_MAX_REENTRIES,
   // 2026-11-21 (Online League) — startQualifierTournament / qualifierListItem read the event config.
   qualifierEventConfig,
+  // 2026-12-06 — qualifierListItem reads the 1 PM / package-size late-entry close rule.
+  qualifierLateRegCloseRule,
 } from '../src/game/qualifierSchedule';
 import { SRC, slice, fnSrc, handlerSrc, load } from './helpers/indexSource';
 
@@ -890,7 +892,7 @@ describe('review fix-up: the qualifier card follows the break switch (structure.
     };
     const { exports: m, stubbed } = load(fnSrc('function qualifierListItem('), {
       tournamentManager: tm, qualifierWindows, qualifierStatusOf, seatsForTopWith, qualifierStructure, QUALIFIER_BASE_STACK,
-      QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, qualifiedPlayers: new Map(), qualifierEventConfig,
+      QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, qualifiedPlayers: new Map(), qualifierEventConfig, qualifierLateRegCloseRule,
     }, '{ qualifierListItem }');
     return { tm, qt, item: () => m.qualifierListItem('Q1', qt, Date.now(), null), stubbed };
   }
@@ -912,7 +914,7 @@ describe('review fix-up: the qualifier card follows the break switch (structure.
     // One TournamentManager for both: the route's.
     const { exports: m } = load(fnSrc('function qualifierListItem('), {
       tournamentManager: r.tm, qualifierWindows, qualifierStatusOf, seatsForTopWith, qualifierStructure, QUALIFIER_BASE_STACK,
-      QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, qualifiedPlayers: new Map(), qualifierEventConfig,
+      QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, qualifiedPlayers: new Map(), qualifierEventConfig, qualifierLateRegCloseRule,
     }, '{ qualifierListItem }');
     const item = () => m.qualifierListItem('Q1', w.qt, Date.now(), null);
     expect(item().structure.breaks.on).toBe(true);

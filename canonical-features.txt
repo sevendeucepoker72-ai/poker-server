@@ -2045,6 +2045,19 @@ qualifier_late_reg_closed_at_bubble
 QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE
 lateRegClosesAtBubble
 late_reg_closed
+# 2026-12-06 (owner: "Late entry shouldn't close until atleast 1pm and after that when it
+# reach 10 players") - the early close moved: NOT before scheduledAt + 2 h (1:00 PM MT), then
+# when seatsForTop (Sunday: 10) or fewer are left - was seatsForTop + 1 at any time. Closed at
+# the elimination, by the 30 s tick (a field already at the size at 1 PM), or lazily at an
+# entry tap. 2:00 PM clock close unchanged. Lobby/update fields lateRegCloseNotBefore,
+# lateRegCloseAtPlayersLeft, playersLeft; hand-for-hand also engages once the close is
+# ARMED (lateRegCloseArmed); a re-entered round bust is never placed (bustsReentered).
+lateRegCloseNotBefore
+lateRegCloseAtPlayersLeft
+lateRegCloseArmed
+qualifier_late_reg_close_tick_failed
+bustsReentered
+every player left wins a seat
 # 2026-10-24 (owner 2026-10-23: "Fix both") - a RUNNING qualifier's fairness seeds are held
 # until it ends: /api/fairness serves the hash with seed:null + seedHeld:true (deckCommitment
 # carries seedHeld:true); every seed verifies once the qualifier ends. Lobby flag seedsHeldUntilEnd.

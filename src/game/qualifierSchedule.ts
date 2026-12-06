@@ -529,9 +529,11 @@ export function qualifierBreakConfig(timeScale: number = 1): { everyLevels: numb
  * stall into a seat; players busted in the SAME such hand (at one table or
  * several) are placed by their stack at the START of that hand.
  *
- * Engages only when ALL hold (handForHandApplies): the late registration has
- * CLOSED (now > lateRegUntil, or — 2026-10-24 — late entry closed at the seat
- * bubble inside the window: no field change, no place shift, can be ahead);
+ * Engages only when ALL hold (handForHandApplies): the late registration is
+ * SETTLED (now > lateRegUntil; or late entry already closed early; or — owner
+ * 2026-12-06 — the early close is ARMED: from 1:00 PM the bust from 11 to 10
+ * closes late entry inside that same elimination, so the 11th place is final
+ * even while late entry is still open at 11);
  * two or more tables are in play; alive === seatsForTop + 1 (the event's seat
  * package: Sunday's top 10 → 11 alive); and the field does not fit one table
  * (alive > QUALIFIER_TABLE_SEATS — Rule 1 merges a field of 9 or fewer onto
@@ -592,17 +594,27 @@ export function qualifierHandForHandHardCapMs(timeScale: number = 1): number {
 
 /**
  * Does hand-for-hand apply right now? Pure; every input must be a real number (an event with no scheduled time never engages).
- * 2026-10-24 (owner 2026-10-23: "Fix both") — `lateRegClosed`: late entry has CLOSED AT THE SEAT
- * BUBBLE (TournamentManager.lateEntryClosedAtBubble). "Late registration closed" is now that OR
- * now > lateRegUntil (2:00 PM), so the gate engages at once when the bubble is reached inside
- * the window. Only a real `true` counts; `now` must still be a real number.
+ * 2026-10-24 — `lateRegClosed`: late entry has CLOSED EARLY (TournamentManager
+ * .lateEntryClosedAtBubble; since 2026-12-06 that happens at seatsForTop left, past the bubble).
+ * "Late registration settled" is that OR now > lateRegUntil (2:00 PM) OR `lateRegCloseArmed`.
+ * Only a real `true` counts; `now` must still be a real number.
+ * 2026-12-06 (owner: "Late entry shouldn't close until atleast 1pm and after that when it reach
+ * 10 players") — `lateRegCloseArmed`: the event's early close is ARMED (TournamentManager
+ * .lateEntryCloseArmed: it has a close rule and now >= its notBefore, 1:00 PM). Then the bust
+ * from seatsForTop + 1 to seatsForTop closes late entry in the same synchronous elimination,
+ * so hand-for-hand may run at the bubble while late entry is still open: a late entry or
+ * re-entry that lifts the field above the bubble ends it at the next settle ('not_bubble') and
+ * it re-engages at the next bubble. Before 1:00 PM it never engages inside the window. Only a
+ * real `true` counts.
  */
-export function handForHandApplies(o: { now: number; lateRegUntil: number; alive: number; seatsForTop: number; tablesInPlay: number; lateRegClosed?: boolean }): boolean {
+export function handForHandApplies(o: {
+  now: number; lateRegUntil: number; alive: number; seatsForTop: number; tablesInPlay: number; lateRegClosed?: boolean; lateRegCloseArmed?: boolean;
+}): boolean {
   if (!o || typeof o !== 'object') return false;
   const { now, lateRegUntil, alive, seatsForTop, tablesInPlay } = o;
   if (!Number.isFinite(now)) return false;
   const closedByClock = Number.isFinite(lateRegUntil) && now > lateRegUntil;
-  if (!(o.lateRegClosed === true || closedByClock)) return false;
+  if (!(o.lateRegClosed === true || o.lateRegCloseArmed === true || closedByClock)) return false;
   if (!Number.isFinite(tablesInPlay) || tablesInPlay < 2) return false;
   if (!Number.isInteger(seatsForTop) || seatsForTop < 1) return false;
   if (!Number.isInteger(alive) || alive !== seatsForTop + 1) return false;
@@ -619,16 +631,46 @@ export const QUALIFIER_HAND_FOR_HAND_TEXT = 'Hand-for-hand: waiting for the othe
 export const QUALIFIER_HAND_FOR_HAND_OFF_TEXT = 'Hand-for-hand is over: normal play resumes.';
 
 /**
- * 2026-10-24 (owner 2026-10-23: "Fix both") — LATE ENTRY AND RE-ENTRY CLOSE AT THE
- * SEAT BUBBLE, or at 2:00 PM MT (QUALIFIER_LATE_REG_MS), whichever comes first.
- * The bubble = seatsForTop + 1 of the event's live seat package; it is REACHED
- * by an elimination that takes the alive count from above it to it or below
- * inside the late window (TournamentManager.lateEntryBubbleOf, assigned by
- * index.ts). A field that never went above the bubble stays open until 2:00 PM.
- * Once closed it never reopens. Owner-correctable here (the sentences).
+ * 2026-12-06 (owner, verbatim: "Late entry shouldn't close until atleast 1pm and after
+ * that when it reach 10 players") — THE EARLY LATE-ENTRY CLOSE. Late entry AND re-entry
+ * close at 2:00 PM MT (QUALIFIER_LATE_REG_MS) or EARLIER, but never before `notBefore`
+ * = the event's scheduledAt + QUALIFIER_LATE_REG_CLOSE_NOT_BEFORE_MS (11:00 AM start →
+ * 1:00 PM MT), and then only once the field is down to `closeAtAlive` = seatsForTop
+ * (the last seat place of the live seat package: Sunday's top 10 → 10 players left).
+ * From notBefore it closes at the first elimination that leaves seatsForTop or fewer,
+ * or — for a field already that small at 1:00 PM — at the 1:00 PM tick / the next
+ * entry attempt; only for a field that PLAYED above seatsForTop (a field that never
+ * went above it stays open until 2:00 PM). Once closed it never reopens. (History:
+ * 2026-10-24 "Fix both" closed it at seatsForTop + 1 at any time inside the window;
+ * the 2026-12-06 weekly closed at 11:10 AM on its first knockout, 12 → 11.)
+ * TournamentManager applies it (lateEntryBubbleOf = index.ts qualifierLateEntryBubbleOf,
+ * which answers this rule). Owner-correctable here.
  */
-/** The refusal of a late entry / re-entry after the close (qualifierRegistrationResult `registration_closed`, reason 'seat_bubble'). */
-export const QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT = 'Late entry and re-entry are closed: the seat bubble was reached.';
+export const QUALIFIER_LATE_REG_CLOSE_NOT_BEFORE_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * The early close rule of an event (see QUALIFIER_LATE_REG_CLOSE_NOT_BEFORE_MS), or
+ * null = it has none (it closes at its late window's end only): no real scheduled
+ * time, fewer than 2 seat places (the TOC's 1: "1 left" is the finish), or a notBefore
+ * that is not before the late window's end — an Online League night (late entry until
+ * 1 hour after its start, notBefore 2 hours after) never has one. `openUntil` = the
+ * event's lateRegUntil (qualifierWindows). Pure.
+ */
+export function qualifierLateRegCloseRule(scheduledAt: number, type: unknown, seatsForTop: number): { closeAtAlive: number; notBefore: number; openUntil: number } | null {
+  if (typeof scheduledAt !== 'number' || !Number.isFinite(scheduledAt)) return null;
+  if (!Number.isInteger(seatsForTop) || seatsForTop < 2) return null;
+  const openUntil = qualifierWindows(scheduledAt, type).lateRegUntil;
+  const notBefore = scheduledAt + QUALIFIER_LATE_REG_CLOSE_NOT_BEFORE_MS;
+  if (!(notBefore < openUntil)) return null;
+  return { closeAtAlive: seatsForTop, notBefore, openUntil };
+}
+
+/**
+ * The refusal of a late entry / re-entry after the early close (qualifierRegistrationResult
+ * `registration_closed`, reason 'seat_bubble' — the code clients key on is kept). True by the
+ * rule: it closes only at seatsForTop or fewer left, and the field only shrinks after it.
+ */
+export const QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT = 'Late entry and re-entry are closed: every player left wins a seat.';
 /** What every table room of the event is told at the close (the existing 'serverAnnouncement' toast, kind 'late_reg_closed'). */
 export function qualifierLateRegClosedText(alive: number, seatsForTop: number): string {
   return `Late entry and re-entry are now closed: ${alive} players are left and the top ${seatsForTop} win seats.`;

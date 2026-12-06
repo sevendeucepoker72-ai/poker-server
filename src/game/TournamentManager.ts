@@ -241,11 +241,13 @@ export interface Tournament {
    */
   entries: number;
   /**
-   * 2026-10-24 (owner 2026-10-23: "Fix both") — late entry AND re-entry CLOSED
-   * at the qualifier's seat bubble (null / absent = not closed that way; the
-   * 2:00 PM close is index.ts's lateRegUntil). Set by eliminatePlayer in the
-   * same synchronous call that lowered the alive count; never cleared (once
-   * closed, it never reopens for this event). See lateEntryBubbleOf.
+   * Late entry AND re-entry CLOSED EARLY (null / absent = not closed that way; the
+   * 2:00 PM close is index.ts's lateRegUntil). Owner 2026-12-06: never before 1:00 PM,
+   * then at seatsForTop players left (see lateEntryBubbleOf). Set by eliminatePlayer in
+   * the same synchronous call that lowered the alive count, or — a field already that
+   * small at 1:00 PM — by closeLateEntryIfDue (the 1:00 PM tick, any read of
+   * lateEntryClosedAtBubble, the top of addLateEntrant / reinstateForReentry). Never
+   * cleared (once closed, it never reopens for this event).
    */
   lateEntryClosed?: LateEntryClosedAtBubble | null;
   /**
@@ -284,22 +286,32 @@ export interface Tournament {
 }
 
 /**
- * 2026-10-24 — when (`at`, ms), at what alive count (`alive`, = the bubble or
- * below), against which bubble (`closeAtAlive`) and by whose elimination
- * (`playerId`) late entry closed at the seat bubble.
+ * 2026-10-24 — when (`at`, ms), at what alive count (`alive`, = closeAtAlive or
+ * below), against which count (`closeAtAlive`) and by whose elimination
+ * (`playerId`) late entry closed early. 2026-12-06: `playerId` is null and
+ * `trigger` 'not_before' when no elimination closed it (a field already at or
+ * below closeAtAlive when the not-before time, 1:00 PM, came).
  */
 export interface LateEntryClosedAtBubble {
   at: number;
   alive: number;
   closeAtAlive: number;
-  playerId: string;
+  playerId: string | null;
+  trigger: 'elimination' | 'not_before';
 }
 
-/** 2026-10-24 — what lateEntryBubbleOf answers for a tournament (null = no bubble close: not a qualifier). */
+/**
+ * What lateEntryBubbleOf answers for a tournament (null = no early close: not a
+ * qualifier, or an event whose rule is null — qualifierSchedule.qualifierLateRegCloseRule).
+ * Anything unusable (a fraction or a closeAtAlive below 2, a non-finite time,
+ * notBefore not before openUntil) closes nothing.
+ */
 export interface LateEntryBubble {
-  /** The seat bubble: seatsForTop + 1 (Sunday's package, top 10 → 11). An integer >= 2. */
+  /** Owner 2026-12-06 — the alive count late entry closes at: seatsForTop, the last seat place (Sunday's top 10 → 10; was seatsForTop + 1). An integer >= 2. */
   closeAtAlive: number;
-  /** The 2:00 PM late close (ms): an elimination after it never closes anything (late entry is already closed). */
+  /** Owner 2026-12-06 — never closes before this (ms): scheduledAt + 2 h (11:00 AM start → 1:00 PM MT). */
+  notBefore: number;
+  /** The 2:00 PM late close (ms): after it nothing closes here (late entry is already closed by the clock). */
   openUntil: number;
 }
 
@@ -494,27 +506,32 @@ export class TournamentManager {
    */
   readonly breakStats = { taken: 0, endedEarly: 0 };
   /**
-   * 2026-10-24 (owner 2026-10-23: "Fix both") — the seat bubble of a tournament,
-   * asked at EVERY elimination (null / a null answer = it never closes at the
-   * bubble: every tournament that is not an online qualifier). index.ts assigns
-   * qualifierLateEntryBubbleOf at boot (the event's live seat package; the 2:00
-   * PM late close). The rule (eliminatePlayer): the bubble is REACHED by an
-   * elimination that leaves the alive count at closeAtAlive or below while now
-   * <= openUntil, once the field has PLAYED above closeAtAlive (lateEntryPeakAlive:
-   * the alive count before each elimination after the first deal). Normally that
-   * is the elimination that crosses it; review fix-up: if that one could not close
-   * (no resolver answer at that moment, or the seat package moved the bubble), the
-   * next elimination does. One elimination removes one player, so a double bust
-   * that skips past the bubble passes through it on the first of the two. A field
-   * that never played above the bubble stays open until openUntil;
-   * removeLateEntrant (a no-show release, an undone seat) never counts. Once
-   * closed, addLateEntrant / reinstateForReentry refuse (no push, no place shift)
-   * for the rest of the event.
+   * The EARLY LATE-ENTRY CLOSE rule of a tournament (null / a null answer = it
+   * never closes early: every tournament that is not an online qualifier, and the
+   * Online League). index.ts assigns qualifierLateEntryBubbleOf at boot (the
+   * event's live seat package and scheduled time; the 2:00 PM late close).
+   *
+   * Owner 2026-12-06, verbatim: "Late entry shouldn't close until atleast 1pm and
+   * after that when it reach 10 players". The rule: late entry and re-entry CLOSE
+   * when notBefore <= now <= openUntil (1:00 PM to 2:00 PM MT) AND the alive count
+   * is at closeAtAlive (= seatsForTop, Sunday 10) or below AND the field has PLAYED
+   * above closeAtAlive (lateEntryPeakAlive: the alive count before each elimination
+   * after the first deal). Checked (a) at EVERY elimination (eliminatePlayer:
+   * normally the bust from 11 to 10 after 1:00 PM), and (b) when no elimination
+   * comes — a field already at 10 or fewer at 1:00 PM — by closeLateEntryIfDue:
+   * index.ts's 30 s qualifier tick, every lateEntryClosedAtBubble read (each late
+   * entry / re-entry tap reads it before any credit is consumed) and the top of
+   * addLateEntrant / reinstateForReentry. One elimination removes one player, so a
+   * double bust passes through closeAtAlive on the first of the two. A field that
+   * never played above closeAtAlive stays open until openUntil; removeLateEntrant
+   * (a no-show release, an undone seat) never counts. Once closed, addLateEntrant /
+   * reinstateForReentry refuse (no push, no place shift) for the rest of the event.
+   * (2026-10-24 "Fix both" closed at seatsForTop + 1 at any time inside the window.)
    */
   lateEntryBubbleOf: ((tournamentId: string) => LateEntryBubble | null) | null = null;
   /**
    * 2026-10-24 — health r2Play.qualifiers.lateRegBubble: `closed` = events closed
-   * at the bubble; `resolverErrors` = lateEntryBubbleOf threw (nothing closed —
+   * early (at an elimination or at the not-before time); `resolverErrors` = lateEntryBubbleOf threw (nothing closed —
    * should stay 0); `lockRefusals` = late entries / re-entries refused HERE
    * because the event was closed (index.ts refuses them before any credit is
    * consumed, so this is the second lock).
@@ -1056,8 +1073,9 @@ export class TournamentManager {
   ): TournamentPlayer | null {
     const t = this.tournaments.get(tournamentId);
     if (!t || t.status !== 'running') return null;
-    // 2026-10-24 — closed at the seat bubble: nobody is added (no push, no place shift).
-    if (t.lateEntryClosed) { this.lateEntryBubbleStats.lockRefusals++; return null; }
+    // 2026-10-24 — closed early: nobody is added (no push, no place shift). 2026-12-06 —
+    // a close that is DUE now (1:00 PM passed, the field already at seatsForTop or fewer) is applied first.
+    if (this.closeLateEntryIfDueOn(tournamentId, t)) { this.lateEntryBubbleStats.lockRefusals++; return null; }
     if (t.players.some((p) => p.playerId === playerId)
         || this.entryOfAccount(tournamentId, { userId: identity.userId, masterUserId: identity.masterUserId ?? null })) return null;
     const tp: TournamentPlayer = {
@@ -1100,8 +1118,8 @@ export class TournamentManager {
   reinstateForReentry(tournamentId: string, playerId: string, chips: number): boolean {
     const t = this.tournaments.get(tournamentId);
     if (!t || t.status !== 'running') return false;
-    // 2026-10-24 — closed at the seat bubble: he stays out, every place unchanged.
-    if (t.lateEntryClosed) { this.lateEntryBubbleStats.lockRefusals++; return false; }
+    // 2026-10-24 — closed early: he stays out, every place unchanged (2026-12-06: a due close applied first).
+    if (this.closeLateEntryIfDueOn(tournamentId, t)) { this.lateEntryBubbleStats.lockRefusals++; return false; }
     const p = t.players.find((x) => x.playerId === playerId);
     if (!p || !p.eliminated) return false;
     const old = p.finishPosition;
@@ -1578,10 +1596,10 @@ export class TournamentManager {
     const alivePlayers = tournament.players.filter((p) => !p.eliminated);
     player.finishPosition = alivePlayers.length + 1;
 
-    // 2026-10-24 (owner 2026-10-23: "Fix both") — did THIS elimination reach the
-    // seat bubble? Decided here, in the same synchronous call that lowered the
-    // alive count, BEFORE the bounty and 'playerEliminated' (so no late entry can
-    // slip in between, and the close is recorded before the bust is handled).
+    // 2026-10-24 — does THIS elimination close late entry early? (Owner 2026-12-06:
+    // from 1:00 PM, at seatsForTop left.) Decided here, in the same synchronous call
+    // that lowered the alive count, BEFORE the bounty and 'playerEliminated' (so no
+    // late entry can slip in between, and the close is recorded before the bust is handled).
     this.closeLateEntryIfBubbleReached(tournamentId, tournament, alivePlayers.length, playerId);
 
     // Bounty payout: award the eliminator if this is a bounty tournament
@@ -1620,48 +1638,122 @@ export class TournamentManager {
     return { finished: false, position: player.finishPosition, payout: 0, bountyPayout };
   }
 
-  /** 2026-10-24 — the seat-bubble close of a tournament (null = late entry was not closed that way). */
+  /**
+   * The early close of a tournament (null = late entry was not closed that way).
+   * 2026-12-06 — reading it APPLIES a close that is due now first (closeLateEntryIfDue:
+   * 1:00 PM passed and the field is already at seatsForTop or fewer), so every
+   * reader — the entry gate before any credit is consumed, the lobby item, the
+   * hand-for-hand inputs — sees the rule as of this moment, not as of the last tick.
+   * Idempotent: the close is recorded and announced once.
+   */
   lateEntryClosedAtBubble(tournamentId: string): LateEntryClosedAtBubble | null {
-    return this.tournaments.get(tournamentId)?.lateEntryClosed ?? null;
+    const t = this.tournaments.get(tournamentId);
+    return t ? this.closeLateEntryIfDueOn(tournamentId, t) : null;
   }
 
   /**
-   * 2026-10-24 — eliminatePlayer's seat-bubble test (see lateEntryBubbleOf).
-   * `alive` = the alive count AFTER this elimination (it was alive + 1). Never
-   * throws: a resolver that throws is counted and closes nothing. The state is
-   * set BEFORE the 'lateEntryClosedAtBubble' event, so the lock holds even if a
-   * listener throws; a throwing listener is logged and never breaks the
-   * elimination.
+   * 2026-12-06 (owner: "Late entry shouldn't close until atleast 1pm and after that
+   * when it reach 10 players") — the close WITHOUT an elimination: a running
+   * tournament whose rule (lateEntryBubbleOf) is in force now (notBefore <= now <=
+   * openUntil), whose field PLAYED above closeAtAlive (lateEntryPeakAlive) and is
+   * at closeAtAlive or below now, is closed at once (trigger 'not_before', no
+   * playerId) with the same 'lateEntryClosedAtBubble' event as an elimination's
+   * close. index.ts's 30 s qualifier tick calls it (closes within 30 s of 1:00 PM).
+   * Returns the close record (an earlier one if already closed), else null. Never throws.
+   */
+  closeLateEntryIfDue(tournamentId: string): LateEntryClosedAtBubble | null {
+    const t = this.tournaments.get(tournamentId);
+    return t ? this.closeLateEntryIfDueOn(tournamentId, t) : null;
+  }
+
+  /**
+   * 2026-12-06 — is the early close ARMED for this running tournament: it has a rule
+   * (lateEntryBubbleOf) and now >= its notBefore (1:00 PM)? From then the bust from
+   * closeAtAlive + 1 to closeAtAlive closes late entry inside that elimination, so the
+   * place of the player out at closeAtAlive + 1 is final (index.ts hand-for-hand reads
+   * this as "late registration settled"). Never throws.
+   */
+  lateEntryCloseArmed(tournamentId: string): boolean {
+    const t = this.tournaments.get(tournamentId);
+    if (!t || t.status !== 'running') return false;
+    const rule = this.lateEntryRuleOf(tournamentId);
+    return !!rule && Date.now() >= rule.notBefore;
+  }
+
+  /** The resolver's answer, validated (see LateEntryBubble); a throw is counted (resolverErrors) and is no rule. */
+  private lateEntryRuleOf(tournamentId: string): LateEntryBubble | null {
+    if (!this.lateEntryBubbleOf) return null;
+    let raw: LateEntryBubble | null;
+    try {
+      raw = this.lateEntryBubbleOf(tournamentId);
+    } catch {
+      this.lateEntryBubbleStats.resolverErrors++;
+      return null;
+    }
+    if (!raw || typeof raw !== 'object') return null;
+    const { closeAtAlive, notBefore, openUntil } = raw;
+    if (!Number.isInteger(closeAtAlive) || closeAtAlive < 2) return null;
+    if (typeof openUntil !== 'number' || !Number.isFinite(openUntil)) return null;
+    if (typeof notBefore !== 'number' || !Number.isFinite(notBefore) || !(notBefore < openUntil)) return null;
+    return { closeAtAlive, notBefore, openUntil };
+  }
+
+  /** closeLateEntryIfDue on a record already looked up (see there). */
+  private closeLateEntryIfDueOn(tournamentId: string, t: Tournament): LateEntryClosedAtBubble | null {
+    if (t.lateEntryClosed) return t.lateEntryClosed;
+    if (t.status !== 'running' || !this.lateEntryBubbleOf) return null;
+    const peak = t.lateEntryPeakAlive ?? 0;
+    if (!(peak > 0)) return null;                                      // no elimination after the deal yet: the field never "played"
+    const rule = this.lateEntryRuleOf(tournamentId);
+    if (!rule) return null;
+    const now = Date.now();
+    if (now < rule.notBefore || now > rule.openUntil) return null;
+    const alive = t.players.filter((p) => !p.eliminated).length;
+    if (!(peak > rule.closeAtAlive && alive <= rule.closeAtAlive)) return null;
+    return this.recordLateEntryClose(tournamentId, t, { at: now, alive, closeAtAlive: rule.closeAtAlive, playerId: null, trigger: 'not_before' });
+  }
+
+  /**
+   * The close itself (both triggers): the state FIRST (the lock holds even if a
+   * listener throws), counted, then 'lateEntryClosedAtBubble' {tournamentId, alive,
+   * closeAtAlive, playerId, at, trigger}; a throwing listener is logged and never
+   * breaks the caller.
+   */
+  private recordLateEntryClose(tournamentId: string, t: Tournament, rec: LateEntryClosedAtBubble): LateEntryClosedAtBubble {
+    t.lateEntryClosed = rec;
+    this.lateEntryBubbleStats.closed++;
+    try {
+      this.emitEvent(tournamentId, 'lateEntryClosedAtBubble', {
+        tournamentId, alive: rec.alive, closeAtAlive: rec.closeAtAlive, playerId: rec.playerId, at: rec.at, trigger: rec.trigger,
+      });
+    } catch (e) {
+      console.error(`[Tournament] ${JSON.stringify({ event: 'late_entry_closed_listener_failed', tournamentId, error: String((e as Error)?.message || e) })}`);
+    }
+    return rec;
+  }
+
+  /**
+   * eliminatePlayer's early-close test (see lateEntryBubbleOf). `alive` = the alive
+   * count AFTER this elimination (it was alive + 1). Never throws: a resolver that
+   * throws is counted and closes nothing.
    */
   private closeLateEntryIfBubbleReached(tournamentId: string, t: Tournament, alive: number, playerId: string): void {
     if (t.lateEntryClosed || !this.lateEntryBubbleOf) return;
     // Review fix-up — the field that played (alive + 1 were playing), recorded
-    // BEFORE the resolver is asked, so a moment it has no answer is not lost.
+    // BEFORE the resolver is asked, so a moment it has no answer is not lost (and
+    // so a field that played above closeAtAlive before 1:00 PM closes at 1:00 PM).
     if (!(t.paused && t.pauseReason === 'prestart')) t.lateEntryPeakAlive = Math.max(t.lateEntryPeakAlive ?? 0, alive + 1);
-    let bubble: LateEntryBubble | null;
-    try {
-      bubble = this.lateEntryBubbleOf(tournamentId);
-    } catch {
-      this.lateEntryBubbleStats.resolverErrors++;
-      return;
-    }
-    if (!bubble || typeof bubble !== 'object') return;
-    const { closeAtAlive, openUntil } = bubble;
-    if (!Number.isInteger(closeAtAlive) || closeAtAlive < 2) return;
-    if (typeof openUntil !== 'number' || !Number.isFinite(openUntil)) return;
+    const rule = this.lateEntryRuleOf(tournamentId);
+    if (!rule) return;
+    const { closeAtAlive, notBefore, openUntil } = rule;
     const now = Date.now();
     if (now > openUntil) return;                                       // after 2:00 PM: already closed by the clock
-    // Review fix-up — at or below the bubble now, having PLAYED above it (the
-    // crossing elimination itself, or the first elimination after a crossing the
-    // resolver could not judge / after the package moved the bubble).
+    if (now < notBefore) return;                                       // owner 2026-12-06: never before 1:00 PM
+    // At or below closeAtAlive now, having PLAYED above it (the crossing
+    // elimination itself, or the first elimination after a crossing the resolver
+    // could not judge / after the package moved the count).
     if (!((t.lateEntryPeakAlive ?? 0) > closeAtAlive && alive <= closeAtAlive)) return;
-    t.lateEntryClosed = { at: now, alive, closeAtAlive, playerId };
-    this.lateEntryBubbleStats.closed++;
-    try {
-      this.emitEvent(tournamentId, 'lateEntryClosedAtBubble', { tournamentId, alive, closeAtAlive, playerId, at: now });
-    } catch (e) {
-      console.error(`[Tournament] ${JSON.stringify({ event: 'late_entry_closed_listener_failed', tournamentId, error: String((e as Error)?.message || e) })}`);
-    }
+    this.recordLateEntryClose(tournamentId, t, { at: now, alive, closeAtAlive, playerId, trigger: 'elimination' });
   }
 
   /**

@@ -239,6 +239,8 @@ const CODE = [
   slice('const qualifierNoShows = { released: 0, toldOnSignIn: 0 };', '\n    return 0;\n  }\n}\n'),
   slice('const QUALIFIER_START_TIMER_LEAD_MS', ';\n'),
   slice('const qualifierStartTimers = new Map', ';\n'),
+  // 2026-12-06 — the tick's 1 PM late-entry close (a league event: the rule is null, never closes).
+  fnSrc('function closeQualifierLateEntryIfDue('),
   fnSrc('function tickQualifierAutoStart('),
   slice('const postedQualifierResults = new Set<string>();', '\n}\n'),
   fnSrc('function emitTournamentFinishedToEntrants('),

@@ -117,6 +117,8 @@ const CODE = [
   // 2026-10-23 (qualifier lifecycle S1) — the on-time start timer's state.
   slice('const QUALIFIER_START_TIMER_LEAD_MS', ';\n'),
   slice('const qualifierStartTimers = new Map', ';\n'),
+  // 2026-12-06 — the tick's 1 PM late-entry close (the try lives in this helper).
+  optFnSrc('function closeQualifierLateEntryIfDue('),
   fnSrc('function tickQualifierAutoStart('),
   slice('const postedQualifierResults = new Set<string>();', '\n}\n'),
   fnSrc('function emitTournamentFinishedToEntrants('),
@@ -304,6 +306,10 @@ function world(opts: {
     createHash, timingSafeEqual, parseQualifierOverflowCapUpdate, qualifierOverflowCapLabel,
     // 2026-10-24 — the seat-bubble close's sentences (pure qualifierSchedule).
     QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT: QS.QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT, qualifierLateRegClosedText: QS.qualifierLateRegClosedText,
+    // 2026-12-06 (owner: "Late entry shouldn't close until atleast 1pm and after that when it reach
+    // 10 players") — the early close's rule (pure qualifierSchedule) the resolver, the list item
+    // and the close's audit read.
+    qualifierLateRegCloseRule: QS.qualifierLateRegCloseRule,
   };
   const routes = new Map<string, (req: any, res: any) => void>();
   const { exports: m } = load(`${CODE}\n${opts.realDealHold ? REAL_DEAL_HOLD : ''}\nfunction wire(socket) {\n  ${HANDLERS}\n}`, scope, `{
@@ -431,7 +437,12 @@ describe('registerQualifierTournament — only listed events, the master account
     expect(w.progress).toEqual(['user-101']);
     expect(w.of('SA', 'qualifierRegistrationResult')).toEqual([{ success: true, qualifierId: WEEKLY, registered: true, registeredCount: 1 }]);
     expect(w.globalEmits.filter(([ev]) => ev === 'qualifierTournamentUpdate').map(([, d]) => d)).toEqual([
-      { qualifierId: WEEKLY, status: 'registering', registeredCount: 1, players: 1, tournamentId: null },
+      {
+        qualifierId: WEEKLY, status: 'registering', registeredCount: 1, players: 1, tournamentId: null,
+        // 2026-12-06 (owner) — additive: the early late-entry close (the weekly default, top 3: at 3
+        // left, never before start + 2 h); no players-left count until it runs.
+        lateRegCloseNotBefore: new Date(new Date(qt.scheduledAt).getTime() + 2 * H).toISOString(), lateRegCloseAtPlayersLeft: 3, playersLeft: null,
+      },
     ]);
     expect(w.fetches.filter((f) => f.method === 'POST').map((f) => [f.url, f.body])).toEqual([[`https://master.test/qualifiers/${WEEKLY}/register/internal`, { userId: 'm-alice' }]]);
   });
@@ -3362,27 +3373,30 @@ describe('2026-10-23 (qualifier lifecycle S4, owner: "open the rooms 10 minutes 
   });
 });
 
-// ═══════════════════════ 2026-10-24 — late entry / re-entry close at the SEAT BUBBLE ══
-describe('2026-10-24 (owner 2026-10-23: "Fix both") — late entry and re-entry CLOSE AT THE SEAT BUBBLE (or 2:00 PM, whichever comes first)', () => {
-  const PKG = { 1: 3, 2: 2, 3: 2, 4: 2, 5: 1, 6: 1, 7: 1, 8: 1, 9: 1, 10: 1 };   // Sunday: top 10 → the bubble is 11
+// ═══════════════════════ 2026-10-24 / 2026-12-06 — late entry / re-entry: the EARLY close ══
+describe('2026-12-06 (owner: "Late entry shouldn\'t close until atleast 1pm and after that when it reach 10 players") — late entry and re-entry close EARLY: not before 1:00 PM, then at seatsForTop left (or 2:00 PM, whichever comes first)', () => {
+  const PKG = { 1: 3, 2: 2, 3: 2, 4: 2, 5: 1, 6: 1, 7: 1, 8: 1, 9: 1, 10: 1 };   // Sunday: top 10 → closes at 10 left (2026-10-24: at 11)
+  const M = 60_000;
   const enter = (s: any) => s.handlers.registerQualifierTournament({ qualifierId: WEEKLY, playerName: 'x' });
   const last = (w: any, sid: string) => w.of(sid, 'qualifierRegistrationResult').slice(-1)[0];
   const closedRefusal = () => expect.objectContaining({
     success: false, code: 'registration_closed', reason: 'seat_bubble', qualifierId: WEEKLY,
-    error: 'Late entry and re-entry are closed: the seat bubble was reached.', lateRegClosedAt: expect.any(String),
+    error: 'Late entry and re-entry are closed: every player left wins a seat.', lateRegClosedAt: expect.any(String),
   });
 
   /**
-   * A RUNNING weekly with Sunday's package, started an hour ago (late entry open
-   * until 2:00 PM), on two 9-seat tables: `n` entrants user-301.. (master m-301..),
-   * the first `busted` of them out earlier (seat occupied at 0 chips, as the bust
-   * check leaves it). TournamentManager asks the REAL qualifierLateEntryBubbleOf
-   * (index.ts assigns it at boot) and its close reaches the REAL notice (the
-   * bootstrap listener's branch, forwarded here).
+   * A RUNNING weekly with Sunday's package, started `ago` ms ago (default 2 h 10 min:
+   * 1:10 PM for an 11:00 AM start — the early close is armed; late entry open until
+   * 2:00 PM), on two 9-seat tables: `n` entrants user-301.. (master m-301..), the first
+   * `busted` of them out earlier (seat occupied at 0 chips, as the bust check leaves
+   * it). TournamentManager asks the REAL qualifierLateEntryBubbleOf (index.ts assigns it
+   * at boot) and its close reaches the REAL notice (the bootstrap listener's branch,
+   * forwarded here). `clock(ms)` moves the event's start so that now = start + ms for
+   * every reader (the resolver reads the registry's scheduledAt LIVE).
    */
-  function bubbleField(n = 14, busted = 2) {
+  function bubbleField(n = 14, busted = 2, ago = 2 * H + 10 * M) {
     const w = world();
-    w.sync(Date.now() - H);
+    w.sync(Date.now() - ago);
     const qt = w.qualifierTournaments.get(WEEKLY);
     expect(qt).toBeTruthy();
     qt.seatPackage = PKG;
@@ -3426,62 +3440,136 @@ describe('2026-10-24 (owner 2026-10-23: "Fix both") — late entry and re-entry 
     const alive = () => w.tm.getAliveCount(tid);
     const liveSeats = (pid: string) => tables.flatMap((t) => t.seats.filter((s) => s.state === 'occupied' && !s.eliminated && s.playerId === pid));
     const closeAudits = () => w.audits.filter((a) => a.action === 'QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE');
-    return { w, qt, tid, tables, bust, alive, liveSeats, closeAudits };
+    const clock = (msAfterStart: number) => { qt.scheduledAt = new Date(Date.now() - msAfterStart).toISOString(); };
+    return { w, qt, tid, tables, bust, alive, liveSeats, closeAudits, clock };
   }
   const lateRegUntilOf = (qt: any) => new Date(new Date(qt.scheduledAt).getTime() + LATE).toISOString();
+  const notBeforeOf = (qt: any) => new Date(new Date(qt.scheduledAt).getTime() + 2 * H).toISOString();
+  const roomNotices = (x: any) => x.w.roomEmits.filter(([, ev, d]: any) => ev === 'serverAnnouncement' && d.kind === 'late_reg_closed');
 
-  it('LB7 — 12 alive: a late entry is seated; the bust to 11 CLOSES: the buster\'s re-entry, an earlier buster\'s re-entry and a new late entry are refused registration_closed (seat_bubble) with NO credit consumed; audited once; rooms + lobby told; the lobby item stops offering it (9c37499: consumed and seated)', async () => {
+  it('LB7 — 1:10 PM, 12 alive: a late entry is seated; the busts to 12 and to 11 close NOTHING; the bust to 10 CLOSES: the buster\'s re-entry, an earlier buster\'s re-entry and a new late entry are refused registration_closed (seat_bubble) with NO credit consumed; audited once; rooms + lobby told; the lobby item carries the rule and the count', async () => {
     const x = bubbleField(14, 2);
     expect(x.alive()).toBe(12);
-    expect(x.w.m.qualifierList(null)[0]).toMatchObject({ status: 'running', lateRegOpen: true, lateRegClosedReason: null, lateRegClosedAt: null, signupOpen: true, lateRegClosesAtBubble: true });
+    expect(x.w.m.qualifierList(null)[0]).toMatchObject({
+      status: 'running', lateRegOpen: true, lateRegClosedReason: null, lateRegClosedAt: null, signupOpen: true, lateRegClosesAtBubble: true,
+      lateRegCloseNotBefore: notBeforeOf(x.qt), lateRegCloseAtPlayersLeft: 10, playersLeft: 12,
+    });
     const alice = x.w.mkSocket('SA', ALICE, 'm-alice', 'Alice');
     await enter(alice);                                                        // 12 → 13, open
     expect(last(x.w, 'SA')).toEqual(expect.objectContaining({ success: true, lateEntry: true }));
     expect(x.alive()).toBe(13);
     expect(x.w.consumed).toHaveLength(1);
-    x.bust('user-303');                                                        // 13 → 12: still open
+    x.bust('user-303');                                                        // 13 → 12
+    x.bust('user-304');                                                        // 12 → 11: still open (2026-10-24: closed here)
     expect(x.closeAudits()).toEqual([]);
-    x.bust('user-304');                                                        // 12 → 11: the seat bubble
-    expect(x.alive()).toBe(11);
+    expect(x.w.m.qualifierList(null)[0]).toMatchObject({ lateRegOpen: true, lateRegClosedReason: null, playersLeft: 11 });
+    x.bust('user-305');                                                        // 11 → 10: closed
+    expect(x.alive()).toBe(10);
     expect(x.closeAudits()).toEqual([{ actor: 'SYSTEM', action: 'QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE', d: expect.objectContaining({
-      qualifierId: WEEKLY, tournamentId: x.tid, alive: 11, seatsForTop: 10, bubble: 11, playerId: 'user-304',
-      lateRegUntil: lateRegUntilOf(x.qt), closedAt: expect.any(String),
+      qualifierId: WEEKLY, tournamentId: x.tid, alive: 10, seatsForTop: 10, bubble: 10, playerId: 'user-305',
+      lateRegUntil: lateRegUntilOf(x.qt), closedAt: expect.any(String), notBefore: notBeforeOf(x.qt), trigger: 'elimination',
     }) }]);
     // Every tap after the close is refused BEFORE any credit is touched.
-    const buster = x.w.mkSocket('S304', 304, 'm-304', 'P304');
+    const buster = x.w.mkSocket('S305', 305, 'm-305', 'P305');
     const earlier = x.w.mkSocket('S301', 301, 'm-301', 'P301');
     const bob = x.w.mkSocket('SB', BOB, 'm-bob', 'Bob');
     await enter(buster);
     await enter(earlier);
     await enter(bob);
-    for (const sid of ['S304', 'S301', 'SB']) expect({ sid, r: last(x.w, sid) }).toEqual({ sid, r: closedRefusal() });
+    for (const sid of ['S305', 'S301', 'SB']) expect({ sid, r: last(x.w, sid) }).toEqual({ sid, r: closedRefusal() });
     expect(x.w.consumed).toHaveLength(1);                                       // only Alice's entry, before the close
     expect(x.w.creditRefunds).toEqual([]);
-    expect(x.alive()).toBe(11);
-    expect(x.liveSeats('user-304')).toEqual([]);
+    expect(x.alive()).toBe(10);
+    expect(x.liveSeats('user-305')).toEqual([]);
     expect(x.liveSeats('user-301')).toEqual([]);
     expect(x.qt.players.some((p: any) => p.masterPlayerId === 'm-bob')).toBe(false);
     expect(x.closeAudits()).toHaveLength(1);
     expect(x.w.m.qualifierLateRegBubble).toMatchObject({ refusedBeforeConsume: 3, refundedAfterConsume: 0, noticeErrors: 0 });
     await flush();
     // The rooms (the existing toast) and every lobby (the live card).
-    const notices = x.w.roomEmits.filter(([, ev, d]) => ev === 'serverAnnouncement' && d.kind === 'late_reg_closed');
-    expect(notices.map(([room]) => room).sort()).toEqual(['table:Q1', 'table:Q2']);
-    expect(notices[0][2]).toMatchObject({ message: 'Late entry and re-entry are now closed: 11 players are left and the top 10 win seats.', tournamentId: x.tid, qualifierId: WEEKLY, at: expect.any(Number) });
+    const notices = roomNotices(x);
+    expect(notices.map(([room]: any) => room).sort()).toEqual(['table:Q1', 'table:Q2']);
+    expect(notices[0][2]).toMatchObject({ message: 'Late entry and re-entry are now closed: 10 players are left and the top 10 win seats.', tournamentId: x.tid, qualifierId: WEEKLY, at: expect.any(Number) });
     const updates = x.w.globalEmits.filter(([ev, d]) => ev === 'qualifierTournamentUpdate' && d.lateRegClosedReason === 'seat_bubble').map(([, d]) => d);
-    expect(updates).toEqual([expect.objectContaining({ qualifierId: WEEKLY, status: 'running', lateRegOpen: false, lateRegClosedAt: expect.any(String), lateRegClosedReason: 'seat_bubble' })]);
-    // The lobby item: closed at the bubble; the 2:00 PM contract fields unchanged.
+    expect(updates).toEqual([expect.objectContaining({
+      qualifierId: WEEKLY, status: 'running', lateRegOpen: false, lateRegClosedAt: expect.any(String), lateRegClosedReason: 'seat_bubble',
+      lateRegCloseNotBefore: notBeforeOf(x.qt), lateRegCloseAtPlayersLeft: 10, playersLeft: 10,
+    })]);
+    // The lobby item: closed early; the 2:00 PM contract fields unchanged.
     const item = x.w.m.qualifierList(null)[0];
     expect(item).toMatchObject({
       lateRegOpen: false, lateRegClosedReason: 'seat_bubble', lateRegClosedAt: updates[0].lateRegClosedAt, signupOpen: false, lateRegClosesAtBubble: true,
       seedsHeldUntilEnd: true,   // 2026-10-24 (B) — the running qualifier's fairness seeds are held until it ends
       lateRegUntil: lateRegUntilOf(x.qt), signupClosesAt: lateRegUntilOf(x.qt),
+      lateRegCloseNotBefore: notBeforeOf(x.qt), lateRegCloseAtPlayersLeft: 10, playersLeft: 10,
     });
     // Places stay a permutation of 1..N (15 entries: 14 + Alice) once it is played out.
     const t = x.w.tm.getTournament(x.tid)!;
     for (const p of [...t.players]) if (!p.eliminated && p.playerId !== 'user-310') x.w.tm.eliminatePlayer(x.tid, p.playerId);
     expect(t.status).toBe('finished');
     expect(t.players.map((p) => p.finishPosition).sort((a, b) => a - b)).toEqual(Array.from({ length: 15 }, (_, i) => i + 1));
+    expect(x.w.m.qualifierList(null)[0]).toMatchObject({ playersLeft: null });   // not running any more
+  });
+
+  it('LB7b — BEFORE 1:00 PM (the 2026-12-06 weekly closed at its first knockout, 11:10 AM): busts to 10 close nothing; a late entry AND a re-entry at 10 left are seated, each with one credit', async () => {
+    const x = bubbleField(14, 2, H);                                           // noon
+    x.bust('user-303');                                                        // 12 → 11
+    x.bust('user-304');                                                        // 11 → 10
+    expect(x.closeAudits()).toEqual([]);
+    expect(x.w.m.qualifierList(null)[0]).toMatchObject({ lateRegOpen: true, lateRegCloseNotBefore: notBeforeOf(x.qt), lateRegCloseAtPlayersLeft: 10, playersLeft: 10 });
+    const alice = x.w.mkSocket('SA', ALICE, 'm-alice', 'Alice');
+    await enter(alice);
+    expect(last(x.w, 'SA')).toEqual(expect.objectContaining({ success: true, lateEntry: true }));
+    expect(x.liveSeats('user-101')).toHaveLength(1);
+    const buster = x.w.mkSocket('S304', 304, 'm-304', 'P304');
+    await enter(buster);
+    expect(last(x.w, 'S304')).toEqual(expect.objectContaining({ success: true, reentry: true }));
+    expect(x.liveSeats('user-304')).toHaveLength(1);
+    expect(x.alive()).toBe(12);
+    expect(x.w.consumed.map((c) => c.label)).toEqual(['entry', 're-entry']);
+    expect(x.closeAudits()).toEqual([]);
+  });
+
+  it('LB16 — a field ALREADY at 10 when 1:00 PM comes: the 30 s tick (tickQualifierAutoStart) closes it (trigger not_before, playerId null) with the same audit, room toast and lobby card; a second tick adds nothing; a later tap is refused with no credit consumed', async () => {
+    const x = bubbleField(14, 4, H);                                           // noon, 10 alive
+    expect(x.alive()).toBe(10);
+    x.w.m.tickQualifierAutoStart();
+    expect(x.closeAudits()).toEqual([]);                                        // before 1:00 PM: nothing
+    x.clock(2 * H + 1_000);                                                    // 1:00:01 PM
+    x.w.m.tickQualifierAutoStart();
+    expect(x.closeAudits()).toEqual([{ actor: 'SYSTEM', action: 'QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE', d: expect.objectContaining({
+      qualifierId: WEEKLY, tournamentId: x.tid, alive: 10, seatsForTop: 10, bubble: 10, playerId: null,
+      notBefore: notBeforeOf(x.qt), trigger: 'not_before', lateRegUntil: lateRegUntilOf(x.qt),
+    }) }]);
+    x.w.m.tickQualifierAutoStart();
+    expect(x.closeAudits()).toHaveLength(1);
+    await flush();
+    const notices = roomNotices(x);
+    expect(notices.map(([room]: any) => room).sort()).toEqual(['table:Q1', 'table:Q2']);
+    expect(notices[0][2].message).toBe('Late entry and re-entry are now closed: 10 players are left and the top 10 win seats.');
+    expect(x.w.globalEmits.filter(([ev, d]) => ev === 'qualifierTournamentUpdate' && d.lateRegClosedReason === 'seat_bubble').map(([, d]) => d))
+      .toEqual([expect.objectContaining({ lateRegOpen: false, lateRegCloseAtPlayersLeft: 10, playersLeft: 10 })]);
+    const alice = x.w.mkSocket('SA', ALICE, 'm-alice', 'Alice');
+    await enter(alice);
+    expect(last(x.w, 'SA')).toEqual(closedRefusal());
+    expect(x.w.consumed).toEqual([]);
+  });
+
+  it('LB17 — the ENTRY GATE between 1:00 PM and the tick: a tap at 12:59 is seated; at 1:00:05 (no tick yet) with 10 left the tap itself applies the close and is refused BEFORE any credit is consumed', async () => {
+    const x = bubbleField(14, 3, 2 * H - M);                                   // 12:59 PM, 11 alive
+    x.bust('user-304');                                                        // 10, before 1:00 PM: nothing
+    const bob = x.w.mkSocket('SB', BOB, 'm-bob', 'Bob');
+    await enter(bob);                                                          // 12:59: seated → 11
+    expect(last(x.w, 'SB')).toEqual(expect.objectContaining({ success: true, lateEntry: true }));
+    x.bust('user-305');                                                        // 10 again, still 12:59
+    expect(x.closeAudits()).toEqual([]);
+    x.clock(2 * H + 5_000);                                                    // 1:00:05 PM
+    const alice = x.w.mkSocket('SA', ALICE, 'm-alice', 'Alice');
+    await enter(alice);
+    expect(last(x.w, 'SA')).toEqual(closedRefusal());
+    expect(x.w.consumed.map((c) => c.masterId)).toEqual(['m-bob']);             // Alice's credit never touched
+    expect(x.closeAudits()).toEqual([{ actor: 'SYSTEM', action: 'QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE', d: expect.objectContaining({ alive: 10, playerId: null, trigger: 'not_before' }) }]);
+    expect(x.w.m.qualifierLateRegBubble).toMatchObject({ refusedBeforeConsume: 1, refundedAfterConsume: 0 });
   });
 
   /** A consume that waits for `gate` (the master's answer still in flight). */
@@ -3497,8 +3585,8 @@ describe('2026-10-24 (owner 2026-10-23: "Fix both") — late entry and re-entry 
     return gate;
   }
 
-  it('LB8 — the bubble is reached while the master is still consuming: the re-entry AND the late first entry are refunded once (late_reg_closed_bubble), not seated, not added (9c37499: both seated)', async () => {
-    const x = bubbleField(14, 2);
+  it('LB8 — the close (11 → 10 after 1:00 PM) lands while the master is still consuming: the re-entry AND the late first entry are refunded once (late_reg_closed_bubble), not seated, not added', async () => {
+    const x = bubbleField(14, 3);
     const gate = slowMaster(x.w);
     const earlier = x.w.mkSocket('S301', 301, 'm-301', 'P301');
     const alice = x.w.mkSocket('SA', ALICE, 'm-alice', 'Alice');
@@ -3507,7 +3595,7 @@ describe('2026-10-24 (owner 2026-10-23: "Fix both") — late entry and re-entry 
     await flush();
     expect([...x.w.consumed.map((c) => c.label)].sort()).toEqual(['entry', 're-entry']);
     const idOf = (label: string) => `slow-${x.w.consumed.findIndex((c) => c.label === label) + 1}`;
-    x.bust('user-305');                                                        // 12 → 11 while both consumes are in flight
+    x.bust('user-305');                                                        // 11 → 10 while both consumes are in flight
     gate.resolve();
     await Promise.all([p1, p2]);
     await flush();
@@ -3520,12 +3608,12 @@ describe('2026-10-24 (owner 2026-10-23: "Fix both") — late entry and re-entry 
     expect(x.w.tm.getTournament(x.tid)!.players.find((p) => p.playerId === 'user-301')).toMatchObject({ eliminated: true });
     expect(x.qt.players.some((p: any) => p.masterPlayerId === 'm-alice')).toBe(false);
     expect(x.qt.players.find((p: any) => p.masterPlayerId === 'm-301').reEntries || 0).toBe(0);
-    expect(x.alive()).toBe(11);
+    expect(x.alive()).toBe(10);
     expect(x.w.m.qualifierLateRegBubble).toMatchObject({ refundedAfterConsume: 2 });
   });
 
   it('LB9 — two re-entries and two late entries all in flight at the close: 4 consumed, 4 refunded, nobody seated', async () => {
-    const x = bubbleField(14, 2);
+    const x = bubbleField(14, 3);
     const gate = slowMaster(x.w);
     const socks = [x.w.mkSocket('S301', 301, 'm-301', 'P301'), x.w.mkSocket('S302', 302, 'm-302', 'P302'), x.w.mkSocket('SA', ALICE, 'm-alice', 'Alice'), x.w.mkSocket('SB', BOB, 'm-bob', 'Bob')];
     const ps = socks.map((s) => enter(s));
@@ -3538,12 +3626,12 @@ describe('2026-10-24 (owner 2026-10-23: "Fix both") — late entry and re-entry 
     expect([...x.w.creditRefunds].sort()).toEqual(['slow-1', 'slow-2', 'slow-3', 'slow-4']);
     for (const sid of ['S301', 'S302', 'SA', 'SB']) expect({ sid, r: last(x.w, sid) }).toEqual({ sid, r: closedRefusal() });
     for (const pid of ['user-301', 'user-302', 'user-101', 'user-102']) expect({ pid, seats: x.liveSeats(pid) }).toEqual({ pid, seats: [] });
-    expect(x.alive()).toBe(11);
+    expect(x.alive()).toBe(10);
     expect(x.qt.players).toHaveLength(14);
   });
 
-  it('LB10 — the bubble is reached during the LAST await of a late first entry (after the consume and its re-check): refunded and refused there — the check after the last await', async () => {
-    const x = bubbleField(14, 2);
+  it('LB10 — the close lands during the LAST await of a late first entry (after the consume and its re-check): refunded and refused there — the check after the last await', async () => {
+    const x = bubbleField(14, 3);
     let hook: (() => void) | null = null;
     // buyInSocketGone (after the consume) asks shutdownFlushActive first: the bust lands inside that await.
     x.w.scope.shutdownFlushActive = () => { const h = hook; hook = null; if (h) h(); return false; };
@@ -3552,7 +3640,7 @@ describe('2026-10-24 (owner 2026-10-23: "Fix both") — late entry and re-entry 
     const alice = x.w.mkSocket('SA', ALICE, 'm-alice', 'Alice');
     await enter(alice);
     expect(hook).toBeNull();                                                   // the bust ran inside the late branch's await
-    expect(x.alive()).toBe(11);
+    expect(x.alive()).toBe(10);
     expect(last(x.w, 'SA')).toEqual(closedRefusal());
     expect(x.w.creditRefunds).toEqual(['credit-1']);
     expect(x.w.audits.filter((a) => a.action === 'QUALIFIER_ENTRY_CREDIT_REFUND').map((a) => a.d.reason)).toEqual(['late_reg_closed_bubble']);
@@ -3560,11 +3648,12 @@ describe('2026-10-24 (owner 2026-10-23: "Fix both") — late entry and re-entry 
     expect(x.qt.players.some((p: any) => p.masterPlayerId === 'm-alice')).toBe(false);
   });
 
-  it('LB11 — a field that never went above the bubble (8 entrants, top 10) keeps late entry OPEN until 2:00 PM: lateRegOpen true and a late entry is seated; after 2:00 PM the card says closed by the clock', async () => {
+  it('LB11 — a field that never went above 10 (8 entrants, top 10) keeps late entry OPEN after 1:00 PM until 2:00 PM: lateRegOpen true and a late entry is seated; after 2:00 PM the card says closed by the clock', async () => {
     const x = bubbleField(8, 0);
-    for (const pid of ['user-301', 'user-302', 'user-303']) x.bust(pid);     // 8 → 5, never above 11
+    for (const pid of ['user-301', 'user-302', 'user-303']) x.bust(pid);     // 8 → 5, never above 10
+    x.w.m.tickQualifierAutoStart();
     expect(x.closeAudits()).toEqual([]);
-    expect(x.w.m.qualifierList(null)[0]).toMatchObject({ lateRegOpen: true, lateRegClosedReason: null, signupOpen: true });
+    expect(x.w.m.qualifierList(null)[0]).toMatchObject({ lateRegOpen: true, lateRegClosedReason: null, signupOpen: true, playersLeft: 5 });
     const alice = x.w.mkSocket('SA', ALICE, 'm-alice', 'Alice');
     await enter(alice);
     expect(last(x.w, 'SA')).toEqual(expect.objectContaining({ success: true, lateEntry: true }));
@@ -3574,44 +3663,67 @@ describe('2026-10-24 (owner 2026-10-23: "Fix both") — late entry and re-entry 
     expect(x.w.m.qualifierList(null, after)[0]).toMatchObject({ lateRegOpen: false, lateRegClosedReason: 'time', lateRegClosedAt: lateRegUntilOf(x.qt), signupOpen: false });
   });
 
-  it('LB12 — a no-show told at sign-in after the bubble closed is told late entry is NOT open (lateRegOpen false); before the close, true', async () => {
-    const x = bubbleField(14, 2);
+  it('LB12 — a no-show told at sign-in after the close is told late entry is NOT open (lateRegOpen false); before the close, true', async () => {
+    const x = bubbleField(14, 3);
     const lateRegUntil = new Date(x.qt.scheduledAt).getTime() + LATE;
     const notice = () => [{ qualifierId: WEEKLY, qualifierName: x.qt.qualifierName, lateRegUntil, creditRefunded: true, at: Date.now() }];
     const g1 = x.w.mkSocket('SG1', 901, 'm-ghost1', 'Ghost');
     x.w.m.qualifierNoShowNotices.set('m-ghost1', notice());
     expect(x.w.m.tellQualifierNoShowReleases(g1, x.w.authSessions.get('SG1'), 'test')).toBe(1);
     expect(x.w.of('SG1', 'qualifierCancelled')).toEqual([expect.objectContaining({ reason: 'absent_at_start', lateRegOpen: true })]);
-    x.bust('user-303');                                                        // 12 → 11: closed
+    x.bust('user-304');                                                        // 11 → 10: closed
     const g2 = x.w.mkSocket('SG2', 902, 'm-ghost2', 'Ghost');
     x.w.m.qualifierNoShowNotices.set('m-ghost2', notice());
     expect(x.w.m.tellQualifierNoShowReleases(g2, x.w.authSessions.get('SG2'), 'test')).toBe(1);
     expect(x.w.of('SG2', 'qualifierCancelled')).toEqual([expect.objectContaining({ reason: 'absent_at_start', lateRegOpen: false, lateRegUntil: new Date(lateRegUntil).toISOString() })]);
   });
 
-  it('LB15 (review fix-up) — a double bust that skips the bubble (12 -> 10 in one bust check): the audit keeps the closing count (11), the room toast says 10 are left (c00b5b8: "11 players are left" while 10 remained)', async () => {
-    const x = bubbleField(14, 2);
-    expect(x.alive()).toBe(12);
-    x.bust('user-303');                                                        // 12 -> 11: closes (audit alive 11)
-    x.bust('user-304');                                                        // 11 -> 10, the same synchronous bust check
-    expect(x.alive()).toBe(10);
-    expect(x.closeAudits()).toEqual([{ actor: 'SYSTEM', action: 'QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE', d: expect.objectContaining({ alive: 11, bubble: 11, seatsForTop: 10, playerId: 'user-303' }) }]);
+  it('LB15 (review fix-up) — a double bust past the close (11 -> 9 in one bust check): the audit keeps the closing count (10), the room toast says 9 are left', async () => {
+    const x = bubbleField(14, 3);
+    expect(x.alive()).toBe(11);
+    x.bust('user-304');                                                        // 11 -> 10: closes (audit alive 10)
+    x.bust('user-305');                                                        // 10 -> 9, the same synchronous bust check
+    expect(x.alive()).toBe(9);
+    expect(x.closeAudits()).toEqual([{ actor: 'SYSTEM', action: 'QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE', d: expect.objectContaining({ alive: 10, bubble: 10, seatsForTop: 10, playerId: 'user-304', trigger: 'elimination' }) }]);
     await flush();
-    const notices = x.w.roomEmits.filter(([, ev, d]) => ev === 'serverAnnouncement' && d.kind === 'late_reg_closed');
-    expect(notices.map(([room]) => room).sort()).toEqual(['table:Q1', 'table:Q2']);
-    for (const [, , d] of notices) expect(d.message).toBe('Late entry and re-entry are now closed: 10 players are left and the top 10 win seats.');
+    const notices = roomNotices(x);
+    expect(notices.map(([room]: any) => room).sort()).toEqual(['table:Q1', 'table:Q2']);
+    for (const [, , d] of notices) expect(d.message).toBe('Late entry and re-entry are now closed: 9 players are left and the top 10 win seats.');
   });
 
-  it('LB13 — wiring: TournamentManager asks the per-event bubble (assigned at boot); the bootstrap listener tells the close; durable audit, health and manifest tokens', () => {
+  it('LB18 — the resolver per event: Sunday\'s package → {10, start + 2 h, start + 3 h}; the weekly default → 3; an unknown tournament → null', () => {
+    const x = bubbleField(14, 2);
+    const start = new Date(x.qt.scheduledAt).getTime();
+    expect(x.w.m.qualifierLateEntryBubbleOf(x.tid)).toEqual({ closeAtAlive: 10, notBefore: start + 2 * H, openUntil: start + 3 * H });
+    x.qt.seatPackage = null;
+    expect(x.w.m.qualifierLateEntryBubbleOf(x.tid)).toEqual({ closeAtAlive: 3, notBefore: start + 2 * H, openUntil: start + 3 * H });
+    expect(x.w.m.qualifierLateEntryBubbleOf('no-such-tournament')).toBeNull();
+  });
+
+  it('LB13 — wiring: TournamentManager asks the per-event rule (assigned at boot); the 30 s tick closes a due event; the bootstrap listener tells the close; durable audit, health and manifest tokens', () => {
     expect(SRC).toContain('tournamentManager.lateEntryBubbleOf = qualifierLateEntryBubbleOf;');
+    expect(fnSrc('function qualifierLateEntryBubbleOf(')).toContain('qualifierLateRegCloseRule(');
+    // The tick calls the helper bare (the try lives in the helper — the tick's start path stays uncaught).
+    expect(fnSrc('function tickQualifierAutoStart(')).toContain('closeQualifierLateEntryIfDue(qualId, qt);');
+    const helper = fnSrc('function closeQualifierLateEntryIfDue(');
+    expect(helper).toContain("if (qt.status !== 'running' || !qt.tournamentId) return;");
+    expect(helper).toContain('tournamentManager.closeLateEntryIfDue?.(qt.tournamentId);');
+    expect(helper).toContain("event: 'qualifier_late_reg_close_tick_failed'");
     const ev = slice('  tournamentManager.onEvent(tournamentId, (event, data) => {', '\n  });\n', SRC.indexOf('function bootstrapTournamentTables('));
     expect(ev).toContain("if (event === 'lateEntryClosedAtBubble') noteQualifierLateRegClosedAtBubble(tournamentId, data);");
     expect(slice('const DURABLE_AUDIT_ACTIONS = new Set([', ']);')).toContain("'QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE'");
     expect(SRC).toContain('lateRegBubble: { ...tournamentManager.lateEntryBubbleStats, ...qualifierLateRegBubble },');
-    // Hand-for-hand reads the close too (engages at once when the bubble is reached inside the window).
+    // Hand-for-hand reads the close AND (2026-12-06) the armed state.
     expect(fnSrc('function handForHandInputs(')).toContain('lateRegClosed: !!tournamentManager.lateEntryClosedAtBubble?.(tournamentId),');
+    expect(fnSrc('function handForHandInputs(')).toContain('lateRegCloseArmed: !!tournamentManager.lateEntryCloseArmed?.(tournamentId),');
+    // The update payload carries the new fields.
+    const upd = fnSrc('function broadcastQualifierUpdate(');
+    for (const f of ['lateRegCloseNotBefore', 'lateRegCloseAtPlayersLeft', 'playersLeft']) expect(upd).toContain(`${f}: item.${f} ?? null`);
     const manifest = require('fs').readFileSync(require('path').join(__dirname, '..', 'canonical-features.txt'), 'utf8');
-    for (const tok of ['qualifier_late_reg_closed_at_bubble', 'QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE', 'lateRegClosesAtBubble', 'late_reg_closed']) expect(manifest).toContain(tok);
+    for (const tok of [
+      'qualifier_late_reg_closed_at_bubble', 'QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE', 'lateRegClosesAtBubble', 'late_reg_closed',
+      'lateRegCloseNotBefore', 'lateRegCloseAtPlayersLeft', 'qualifier_late_reg_close_tick_failed', 'every player left wins a seat',
+    ]) expect(manifest).toContain(tok);
   });
 });
 

@@ -335,3 +335,51 @@ describe('HP7 (2026-10-24, owner 2026-10-23: "Fix both") — late entry also clo
     }
   });
 });
+
+describe('HP8 (2026-12-06, owner: "Late entry shouldn\'t close until atleast 1pm and after that when it reach 10 players") — hand-for-hand at 11 left while late entry is still open after 1:00 PM', () => {
+  const start = Date.parse('2026-12-06T18:00:00.000Z');   // Sunday 11:00 AM Denver
+  const lateRegUntil = start + 3 * 3600_000;               // 2:00 PM
+  const base = { lateRegUntil, alive: 11, seatsForTop: 10, tablesInPlay: 2 };
+
+  it('the early close ARMED (from 1:00 PM) counts as settled: engages at 11 with late entry still open; before 1:00 PM (not armed, not closed) it does not', () => {
+    expect(handForHandApplies({ ...base, now: start + 2 * 3600_000, lateRegCloseArmed: true })).toBe(true);    // 1:00 PM
+    expect(handForHandApplies({ ...base, now: start + 2 * 3600_000 - 1, lateRegCloseArmed: false })).toBe(false);   // 12:59:59.999
+    expect(handForHandApplies({ ...base, now: start + 90 * 60_000 })).toBe(false);   // 12:30 PM, no flag
+  });
+
+  it('armed changes nothing else: a late entry back to 12 (not the bubble), one table, a field that fits one table → false; only a real true counts', () => {
+    const armed = { ...base, now: start + 2.5 * 3600_000, lateRegCloseArmed: true };
+    expect(handForHandApplies({ ...armed, alive: 12 })).toBe(false);
+    expect(handForHandApplies({ ...armed, alive: 10 })).toBe(false);
+    expect(handForHandApplies({ ...armed, tablesInPlay: 1 })).toBe(false);
+    expect(handForHandApplies({ ...armed, alive: 9, seatsForTop: 8 })).toBe(false);
+    expect(handForHandApplies({ ...armed, lateRegCloseArmed: 'yes' } as any)).toBe(false);
+    expect(handForHandApplies({ ...armed, now: NaN })).toBe(false);
+  });
+
+  it('the REAL TournamentManager arms at 1:00 PM for the Sunday rule (qualifierLateRegCloseRule) and the 11 -> 10 bust then closes late entry in the same elimination — the 11th place is final', () => {
+    const QS: Record<string, any> = require('../src/game/qualifierSchedule');
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
+    try {
+      jest.setSystemTime(start);
+      const tm = new TournamentManager();
+      tm.lateEntryBubbleOf = () => QS.qualifierLateRegCloseRule(start, 'weekly', seatsForTopWith('weekly', SUNDAY_PACKAGE));
+      const tid = tm.createTournament({ name: 'Q', buyIn: 0, prizePool: 0, maxPlayers: 99, startInterval: 0, blindLevels: [{ sb: 25, bb: 50, ante: 0, duration: 720 }], startingChips: 50_000 } as any);
+      for (let i = 0; i < 12; i++) tm.registerPlayer(tid, `p${i}`, `P${i}`, `s${i}`, undefined, `m-${i}`);
+      tm.startTournament(tid);
+      jest.setSystemTime(start + 30 * 60_000);
+      tm.eliminatePlayer(tid, 'p11');                                            // 11 at 11:30 AM
+      expect(tm.lateEntryCloseArmed(tid)).toBe(false);
+      jest.setSystemTime(start + 2 * 3600_000);
+      expect(tm.lateEntryCloseArmed(tid)).toBe(true);
+      expect(tm.lateEntryClosedAtBubble(tid)).toBeNull();                       // still open at 11
+      tm.eliminatePlayer(tid, 'p10');                                            // 10: the 11th place
+      expect(tm.lateEntryClosedAtBubble(tid)).toMatchObject({ alive: 10, closeAtAlive: 10, playerId: 'p10', trigger: 'elimination' });
+      expect(tm.addLateEntrant(tid, 'late', 'L', 'sl', 50_000, {})).toBeNull();
+      expect(tm.getTournament(tid)!.players.find((p) => p.playerId === 'p10')!.finishPosition).toBe(11);
+    } finally {
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+});

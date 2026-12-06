@@ -16,7 +16,7 @@ import {
   PokerTableSnapshot,
 } from './game/PokerTable';
 import { quickGameOutcome, QuickFormat, spinGoMultiplierFor } from './game/quickGames';
-import { parseMasterSchedule, MasterScheduleEntry, qualifierEventConfig, leagueFinishFrameFields, qualifierWindows, qualifierStatusOf, seatsForTopWith, seatsWonAt, qualifierStructure, qualifierBlindLevels, QUALIFIER_BASE_STACK, QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, QUALIFIER_OVERFLOW_TABLES_MAX, qualifierOverflowTablesCap, parseQualifierOverflowCapUpdate, qualifierOverflowCapLabel, qualifierTestTimeScale, qualifierBreakConfig, QUALIFIER_BREAK_EVERY_LEVELS, QUALIFIER_BREAK_MINUTES, qualifierTablesOpenBeforeMin, parseQualifierTablesOpenUpdate, handForHandApplies, qualifierHandForHandOnAtBoot, qualifierHandForHandWatchdogMs, qualifierHandForHandHardCapMs, QUALIFIER_HAND_FOR_HAND_STALL_MS, qualifierHandForHandOnText, QUALIFIER_HAND_FOR_HAND_TEXT, QUALIFIER_HAND_FOR_HAND_OFF_TEXT, QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT, qualifierLateRegClosedText, QUALIFIER_HELP_TOOLS_OFF_TEXT, notQualifiedText, onlineLeagueGivesWeeklyCredits } from './game/qualifierSchedule';
+import { parseMasterSchedule, MasterScheduleEntry, qualifierEventConfig, leagueFinishFrameFields, qualifierWindows, qualifierStatusOf, seatsForTopWith, seatsWonAt, qualifierStructure, qualifierBlindLevels, QUALIFIER_BASE_STACK, QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, QUALIFIER_OVERFLOW_TABLES_MAX, qualifierOverflowTablesCap, parseQualifierOverflowCapUpdate, qualifierOverflowCapLabel, qualifierTestTimeScale, qualifierBreakConfig, QUALIFIER_BREAK_EVERY_LEVELS, QUALIFIER_BREAK_MINUTES, qualifierTablesOpenBeforeMin, parseQualifierTablesOpenUpdate, handForHandApplies, qualifierHandForHandOnAtBoot, qualifierHandForHandWatchdogMs, qualifierHandForHandHardCapMs, QUALIFIER_HAND_FOR_HAND_STALL_MS, qualifierHandForHandOnText, QUALIFIER_HAND_FOR_HAND_TEXT, QUALIFIER_HAND_FOR_HAND_OFF_TEXT, QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT, qualifierLateRegClosedText, qualifierLateRegCloseRule, QUALIFIER_HELP_TOOLS_OFF_TEXT, notQualifiedText, onlineLeagueGivesWeeklyCredits } from './game/qualifierSchedule';
 import { samplePresence, partitionByPresence, QUALIFIER_PRESENCE_LEAD_MS, noShowsSeatedAbsent, presentNeededToStart } from './game/qualifierNoShow';
 import { registrantNamesOf, qualifierResultsPointer, serializeFinishedStandings, parseFinishedStandings, FinishedStandingsPersistence } from './game/lobbyLists';
 import { clubTournamentBlindLevels } from './game/clubTournaments';
@@ -4341,17 +4341,23 @@ function qualifierListItem(id: string, qt: QualifierTournamentReg, now: number, 
     : null;
   const reEntryCap = qt.maxReEntries ?? QUALIFIER_MAX_REENTRIES;
   const structure = qualifierStructure(qt.startingStack || QUALIFIER_BASE_STACK, cfg.levelMinutes);
-  // 2026-10-24 (owner 2026-10-23: "Fix both") — late entry + re-entry close at the SEAT
-  // BUBBLE or at 2:00 PM, whichever comes first. Read from TournamentManager only (no
-  // module helper: the lobby harnesses slice this function alone). lateRegOpen: while
+  // 2026-10-24 — late entry + re-entry close EARLY (owner 2026-12-06: not before 1:00 PM,
+  // then at seatsForTop players left) or at 2:00 PM, whichever comes first. Read from
+  // TournamentManager (its read applies a close that is due now). lateRegOpen: while
   // running, whether a late entry / re-entry is taken now (null otherwise); the reason and
-  // moment of the close ('seat_bubble' | 'time'); lateRegUntil / signupClosesAt stay the
-  // 2:00 PM contract.
+  // moment of the close ('seat_bubble' — the kept code for the early close — | 'time');
+  // lateRegUntil / signupClosesAt stay the 2:00 PM contract.
   const bubbleClose = qt.tournamentId ? (tournamentManager.lateEntryClosedAtBubble?.(qt.tournamentId) ?? null) : null;
   const lateRegOpen = status === 'running' ? (now <= w.lateRegUntil && !bubbleClose) : null;
   const lateRegClosedReason = bubbleClose ? 'seat_bubble' : (status === 'running' && now > w.lateRegUntil ? 'time' : null);
   const lateRegClosedAt = bubbleClose ? new Date(bubbleClose.at).toISOString()
     : lateRegClosedReason === 'time' ? new Date(w.lateRegUntil).toISOString() : null;
+  // 2026-12-06 (owner: "Late entry shouldn't close until atleast 1pm and after that when it
+  // reach 10 players") — the early close rule (pure qualifierSchedule; null = this event has
+  // none: it closes by its clock only) and the players left while it runs.
+  const closeRule = qualifierLateRegCloseRule(at, qt.qualifierType, seatsForTop) || null;
+  const runningT = status === 'running' && qt.tournamentId ? tournamentManager.getTournament(qt.tournamentId) : undefined;
+  const playersLeft = runningT && runningT.status === 'running' ? tournamentManager.getAliveCount(qt.tournamentId as string) : null;
   return {
     qualifierId: id,
     masterQualifierId: qt.masterQualifierId ?? id,
@@ -4404,6 +4410,9 @@ function qualifierListItem(id: string, qt: QualifierTournamentReg, now: number, 
     // lateRegOpen / lateRegClosedAt / lateRegClosedReason: the live state (the card stops
     // offering Late Register / Re-enter).
     // 2026-11-21 — false on an Online League night (no seats: no bubble; 7:00 PM only).
+    // 2026-12-06 — kept as is (the contract); WHEN the early close can happen is now
+    // lateRegCloseNotBefore / lateRegCloseAtPlayersLeft below (owner: not before 1:00 PM,
+    // then at seatsForTop left — no longer "as soon as the seat bubble is reached").
     lateRegClosesAtBubble: !isLeague,
     // 2026-10-24 (owner 2026-10-23: "Fix both") — additive capability flag: this server keeps a
     // running qualifier's fairness seeds private until it ends (poker-3d's rules page reads it).
@@ -4420,6 +4429,13 @@ function qualifierListItem(id: string, qt: QualifierTournamentReg, now: number, 
     lateRegOpen,
     lateRegClosedAt,
     lateRegClosedReason,
+    // 2026-12-06 (owner) — additive: late entry / re-entry can close early no sooner than
+    // lateRegCloseNotBefore (ISO; 1:00 PM MT for an 11:00 AM start) and only once
+    // lateRegCloseAtPlayersLeft (= seatsForTop) or fewer are left (both null = no early
+    // close: lateRegUntil only); playersLeft = the alive count while it runs (else null).
+    lateRegCloseNotBefore: closeRule ? new Date(closeRule.notBefore).toISOString() : null,
+    lateRegCloseAtPlayersLeft: closeRule ? closeRule.closeAtAlive : null,
+    playersLeft,
     // 2026-11-21 (Online League, owner) — additive, on EVERY item: kind ('league' = the
     // free Online League night, else 'qualifier'); requiresCredit (false = free entry: no
     // credit is checked or consumed, so poker-3d never shows "not qualified" or credit
@@ -4567,6 +4583,12 @@ function broadcastQualifierUpdate(qualId: string, qt: QualifierTournamentReg, ex
   const item = qualifierListItem(qualId, qt, Date.now(), null);
   io.emit('qualifierTournamentUpdate', {
     qualifierId: qualId, status: item.status, registeredCount: qt.players.length, players: qt.players.length, tournamentId: qt.tournamentId,
+    // 2026-12-06 (owner: "Late entry shouldn't close until atleast 1pm and after that when it
+    // reach 10 players") — additive, the list item's values: the early close's earliest time
+    // and player count (null = none), and the players left while it runs (else null).
+    lateRegCloseNotBefore: item.lateRegCloseNotBefore ?? null,
+    lateRegCloseAtPlayersLeft: item.lateRegCloseAtPlayersLeft ?? null,
+    playersLeft: item.playersLeft ?? null,
     // 2026-10-23 (S4) — additive: tablesOpen + dealsAt while the early rooms hold the
     // first deal (qualifierTablesOpenFields), or what the caller says (the deal: false / null).
     ...((!!qt.tournamentId && tournamentManager.getTournament(qt.tournamentId)?.pauseReason === 'prestart') ? qualifierTablesOpenFields(qt) : {}),
@@ -5343,38 +5365,44 @@ function qualifierOfTournament(tournamentId: string): { qualId: string; qt: Qual
 }
 
 /**
- * 2026-10-24 (owner 2026-10-23: "Fix both") — LATE ENTRY AND RE-ENTRY CLOSE AT THE
- * SEAT BUBBLE, or at 2:00 PM, whichever comes first (poker-3d rules page: "Late
- * entry and re-entry close at 2:00 PM MT, or as soon as the seat bubble is
- * reached, whichever comes first."). TournamentManager.lateEntryBubbleOf (assigned
- * at boot) asks this at EVERY elimination: the event's bubble = seatsForTop + 1,
- * read LIVE from its seat package (Sunday: top 10 → 11), and its 2:00 PM late
- * close. null = not a qualifier (or no seat place / no scheduled time): it never
- * closes at the bubble. The rule itself (an elimination that takes the alive count
- * from above the bubble to it or below, inside the window; once closed, never
- * reopened) is TournamentManager's; the handler refuses every later late entry /
- * re-entry before any credit is consumed.
+ * THE EARLY LATE-ENTRY CLOSE of a running online event. Owner 2026-12-06, verbatim:
+ * "Late entry shouldn't close until atleast 1pm and after that when it reach 10
+ * players". TournamentManager.lateEntryBubbleOf (assigned at boot) asks this at
+ * EVERY elimination, at the 30 s qualifier tick (tickQualifierAutoStart) and at
+ * every lateEntryClosedAtBubble read (each late entry / re-entry tap, before any
+ * credit is consumed): {closeAtAlive: seatsForTop — read LIVE from the seat package
+ * (Sunday top 10 → 10), notBefore: scheduledAt + 2 h (11:00 AM → 1:00 PM MT),
+ * openUntil: the 2:00 PM late close} (qualifierSchedule.qualifierLateRegCloseRule).
+ * null = not an online event, no scheduled time, fewer than 2 seat places, or no
+ * window for it (an Online League night: late entry ends 1 h after its start) — it
+ * then closes by its clock only, exactly as before. The rule itself is
+ * TournamentManager's; the handler refuses every later late entry / re-entry
+ * before any credit is consumed. (2026-10-24 "Fix both": seatsForTop + 1 at any
+ * time — the 2026-12-06 weekly closed at 11:10 AM, 12 → 11.)
  */
-function qualifierLateEntryBubbleOf(tournamentId: string): { closeAtAlive: number; openUntil: number } | null {
+function qualifierLateEntryBubbleOf(tournamentId: string): { closeAtAlive: number; notBefore: number; openUntil: number } | null {
   const q = qualifierOfTournament(tournamentId);
-  const seatsForTop = q ? seatsForTopWith(q.qt.qualifierType, q.qt.seatPackage ?? null) : 0;
-  const openUntil = q ? qualifierWindows(new Date(q.qt.scheduledAt).getTime(), q.qt.qualifierType).lateRegUntil : NaN;
-  if (!q || !(Number.isInteger(seatsForTop) && seatsForTop >= 1) || !Number.isFinite(openUntil)) return null;
-  return { closeAtAlive: seatsForTop + 1, openUntil };
+  if (!q) return null;
+  const seatsForTop = seatsForTopWith(q.qt.qualifierType, q.qt.seatPackage ?? null);
+  return qualifierLateRegCloseRule(new Date(q.qt.scheduledAt).getTime(), q.qt.qualifierType, seatsForTop) || null;
 }
 
 /**
  * 2026-10-24 — the bootstrap listener's 'lateEntryClosedAtBubble' branch: the
  * close is logged (`qualifier_late_reg_closed_at_bubble`) and audited
  * (QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE, durable) at once; then — OUTSIDE the bust
- * check that raised it (setImmediate) — every table room of the event gets the
- * existing toast ('serverAnnouncement' kind 'late_reg_closed') and every lobby the
- * live card (qualifierTournamentUpdate lateRegOpen:false, lateRegClosedAt,
+ * check / tick / read that raised it (setImmediate) — every table room of the event
+ * gets the existing toast ('serverAnnouncement' kind 'late_reg_closed') and every
+ * lobby the live card (qualifierTournamentUpdate lateRegOpen:false, lateRegClosedAt,
  * lateRegClosedReason:'seat_bubble'). Never throws (it runs inside an elimination).
+ * 2026-12-06 — the same notices for both triggers ('elimination', or 'not_before':
+ * a field already at seatsForTop or fewer when 1:00 PM came — playerId null). The
+ * record's `bubble` (kept name) is the count it closes at: since 2026-12-06 that is
+ * seatsForTop (was seatsForTop + 1); additive `notBefore` (ISO) and `trigger`.
  */
 function noteQualifierLateRegClosedAtBubble(
   tournamentId: string,
-  data: { alive?: unknown; closeAtAlive?: unknown; playerId?: unknown; at?: unknown } | null | undefined,
+  data: { alive?: unknown; closeAtAlive?: unknown; playerId?: unknown; at?: unknown; trigger?: unknown } | null | undefined,
 ): void {
   const failed = (where: string, e: unknown) => {
     qualifierLateRegBubble.noticeErrors++;
@@ -5387,14 +5415,19 @@ function noteQualifierLateRegClosedAtBubble(
     const q = qualifierOfTournament(tournamentId);
     const alive = Number(data?.alive);
     const bubble = Number(data?.closeAtAlive);
-    const seatsForTop = q ? seatsForTopWith(q.qt.qualifierType, q.qt.seatPackage ?? null) : bubble - 1;
+    const seatsForTop = q ? seatsForTopWith(q.qt.qualifierType, q.qt.seatPackage ?? null) : bubble;
     const atMs = Number(data?.at);
     const closedAt = new Date(Number.isFinite(atMs) && atMs > 0 ? atMs : Date.now()).toISOString();
-    const lateRegUntilMs = q ? qualifierWindows(new Date(q.qt.scheduledAt).getTime(), q.qt.qualifierType).lateRegUntil : NaN;
+    const scheduledAtMs = q ? new Date(q.qt.scheduledAt).getTime() : NaN;
+    const lateRegUntilMs = q ? qualifierWindows(scheduledAtMs, q.qt.qualifierType).lateRegUntil : NaN;
+    const rule = q ? qualifierLateRegCloseRule(scheduledAtMs, q.qt.qualifierType, seatsForTop) : null;
     const record = {
       qualifierId: q ? q.qualId : null, tournamentId, alive, seatsForTop, bubble,
       lateRegUntil: Number.isFinite(lateRegUntilMs) ? new Date(lateRegUntilMs).toISOString() : null,
       closedAt, playerId: typeof data?.playerId === 'string' ? data.playerId : null,
+      // 2026-12-06 — additive: the not-before time (1:00 PM) and what closed it.
+      notBefore: rule && Number.isFinite(rule.notBefore) ? new Date(rule.notBefore).toISOString() : null,
+      trigger: data?.trigger === 'not_before' ? 'not_before' : 'elimination',
     };
     console.log(`[Qualifier] ${JSON.stringify({ event: 'qualifier_late_reg_closed_at_bubble', ...record })}`);
     auditLog('SYSTEM', 'QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE', record);
@@ -5810,6 +5843,27 @@ const QUALIFIER_START_TIMER_LEAD_MS = 30_000;
 const qualifierStartTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 /**
+ * 2026-12-06 (owner: "Late entry shouldn't close until atleast 1pm and after
+ * that when it reach 10 players") — a running event whose field is ALREADY at
+ * seatsForTop or fewer when 1:00 PM comes has no elimination left to close it:
+ * the 30 s tick does, through this helper, with the same log / durable audit /
+ * room toast / lobby card as an elimination's close
+ * (TournamentManager.closeLateEntryIfDue → 'lateEntryClosedAtBubble'). Every
+ * entry tap and lobby read before the tick applies it too
+ * (lateEntryClosedAtBubble is lazy). The try lives HERE, not in the tick: a
+ * throw is logged and the tick goes on (the start path in the tick stays
+ * uncaught on purpose — see qualifierLifecycleS1).
+ */
+function closeQualifierLateEntryIfDue(qualId: string, qt: QualifierTournamentReg): void {
+  if (qt.status !== 'running' || !qt.tournamentId) return;
+  try {
+    tournamentManager.closeLateEntryIfDue?.(qt.tournamentId);
+  } catch (e: any) {
+    console.error(`[Qualifier] ${JSON.stringify({ event: 'qualifier_late_reg_close_tick_failed', qualifierId: qualId, error: String(e?.message || e) })}`);
+  }
+}
+
+/**
  * Auto-start qualifier tournaments when scheduled time arrives.
  * Runs every 30 seconds (+ the on-time start timer above).
  * R2 (TOURNEY-3) — a qualifier still without two players when its late
@@ -5819,6 +5873,8 @@ const qualifierStartTimers = new Map<string, ReturnType<typeof setTimeout>>();
 function tickQualifierAutoStart(now: number = Date.now()): void {
   pruneFinishedQualifiers(now);
   for (const [qualId, qt] of qualifierTournaments) {
+    // 2026-12-06 — the 1 PM late-entry close for a field already at the package size.
+    closeQualifierLateEntryIfDue(qualId, qt);
     // 2026-10-23 (qualifier lifecycle S4) — an event whose tables are OPEN and
     // held before the first deal (the early rooms): presence is still sampled,
     // online pending registrants are seated, and at its start second the deal
@@ -16255,10 +16311,13 @@ io.on('connection', (socket: Socket) => {
         return;
       }
     } catch (_) { /* fail open: a broken check never blocks an entry */ }
-    // 2026-10-24 (owner 2026-10-23: "Fix both") — late entry and re-entry ALSO close at the
-    // seat bubble (TournamentManager records it inside the elimination that reached it; it
-    // never reopens). Read through TournamentManager (no module helper) at every step below:
-    // before any credit is touched, and again after each await that follows a consume.
+    // 2026-10-24 — late entry and re-entry ALSO close early (owner 2026-12-06: "Late entry
+    // shouldn't close until atleast 1pm and after that when it reach 10 players" — not before
+    // 1:00 PM, then at seatsForTop left; it never reopens). Read through TournamentManager (no
+    // module helper) at every step below: before any credit is touched, and again after each
+    // await that follows a consume. The read APPLIES a close that is due now (1:00 PM passed
+    // with the field already at 10 or fewer), so a tap at 1:00:05 is refused before the 30 s
+    // tick has run, and before any credit is consumed.
     const closedAtBubble = () => (qt.tournamentId ? (tournamentManager.lateEntryClosedAtBubble?.(qt.tournamentId) ?? null) : null);
     const refuseClosedAtBubble = (rec: { at: number }) => refuseQualifier('registration_closed', QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT, {
       reason: 'seat_bubble', lateRegClosedAt: new Date(rec.at).toISOString(),
@@ -32322,8 +32381,12 @@ function serviceShortTournamentTables(): void {
  * ENGAGES (handForHandBubble → qualifierSchedule.handForHandApplies) only when
  * ALL hold: the switch is on and the event did not trip its watchdog; the
  * tournament runs and is a qualifier (qualifierOfTournament); its late
- * registration has CLOSED (now > lateRegUntil: no late entry / re-entry can
- * shift a place any more); two or more tables are in play; alive ===
+ * registration is SETTLED (now > lateRegUntil, or closed early, or — owner
+ * 2026-12-06 — the early close is ARMED after 1:00 PM: the bust from 11 to 10
+ * closes late entry in that same elimination; a late entry / re-entry that lifts
+ * the field to 12 meanwhile ends hand-for-hand at the next settle, 'not_bubble',
+ * and a round bust who re-entered before the settle is never told);
+ * two or more tables are in play; alive ===
  * seatsForTop + 1 (the seat package's last paid place + 1 — Sunday: 11) and
  * more than one table's worth (> 9: Rule 1 merges a smaller field). Evaluated
  * lazily at a table's hand boundary (the gate). Hands already running then
@@ -32456,6 +32519,8 @@ const handForHandStats = {
   errors: 0, switchChanges: 0,
   // Review fix-up — rounds the watchdog gave more time (still progressing), and the drains.
   watchdogExtensions: 0, drainsOpened: 0,
+  // 2026-12-06 — round busts who re-entered before the settle (late entry open after 1:00 PM): never told.
+  bustsReentered: 0,
   drainsClosed: { settled: 0, cap: 0, tournament_over: 0, replaced: 0 } as Record<HandForHandDrainClose, number>,
 };
 /** Events whose service is queued (setImmediate, one per event). */
@@ -32491,6 +32556,7 @@ function handForHandTablesInPlay(tournamentId: string): string[] {
 /** What the bubble test reads, or null (not a qualifier). A registry row with no scheduledAt gives NaN: never engages. */
 function handForHandInputs(tournamentId: string): {
   qualifierId: string; now: number; lateRegUntil: number; alive: number; seatsForTop: number; tablesInPlay: number; lateRegClosed: boolean;
+  lateRegCloseArmed: boolean;
 } | null {
   const q = qualifierOfTournament(tournamentId);
   if (!q) return null;
@@ -32502,9 +32568,15 @@ function handForHandInputs(tournamentId: string): {
     alive: tournamentManager.getAliveCount(tournamentId),
     seatsForTop: seatsForTopWith(q.qt.qualifierType, q.qt.seatPackage ?? null),
     tablesInPlay: handForHandTablesInPlay(tournamentId).length,
-    // 2026-10-24 (owner 2026-10-23: "Fix both") — late entry closed at the seat bubble
-    // (inside the 2:00 PM window): "late registration closed" for the gate too.
+    // 2026-10-24 (owner 2026-10-23: "Fix both") — late entry closed early (inside the
+    // 2:00 PM window): "late registration closed" for the gate too.
     lateRegClosed: !!tournamentManager.lateEntryClosedAtBubble?.(tournamentId),
+    // 2026-12-06 (owner: "Late entry shouldn't close until atleast 1pm and after that when it
+    // reach 10 players") — the early close is ARMED (1:00 PM passed): the bust from 11 to 10
+    // closes late entry inside that elimination, so the bubble's place is final although late
+    // entry is still open at 11 ("settled" for the gate; a late entry back to 12 ends it,
+    // 'not_bubble', and it re-engages at the next 11).
+    lateRegCloseArmed: !!tournamentManager.lateEntryCloseArmed?.(tournamentId),
   };
 }
 
@@ -32553,6 +32625,7 @@ function engageHandForHand(tournamentId: string, inputs: NonNullable<ReturnType<
     event: 'qualifier_hand_for_hand_engaged', tournamentId, qualifierId: inputs.qualifierId, alive: inputs.alive,
     seatsForTop: inputs.seatsForTop, tables: inputs.tablesInPlay, lateRegUntil: new Date(inputs.lateRegUntil).toISOString(),
     watchdogMs: handForHandWatchdogMsNow(), lateRegClosedAtBubble: inputs.lateRegClosed,
+    lateRegCloseArmed: inputs.lateRegCloseArmed,   // 2026-12-06 — engaged with late entry still open (after 1:00 PM)
   })}`);
   tellHandForHandRooms(tournamentId, qualifierHandForHandOnText(inputs.alive, inputs.seatsForTop), true);
   return st;
@@ -32891,9 +32964,24 @@ function tellHandForHandBust(tournamentId: string, b: HandForHandBust): void {
 function placeAndTellHandForHandBusts(st: HandForHandState): void {
   const r = st.round;
   if (!r || r.busts.length === 0) return;
-  const busts = r.busts.splice(0, r.busts.length);
+  const recorded = r.busts.splice(0, r.busts.length);
   const tournamentId = st.tournamentId;
   const t = tournamentManager.getTournament(tournamentId);
+  // 2026-12-06 — hand-for-hand can now run while late entry is still open (after 1:00 PM,
+  // at 11 left): a round bust may RE-ENTER before the settle (late entry is open again once a
+  // late entry lifted the field to 12). He is alive again: never told he is out, never
+  // re-placed. If he busted again in the same round, only his LATEST bust counts.
+  const seenBust = new Set<string>();
+  const busts: HandForHandBust[] = [];
+  for (let i = recorded.length - 1; i >= 0; i--) {
+    const b = recorded[i];
+    if (seenBust.has(b.playerId)) continue;
+    seenBust.add(b.playerId);
+    const tpNow = t?.players.find((p) => p.playerId === b.playerId);
+    if (t && tpNow && !tpNow.eliminated) { handForHandStats.bustsReentered++; continue; }
+    busts.unshift(b);
+  }
+  if (busts.length === 0) return;
   const running = !!t && t.status === 'running';
   const placeOf = (pid: string): number => t?.players.find((p) => p.playerId === pid)?.finishPosition ?? 0;
   const from = new Map(busts.map((b) => [b.playerId, placeOf(b.playerId)]));
@@ -33197,6 +33285,7 @@ function handForHandHealth(): Record<string, unknown> {
     drainsClosed: { ...handForHandStats.drainsClosed },
     errors: handForHandStats.errors,
     switchChanges: handForHandStats.switchChanges,
+    bustsReentered: handForHandStats.bustsReentered,   // 2026-12-06 — a round bust re-entered before the settle (never told)
   };
 }
 // ===== end hand-for-hand =====

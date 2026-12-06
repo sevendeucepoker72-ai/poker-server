@@ -5627,6 +5627,9 @@ hx.short = tournamentShortTableHolds;
         app: { post: (p: string, fn: (req: any, res: any) => void) => { routes.set(p, fn); } }, createHash, timingSafeEqual,
         qualifierLateEntries: { reentrySeatedOnBustedSeat: 0 }, QUALIFIER_BASE_STACK: 5000,
         qualifierWindows: QS.qualifierWindows, seatsForTopWith: QS.seatsForTopWith, qualifierTestTimeScale: QS.qualifierTestTimeScale,
+        // 2026-12-06 (owner: "Late entry shouldn't close until atleast 1pm and after that when it reach
+        // 10 players") — the early close's rule the per-event resolver answers (H18-H22).
+        qualifierLateRegCloseRule: QS.qualifierLateRegCloseRule,
         handForHandApplies: QS.handForHandApplies, qualifierHandForHandOnAtBoot: QS.qualifierHandForHandOnAtBoot,
         qualifierHandForHandWatchdogMs: QS.qualifierHandForHandWatchdogMs, qualifierHandForHandOnText: QS.qualifierHandForHandOnText,
         qualifierHandForHandHardCapMs: QS.qualifierHandForHandHardCapMs, QUALIFIER_HAND_FOR_HAND_STALL_MS: QS.QUALIFIER_HAND_FOR_HAND_STALL_MS,
@@ -6356,23 +6359,47 @@ hx.short = tournamentShortTableHolds;
     expect(x.hx.outcome(x.w.authSessions.get('S-b0'), x.w.tid)).toEqual({ kind: 'eliminated', position: 11 });
   });
 
-  // 2026-10-24 (owner 2026-10-23: "Fix both") — late entry also closes AT THE SEAT BUBBLE, so
-  // hand-for-hand engages at once when the bubble is reached inside the 2:00 PM window.
-  it('H18 — INSIDE the late window (an hour after the start), 12 alive: the REAL bust check takes one player out (12 → 11), which closes late entry; both tables then hold for hand-for-hand at once (9c37499: TA dealt on — the gate waited for 2:00 PM)', async () => {
-    const x = hfh({ scheduledAt: Date.now() - 1 * HOUR, earlier: { TA: [7] } });   // TA 7 alive + TB 5 = 12, 13 entrants
+  // 2026-12-06 (owner: "Late entry shouldn't close until atleast 1pm and after that when it reach 10
+  // players") — late entry closes at 10 left, never before 1:00 PM. From 1:00 PM the close is ARMED
+  // (the bust from 11 to 10 closes it inside that very elimination), which hand-for-hand reads as
+  // "late registration settled": it engages at 11 while late entry is still OPEN. A late entry /
+  // re-entry that lifts the field back to 12 ends it at the next settle ('not_bubble'); a round bust
+  // who re-entered before the settle is never told. Before 1:00 PM it never engages inside the window.
+  // (2026-10-24 "Fix both": late entry closed at 11 at any time; H18 / H19 encoded that.)
+  /** The scheduled start that makes now 1:10 PM (an 11:00 AM start + 2 h 10 min). */
+  const ONE_TEN_PM = () => Date.now() - 2 * HOUR - 10 * 60_000;
+  const LATE_SEAT = () => fnSrc('function seatQualifierLateEntrant(');
+  /** Engaged at 11 after a0's bust at TA (12 → 11), round 1 dealt on both tables (hands [2, 2]). */
+  async function engagedAt11WithLateEntryOpen(x: H): Promise<void> {
     (x.w.tm as any).lateEntryBubbleOf = x.hx.bubbleOf;                       // index.ts assigns it at boot
+    expect(x.w.tm.getAliveCount(x.w.tid)).toBe(12);
+    expect(x.t('TA').startNewHand()).toBe(true);
+    expect(x.t('TB').startNewHand()).toBe(true);                             // TB mid-hand
+    await endHand(x, 'TA', ['a0']);                                          // the bust check: 12 → 11
+    expect(x.w.tm.getAliveCount(x.w.tid)).toBe(11);
+    x.w.m.autoStartNextHand('TA');
+    expect(x.t('TA').handNumber).toBe(1);                                    // HELD
+    await endHand(x, 'TB');
+    x.w.m.autoStartNextHand('TB');
+    await flush();
+    expect(runScheduled(x)).toEqual(['TA', 'TB']);                           // round 1: both together
+    expect([x.t('TA').handNumber, x.t('TB').handNumber]).toEqual([2, 2]);
+  }
+
+  it('H18 — AFTER 1:00 PM (1:10 PM), 12 alive: the REAL bust check takes one player out (12 → 11): late entry stays OPEN (the close is armed) and both tables hold for hand-for-hand at once; the round\'s bust (11 → 10) closes late entry inside that elimination; released bubble_burst', async () => {
+    const x = hfh({ scheduledAt: ONE_TEN_PM(), earlier: { TA: [7] } });   // TA 7 alive + TB 5 = 12, 13 entrants
+    (x.w.tm as any).lateEntryBubbleOf = x.hx.bubbleOf;
     const TA = x.t('TA');
     const TB = x.t('TB');
-    expect(x.w.tm.getAliveCount(x.w.tid)).toBe(12);
     expect(TA.startNewHand()).toBe(true);
-    expect(TB.startNewHand()).toBe(true);                                    // TB mid-hand
-    await endHand(x, 'TA', ['a0']);                                          // the bust check: 12 → 11, the seat bubble
-    expect(x.w.tm.getAliveCount(x.w.tid)).toBe(11);
-    expect((x.w.tm as any).lateEntryClosedAtBubble?.(x.w.tid)).toMatchObject({ alive: 11, closeAtAlive: 11, playerId: 'a0' });
+    expect(TB.startNewHand()).toBe(true);
+    await endHand(x, 'TA', ['a0']);                                          // 12 → 11
+    expect(x.w.tm.lateEntryClosedAtBubble(x.w.tid)).toBeNull();             // open at 11 (251b827: closed here, at any hour)
+    expect(x.w.tm.lateEntryCloseArmed(x.w.tid)).toBe(true);
     x.w.m.autoStartNextHand('TA');
     expect(TA.handNumber).toBe(1);                                           // HELD: hand-for-hand engaged before 2:00 PM
     expect(x.lines('qualifier_hand_for_hand_engaged')).toEqual([expect.objectContaining({
-      tournamentId: x.w.tid, alive: 11, seatsForTop: 10, tables: 2, lateRegClosedAtBubble: true,
+      tournamentId: x.w.tid, alive: 11, seatsForTop: 10, tables: 2, lateRegClosedAtBubble: false, lateRegCloseArmed: true,
     })]);
     await endHand(x, 'TB');
     x.w.m.autoStartNextHand('TB');
@@ -6380,21 +6407,185 @@ hx.short = tournamentShortTableHolds;
     await flush();
     expect(runScheduled(x)).toEqual(['TA', 'TB']);                           // round 1: both together
     expect([TA.handNumber, TB.handNumber]).toEqual([2, 2]);
-    expect(x.hx.stats).toMatchObject({ errors: 0 });
+    await endHand(x, 'TA', ['a1']);                                          // the round's bust: 11 → 10
+    expect(x.w.tm.lateEntryClosedAtBubble(x.w.tid)).toMatchObject({ alive: 10, closeAtAlive: 10, playerId: 'a1', trigger: 'elimination' });
+    x.w.m.autoStartNextHand('TA');
+    await endHand(x, 'TB');
+    x.w.m.autoStartNextHand('TB');
+    await flush();
+    expect(x.tp('a1').finishPosition).toBe(11);
+    expect(x.lines('qualifier_hand_for_hand_ended')).toEqual([expect.objectContaining({ reason: 'bubble_burst', alive: 10 })]);
+    expect(x.hx.stats).toMatchObject({ errors: 0, bustsReentered: 0 });
   });
 
-  it('H19 — two busts in ONE hand inside the window (12 → 10): late entry closes (it passed through 11) but hand-for-hand never engages (the bubble burst in the same hand)', async () => {
+  it('H18b — BEFORE 1:00 PM (an hour after the start), the same 12 → 11 bust: late entry stays open, the close is NOT armed, hand-for-hand does NOT engage (TA deals on)', async () => {
     const x = hfh({ scheduledAt: Date.now() - 1 * HOUR, earlier: { TA: [7] } });
+    (x.w.tm as any).lateEntryBubbleOf = x.hx.bubbleOf;
+    const TA = x.t('TA');
+    expect(TA.startNewHand()).toBe(true);
+    expect(x.t('TB').startNewHand()).toBe(true);
+    await endHand(x, 'TA', ['a0']);
+    expect(x.w.tm.getAliveCount(x.w.tid)).toBe(11);
+    expect(x.w.tm.lateEntryClosedAtBubble(x.w.tid)).toBeNull();
+    expect(x.w.tm.lateEntryCloseArmed(x.w.tid)).toBe(false);
+    x.w.m.autoStartNextHand('TA');
+    expect(TA.handNumber).toBe(2);                                           // deals on
+    expect(x.lines('qualifier_hand_for_hand_engaged')).toEqual([]);
+  });
+
+  it('H19 — two busts in ONE hand after 1:00 PM (12 → 10): the second elimination closes late entry (alive 10) and hand-for-hand never engages (the bubble burst in the same hand)', async () => {
+    const x = hfh({ scheduledAt: ONE_TEN_PM(), earlier: { TA: [7] } });
     (x.w.tm as any).lateEntryBubbleOf = x.hx.bubbleOf;
     const TA = x.t('TA');
     expect(TA.startNewHand()).toBe(true);
     expect(x.t('TB').startNewHand()).toBe(true);
     await endHand(x, 'TA', ['a0', 'a1']);
     expect(x.w.tm.getAliveCount(x.w.tid)).toBe(10);
-    expect((x.w.tm as any).lateEntryClosedAtBubble?.(x.w.tid)).toMatchObject({ alive: 11, closeAtAlive: 11 });
+    expect(x.w.tm.lateEntryClosedAtBubble(x.w.tid)).toMatchObject({ alive: 10, closeAtAlive: 10, trigger: 'elimination' });
     x.w.m.autoStartNextHand('TA');
     expect(TA.handNumber).toBe(2);                                           // deals on: 10 alive is past the bubble
     expect(x.lines('qualifier_hand_for_hand_engaged')).toEqual([]);
+  });
+
+  it('H20 — engaged at 11 after 1:00 PM, late entry open: a LATE ENTRY seated at the HELD table (the REAL seatQualifierLateEntrant) lifts the field to 12; the round settles (not_bubble), both tables are dealt and he is dealt in; the next bust (12 → 11) re-engages', async () => {
+    const x = hfh({
+      scheduledAt: ONE_TEN_PM(), earlier: { TA: [7] },
+      helpersOver: (h) => `${h}\n${LATE_SEAT()}\nhx.seatLate = seatQualifierLateEntrant;\n`,
+    });
+    await engagedAt11WithLateEntryOpen(x);
+    const TA = x.t('TA');
+    const TB = x.t('TB');
+    await endHand(x, 'TB');                                                  // TB finished its round hand: HELD
+    x.w.m.autoStartNextHand('TB');
+    expect(TB.handNumber).toBe(2);
+    expect(x.w.tm.lateEntryClosedAtBubble(x.w.tid)).toBeNull();             // late entry is open at 11
+    const sock = x.w.mkSocket('S-late');
+    const seat = x.hx.seatLate(sock, x.qualifierTournaments.get('Q-weekly'), { playerId: 'late-1', playerName: 'late-1', masterPlayerId: 'm-late-1' });
+    expect(seat).toEqual({ tableId: 'TB', seatIndex: 5 });                   // the fewest-alive table: the held one
+    expect(x.w.tm.getAliveCount(x.w.tid)).toBe(12);
+    runScheduled(x);                                                         // the seat's deal kick: still held (TA is in its round hand)
+    expect(TB.handNumber).toBe(2);
+    expect(x.lines('qualifier_hand_for_hand_ended')).toEqual([]);
+    await endHand(x, 'TA');                                                  // TA's round hand ends: the settle
+    x.w.m.autoStartNextHand('TA');
+    await flush();
+    expect(x.lines('qualifier_hand_for_hand_ended')).toEqual([expect.objectContaining({ reason: 'not_bubble', alive: 12, rounds: 1 })]);
+    expect(x.hx.health()).toMatchObject({ engaged: [], released: expect.objectContaining({ not_bubble: 1 }) });
+    expect(runScheduled(x).sort()).toEqual(['TA', 'TB']);
+    expect([TA.handNumber, TB.handNumber]).toEqual([3, 3]);
+    expect(TB.seats[5]).toMatchObject({ state: 'occupied', playerId: 'late-1' });
+    expect(TB.seats[5].holeCards).toHaveLength(2);                            // dealt in
+    // The next bust (12 → 11): engaged again at the next boundary (the close still armed, still open).
+    await endHand(x, 'TA', ['a2']);
+    expect(x.w.tm.lateEntryClosedAtBubble(x.w.tid)).toBeNull();
+    x.w.m.autoStartNextHand('TA');
+    expect(TA.handNumber).toBe(3);                                           // HELD
+    expect(x.lines('qualifier_hand_for_hand_engaged')).toHaveLength(2);
+    expect(x.hx.stats).toMatchObject({ errors: 0 });
+  });
+
+  it('H21 — the same on an OVERFLOW table (no placeable seat anywhere — forced with maxOccupiableSeats; structurally unreachable at 11 on 9-seat tables): the late entrant gets a new table whose first deal waits and never blocks the round; the round settles (not_bubble, 12); then the existing overflow rules (the feed; Rule 1 breaks it back once room appears) take over and he is dealt in', async () => {
+    const box: { w?: any } = {};
+    const tableManager = {
+      getTable: (id: string) => box.w?.tables.get(id),
+      removeTable: (id: string) => box.w?.tables.delete(id),
+      createQuickTable: (name: string, _seats: number, sb: number, bb: number, buyIn: number) => {
+        box.w.tables.set('TC', new PokerTable({ tableId: 'TC', tableName: name, smallBlind: sb, bigBlind: bb, minBuyIn: buyIn, maxBuyIn: buyIn * 10, maxPlayers: 9 } as any));
+        return 'TC';
+      },
+    };
+    const OVERFLOW = ['function seatQualifierLateEntrant(', 'function openQualifierOverflowTable(', 'function seatQualifierLateEntrantOnOverflowTable(', 'function nextQualifierTableNumber(']
+      .map((sig) => fnSrc(sig)).join('\n');
+    const x = hfh({
+      scheduledAt: ONE_TEN_PM(), layout: { TA: field('a', 6, 5000, 100), TB: field('b', 5, 5000, 200) },
+      helpersOver: (h) => `${h}\n${OVERFLOW}\nhx.seatLate = seatQualifierLateEntrant; hx.seatLateOverflow = seatQualifierLateEntrantOnOverflowTable;\n`,
+      scope: { tableManager, qualifierEventConfig: QS.qualifierEventConfig, fastModeTables: new Map(), qualifierOverflowCapLabel: QS.qualifierOverflowCapLabel },
+    });
+    box.w = x.w;
+    (x.w.tm as any).lateEntryBubbleOf = x.hx.bubbleOf;
+    x.t('TA').maxOccupiableSeats = 6;                                        // every seat of both tables alive: none placeable
+    x.t('TB').maxOccupiableSeats = 5;
+    await toRound1(x);                                                       // 11 alive after 1:00 PM: engaged (armed), round 1 dealt
+    expect(x.lines('qualifier_hand_for_hand_engaged')).toEqual([expect.objectContaining({ alive: 11, lateRegClosedAtBubble: false, lateRegCloseArmed: true })]);
+    await endHand(x, 'TB');                                                  // TB finished its round hand: HELD
+    x.w.m.autoStartNextHand('TB');
+    const sock = x.w.mkSocket('S-late');
+    const qt = x.qualifierTournaments.get('Q-weekly');
+    const reg = { playerId: 'late-1', playerName: 'late-1', masterPlayerId: 'm-late-1' };
+    expect(x.hx.seatLate(sock, qt, reg)).toBeNull();                         // no seat on TA / TB
+    expect(x.hx.seatLateOverflow(sock, qt, reg)).toEqual({ tableId: 'TC', seatIndex: 0 });
+    expect(x.ids()).toEqual(['TA', 'TB', 'TC']);
+    expect(x.w.tm.getAliveCount(x.w.tid)).toBe(12);
+    const TC = x.t('TC');
+    await flush();
+    expect(TC.handNumber).toBe(0);                                           // waits (alone; never mid-round)
+    expect(x.hx.holdReason('TC', x.w.tid, TC)).not.toBeNull();
+    await endHand(x, 'TA');                                                  // TA's round hand ends: the settle WITHOUT TC
+    x.w.m.autoStartNextHand('TA');
+    await flush();
+    expect(x.lines('qualifier_hand_for_hand_ended')).toEqual([expect.objectContaining({ reason: 'not_bubble', alive: 12, rounds: 1 })]);
+    // Normal play (nothing of hand-for-hand left): the existing overflow rules take over — TA's next
+    // boundary FEEDS the overflow table (its big-blind-due player); FIX 1 holds it short at 2.
+    expect(runScheduled(x).sort()).toEqual(['TA', 'TB']);
+    await flush();
+    expect(x.lines('qualifier_overflow_fed')).toEqual([expect.objectContaining({ fromTableId: 'TA', toTableId: 'TC' })]);
+    expect(TC.seats[0]).toMatchObject({ state: 'occupied', playerId: 'late-1' });
+    // The artificial seat caps go (real 9-seat tables: room appears), and play goes on — the hand
+    // boundaries and the 5 s sweep's steps (the overflow service, the rebalance: Rule 1 breaks the
+    // short overflow table back into the free seats) — until he is DEALT IN, wherever the existing
+    // overflow / break-back rules seat him.
+    x.t('TA').maxOccupiableSeats = 9;
+    x.t('TB').maxOccupiableSeats = 9;
+    const lateDealt = () => [...x.w.tables.values()].some((t) => t.seats.some((s) => s.state === 'occupied' && !s.eliminated && s.playerId === 'late-1' && s.holeCards.length === 2));
+    for (let i = 0; i < 6 && !lateDealt(); i++) {
+      x.w.m.serviceQualifierOverflowTables();
+      x.w.m.handleTableRebalance(x.w.tid);
+      await flush();
+      for (const id of x.ids()) {
+        const t = x.t(id);
+        if (t.isHandInProgress()) await endHand(x, id);
+        if (t.currentPhase === GamePhase.HandComplete) x.w.m.autoStartNextHand(id);
+        await flush();
+      }
+    }
+    expect(lateDealt()).toBe(true);                                          // dealt in
+    expect(x.w.tm.getAliveCount(x.w.tid)).toBe(12);
+    expect(x.w.seatless()).toEqual([]);
+    expect(x.lines('qualifier_hand_for_hand_engaged')).toHaveLength(1);       // never re-engaged at 12
+    expect(x.hx.stats).toMatchObject({ errors: 0 });
+  });
+
+  it('H22 — a round bust who RE-ENTERS before the settle (late entry open: a late entry had lifted the field to 12 first) is never told he is out and never re-placed (bustsReentered 1); places stay 1..N', async () => {
+    const REENTRY_SEAT = fnSrc('function seatQualifierReentrantOnBustedSeat(');
+    const x = hfh({
+      scheduledAt: ONE_TEN_PM(), earlier: { TA: [7] },
+      helpersOver: (h) => `${h}\n${LATE_SEAT()}\n${REENTRY_SEAT}\nhx.seatLate = seatQualifierLateEntrant; hx.seatReentry = seatQualifierReentrantOnBustedSeat;\n`,
+    });
+    await engagedAt11WithLateEntryOpen(x);
+    await endHand(x, 'TB');                                                  // TB held
+    x.w.m.autoStartNextHand('TB');
+    expect(x.hx.seatLate(x.w.mkSocket('S-late'), x.qualifierTournaments.get('Q-weekly'), { playerId: 'late-1', playerName: 'late-1', masterPlayerId: 'm-late-1' }))
+      .toEqual({ tableId: 'TB', seatIndex: 5 });                             // 12
+    await endHand(x, 'TA', ['a1']);                                          // TA's round hand: a1 out, 12 → 11 (no close: 11 > 10)
+    expect(x.tp('a1').eliminated).toBe(true);
+    expect(x.w.tm.lateEntryClosedAtBubble(x.w.tid)).toBeNull();
+    expect(x.hx.pending(x.w.tid, 'a1')).toBe(true);
+    // a1 RE-ENTERS before the settle (late entry is open): his own busted seat.
+    const sA1 = x.w.live.get('S-a1');
+    const tour = x.w.tm.getTournament(x.w.tid)!;
+    expect(x.hx.seatReentry(sA1, x.qualifierTournaments.get('Q-weekly'), tour, { playerId: 'a1', playerName: 'a1', masterPlayerId: 'm-a1' }, 5000))
+      .toEqual({ tableId: 'TA', seatIndex: 1 });
+    expect(x.tp('a1')).toMatchObject({ eliminated: false, finishPosition: 0 });
+    x.w.m.autoStartNextHand('TA');                                           // TA's boundary: the settle
+    await flush();
+    expect(notices(sA1)).toEqual([]);                                        // never told he is out
+    expect(roomBusts(x, 'a1')).toEqual([]);
+    expect(x.lines('qualifier_hand_for_hand_busts_placed')).toEqual([]);
+    expect(x.hx.stats).toMatchObject({ bustsReentered: 1, errors: 0 });
+    expect(x.hx.health()).toMatchObject({ bustsReentered: 1 });
+    expect(x.lines('qualifier_hand_for_hand_ended')).toEqual([expect.objectContaining({ reason: 'not_bubble', alive: 12 })]);
+    expect(x.tp('a1')).toMatchObject({ eliminated: false });
+    expect(playOut(x, 'a2')).toEqual(permutation(14));                       // 13 entrants + the late entrant
   });
 
   // FIX 1 (owner 2026-11-25: "a tournament table must never deal with fewer than 4 players" while 2+
