@@ -12,6 +12,8 @@
  * 10/20 blinds on a 50,000 stack (never-ending) while the lobby advertised 15
  * levels of 20 minutes.
  */
+// 2026-12-06 — the late-entry switch's toast names the Denver wall clock (denverClockText).
+import { denverParts } from '../economy/denverTime';
 
 export interface MasterScheduleEntry {
   id: string;
@@ -683,6 +685,63 @@ export const QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT = 'Late entry and re-entry ar
 /** What every table room of the event is told at the close (the existing 'serverAnnouncement' toast, kind 'late_reg_closed'). */
 export function qualifierLateRegClosedText(alive: number, seatsForTop: number): string {
   return `Late entry and re-entry are now closed: ${alive} players are left and the top ${seatsForTop} win seats.`;
+}
+
+/**
+ * 2026-12-06 (owner, Sun ~11:40 AM MT, verbatim: "Also need a switch to open registration
+ * without restarting the server") — the tournament director's LATE-ENTRY SWITCH (index.ts
+ * GET / POST /api/qualifiers/late-reg, X-Internal-Token; the master's site-admin route
+ * /admin/qualifiers/late-reg proxies it). Three modes, per running qualifier, in memory:
+ *  - 'open': late entry AND re-entry open NOW, whatever closed them (the early close at the
+ *    seat-winning places, an earlier director close, or the clock when a later `until` is
+ *    given); while held open the automatic early close never fires and hand-for-hand never
+ *    runs. Open until `until` when given, else the normal close (lateRegUntil, 2:00 PM MT).
+ *    `until` may be at most QUALIFIER_LATE_REG_SWITCH_MAX_MS after the start (5:00 PM MT for
+ *    an 11:00 AM start): it becomes the ONE effective late-window end every gate reads.
+ *  - 'closed': closed NOW (reason 'director') until 'open' or 'auto'.
+ *  - 'auto': the switch cleared (any extension too) and the normal rules applied at once.
+ * Owner-correctable here.
+ */
+export const QUALIFIER_LATE_REG_SWITCH_MAX_MS = 6 * 60 * 60 * 1000;
+
+/** The Denver wall clock of `ms` as "2:00 PM" — plain ASCII (Intl's en-US time can carry a narrow no-break space). */
+export function denverClockText(ms: number): string {
+  const p = denverParts(ms);
+  const h12 = p.hh % 12 === 0 ? 12 : p.hh % 12;
+  return `${h12}:${String(p.mm).padStart(2, '0')} ${p.hh < 12 ? 'AM' : 'PM'}`;
+}
+
+/** Every table room of the event, when the director's switch REOPENS late entry ('serverAnnouncement' kind 'late_reg_reopened'); `untilMs` = the effective end. */
+export function qualifierLateRegReopenedText(untilMs: number): string {
+  return `Late entry and re-entry are open again until ${denverClockText(untilMs)} MT.`;
+}
+/** Every table room of the event, when the director's switch CLOSES late entry (the existing kind 'late_reg_closed'). */
+export const QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT = 'Late entry and re-entry are now closed by the tournament director.';
+/** A late entry / re-entry refused while the director holds it closed (registration_closed, reason 'director') — the .online card's own sentence. */
+export const QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT = 'Late entry and re-entry were closed by the tournament director.';
+
+/** An ISO-8601 date-time WITH a time zone ('Z' or +hh:mm): a director's `until` never depends on a machine's local zone. */
+const LATE_REG_UNTIL_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
+/**
+ * The switch's `until` (POST /api/qualifiers/late-reg): absent (undefined / null / '') →
+ * {ok: true, until: null}; an ISO date-time with a zone → {ok: true, until: ms}; anything
+ * else → {ok: false}. Range checks (later than now, at most 6 h after the start) are the
+ * caller's. Pure.
+ */
+export function parseQualifierLateRegUntil(raw: unknown): { ok: true; until: number | null } | { ok: false } {
+  if (raw === undefined || raw === null || raw === '') return { ok: true, until: null };
+  if (typeof raw !== 'string') return { ok: false };
+  const s = raw.trim();
+  if (!LATE_REG_UNTIL_ISO.test(s)) return { ok: false };
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? { ok: true, until: ms } : { ok: false };
+}
+
+/** Who used the switch (logs / audit / the status's override.by): printable ASCII only, trimmed, at most 80 characters; null when nothing is left. Pure. */
+export function cleanQualifierLateRegBy(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const s = raw.replace(/[^\x20-\x7E]/g, '').trim().slice(0, 80).trim();
+  return s ? s : null;
 }
 
 /**

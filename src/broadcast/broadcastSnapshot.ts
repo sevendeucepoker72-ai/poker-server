@@ -64,7 +64,14 @@ export interface BroadcastWorld extends EventWorld {
   handForHandOf(tournamentId: string): HandForHandView | null;
   /** TournamentManager.payoutTableOf for that tournament, or null. */
   payoutTableOf(tournamentId: string): { field: number; projected: boolean; payouts: Array<{ place: number; amount: number }> } | null;
-  lateEntryClosedAtBubble(tournamentId: string): { at: number } | null;
+  /** The early close (2026-12-06: `trigger` 'director' = the director's late-entry switch closed it), or null. */
+  lateEntryClosedAtBubble(tournamentId: string): { at: number; trigger?: string } | null;
+  /**
+   * 2026-12-06 (owner: "Also need a switch to open registration without restarting the server") —
+   * the late window's END the director's switch set (ms), or null = the event's normal end.
+   * Optional: a world without it reads the normal end, as before.
+   */
+  lateEntryOpenUntil?(tournamentId: string): number | null;
   /** The opt-out cache: true / false, or undefined = unknown (shown as 'Player'). */
   optOut(ids: OptOutIds): boolean | undefined;
 }
@@ -247,13 +254,22 @@ export function buildProgramData(input: {
   let lateReg: ProgramEvent['lateReg'] = { open: null, until: null, closedReason: null };
   if (qt && Number.isFinite(scheduledAtRaw)) {
     const w = qualifierWindows(scheduledAtRaw, qt.qualifierType);
-    let bubbleClose: { at: number } | null = null;
+    let bubbleClose: { at: number; trigger?: string } | null = null;
     if (t && tid) { try { bubbleClose = world.lateEntryClosedAtBubble(tid); } catch { bubbleClose = null; } }
+    // 2026-12-06 — the director's late-entry switch may move the window's end (null = the normal end).
+    let untilOverride: number | null = null;
+    if (t && tid) {
+      try {
+        const u = world.lateEntryOpenUntil?.(tid);
+        untilOverride = typeof u === 'number' && Number.isFinite(u) ? u : null;
+      } catch { untilOverride = null; }
+    }
+    const lateUntil = untilOverride ?? w.lateRegUntil;
     const playing = status === 'running' || status === 'tables_open';
     lateReg = {
-      open: playing ? (now <= w.lateRegUntil && !bubbleClose) : null,
-      until: w.lateRegUntil,
-      closedReason: bubbleClose ? 'seat_bubble' : (playing && now > w.lateRegUntil ? 'time' : null),
+      open: playing ? (now <= lateUntil && !bubbleClose) : null,
+      until: lateUntil,
+      closedReason: bubbleClose ? (bubbleClose.trigger === 'director' ? 'director' : 'seat_bubble') : (playing && now > lateUntil ? 'time' : null),
     };
   }
 

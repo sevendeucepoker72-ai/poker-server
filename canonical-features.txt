@@ -2066,6 +2066,30 @@ bustsReentered
 the field is down to the seat-winning places
 qualifier_players_left_push_failed
 playersLeftPushes
+# 2026-12-06 (owner, Sun ~11:40 AM MT: "Also need a switch to open registration without
+# restarting the server") - the tournament director's LATE-ENTRY SWITCH (contract part A):
+# GET / POST /api/qualifiers/late-reg (X-Internal-Token, fails closed 403; the master's
+# site-admin /admin/qualifiers/late-reg proxies it). 'open' reopens late entry + re-entry and
+# suppresses every automatic close (optional until = the ONE effective late-window end, at most
+# start + 6 h; hand-for-hand ended, reason late_reg_open); 'closed' = closed by the director
+# (reason director, refused before any credit); 'auto' = the rules again at once. Log
+# qualifier_late_reg_switch, durable audit QUALIFIER_LATE_REG_SWITCH, health
+# r2Play.qualifiers.lateRegSwitch; toasts late_reg_reopened / late_reg_closed; lobby item and
+# every lobby push carry lateRegOverride; status field finishedInSeatPlaces; a close notice
+# queued before a reopen is skipped. Hard rule 52 (AGENT.md).
+/api/qualifiers/late-reg
+qualifier_late_reg_switch
+QUALIFIER_LATE_REG_SWITCH
+late_reg_reopened
+lateRegOverride
+finishedInSeatPlaces
+lateRegSwitch
+late_reg_open
+lateEntryOpenUntil
+Late entry and re-entry are now closed by the tournament director.
+Late entry and re-entry were closed by the tournament director.
+Late entry and re-entry are open again until
+qualifier_late_reg_closed_notice_skipped
 # 2026-10-24 (owner 2026-10-23: "Fix both") - a RUNNING qualifier's fairness seeds are held
 # until it ends: /api/fairness serves the hash with seed:null + seedHeld:true (deckCommitment
 # carries seedHeld:true); every seed verifies once the qualifier ends. Lobby flag seedsHeldUntilEnd.

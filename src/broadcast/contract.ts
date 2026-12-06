@@ -235,7 +235,8 @@ export interface ProgramEvent {
     bubblePlace: number | null;
     onBubble: boolean;
   };
-  lateReg: { open: boolean | null; until: number | null; closedReason: 'seat_bubble' | 'time' | null };
+  // 2026-12-06 — closedReason + 'director' (the director's late-entry switch closed it); `until` = the effective end.
+  lateReg: { open: boolean | null; until: number | null; closedReason: 'seat_bubble' | 'time' | 'director' | null };
 }
 
 export interface ProgramState {

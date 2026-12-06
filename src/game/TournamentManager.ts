@@ -246,10 +246,19 @@ export interface Tournament {
    * then at seatsForTop players left (see lateEntryBubbleOf). Set by eliminatePlayer in
    * the same synchronous call that lowered the alive count, or — a field already that
    * small at 1:00 PM — by closeLateEntryIfDue (the 1:00 PM tick, any read of
-   * lateEntryClosedAtBubble, the top of addLateEntrant / reinstateForReentry). Never
-   * cleared (once closed, it never reopens for this event).
+   * lateEntryClosedAtBubble, the top of addLateEntrant / reinstateForReentry). The
+   * automatic rules never clear it; since 2026-12-06 (owner: "Also need a switch to open
+   * registration without restarting the server") ONLY the director's switch does
+   * (setLateEntryOverride 'open' clears any close; 'auto' clears a director close), and
+   * 'closed' sets it with trigger 'director'.
    */
   lateEntryClosed?: LateEntryClosedAtBubble | null;
+  /**
+   * 2026-12-06 — the tournament director's LATE-ENTRY SWITCH in force (null / absent =
+   * 'auto': the normal rules). See setLateEntryOverride. In memory only (a restart
+   * cancels a running qualifier anyway).
+   */
+  lateEntryOverride?: LateEntryOverride | null;
   /**
    * 2026-10-24 review fix-up — the largest field that PLAYED: the alive count just
    * before each elimination after the first deal (an elimination during the
@@ -291,13 +300,30 @@ export interface Tournament {
  * (`playerId`) late entry closed early. 2026-12-06: `playerId` is null and
  * `trigger` 'not_before' when no elimination closed it (a field already at or
  * below closeAtAlive when the not-before time, 1:00 PM, came).
+ * 2026-12-06 (owner: "Also need a switch to open registration without restarting the
+ * server") — trigger 'director': the director's switch closed it ('closed'; playerId null,
+ * closeAtAlive = the rule's count or 0 without one). index.ts names it lateRegClosedReason
+ * 'director' (the other triggers stay 'seat_bubble').
  */
 export interface LateEntryClosedAtBubble {
   at: number;
   alive: number;
   closeAtAlive: number;
   playerId: string | null;
-  trigger: 'elimination' | 'not_before';
+  trigger: 'elimination' | 'not_before' | 'director';
+}
+
+/**
+ * 2026-12-06 — the director's late-entry switch in force (setLateEntryOverride): 'open'
+ * (held open; `until` = the late window's new END in ms, null = the normal close) or
+ * 'closed' (closed, trigger 'director'). `at` = when it was set (ms), `by` = who
+ * (cleaned free text, logs / audit only; null = not given).
+ */
+export interface LateEntryOverride {
+  mode: 'open' | 'closed';
+  at: number;
+  by: string | null;
+  until: number | null;
 }
 
 /**
@@ -525,7 +551,9 @@ export class TournamentManager {
    * double bust passes through closeAtAlive on the first of the two. A field that
    * never played above closeAtAlive stays open until openUntil; removeLateEntrant
    * (a no-show release, an undone seat) never counts. Once closed, addLateEntrant /
-   * reinstateForReentry refuse (no push, no place shift) for the rest of the event.
+   * reinstateForReentry refuse (no push, no place shift) for the rest of the event —
+   * unless the director's switch reopens it (2026-12-06, setLateEntryOverride 'open':
+   * while held open none of these closes fire; 'auto' applies them again at once).
    * (2026-10-24 "Fix both" closed at seatsForTop + 1 at any time inside the window.)
    */
   lateEntryBubbleOf: ((tournamentId: string) => LateEntryBubble | null) | null = null;
@@ -1074,7 +1102,8 @@ export class TournamentManager {
     const t = this.tournaments.get(tournamentId);
     if (!t || t.status !== 'running') return null;
     // 2026-10-24 — closed early: nobody is added (no push, no place shift). 2026-12-06 —
-    // a close that is DUE now (1:00 PM passed, the field already at seatsForTop or fewer) is applied first.
+    // a close that is DUE now (1:00 PM passed, the field already at seatsForTop or fewer) is applied first;
+    // a DIRECTOR close (the switch's 'closed') refuses the same way; held 'open' nothing closes here.
     if (this.closeLateEntryIfDueOn(tournamentId, t)) { this.lateEntryBubbleStats.lockRefusals++; return null; }
     if (t.players.some((p) => p.playerId === playerId)
         || this.entryOfAccount(tournamentId, { userId: identity.userId, masterUserId: identity.masterUserId ?? null })) return null;
@@ -1676,8 +1705,83 @@ export class TournamentManager {
   lateEntryCloseArmed(tournamentId: string): boolean {
     const t = this.tournaments.get(tournamentId);
     if (!t || t.status !== 'running') return false;
+    // 2026-12-06 — held OPEN by the director: no early close can fire, so nothing is settled
+    // by it (hand-for-hand must not run while places can still shift).
+    if (t.lateEntryOverride?.mode === 'open') return false;
     const rule = this.lateEntryRuleOf(tournamentId);
     return !!rule && Date.now() >= rule.notBefore;
+  }
+
+  /**
+   * 2026-12-06 (owner, Sun ~11:40 AM MT, verbatim: "Also need a switch to open registration
+   * without restarting the server") — the director's switch in force for this tournament
+   * (a copy), or null = 'auto' (the normal rules). Never throws.
+   */
+  lateEntryOverrideOf(tournamentId: string): LateEntryOverride | null {
+    const o = this.tournaments.get(tournamentId)?.lateEntryOverride;
+    return o ? { ...o } : null;
+  }
+
+  /**
+   * 2026-12-06 — the late window's END the director set (ms): only while the switch holds
+   * late entry 'open' with an `until`; else null = the event's normal close (index.ts
+   * qualifierWindows(...).lateRegUntil, 2:00 PM MT). index.ts reads THIS at every late-window
+   * gate (the entry handler's every check, the lobby item, every lobby push, the no-show
+   * notice, hand-for-hand's "closed by the clock", the broadcast program), so the window has
+   * ONE effective end. Never throws.
+   */
+  lateEntryOpenUntil(tournamentId: string): number | null {
+    const o = this.tournaments.get(tournamentId)?.lateEntryOverride;
+    return o && o.mode === 'open' && typeof o.until === 'number' && Number.isFinite(o.until) ? o.until : null;
+  }
+
+  /**
+   * 2026-12-06 — APPLY the director's late-entry switch to a RUNNING tournament (false =
+   * not running: nothing changed). index.ts (POST /api/qualifiers/late-reg) validates the
+   * request, works out what changed and tells the rooms / lobbies; this only moves the state:
+   *  - 'open': any close is cleared (the early close at the seat-winning places, an earlier
+   *    director close; a 2:00 PM clock close is index.ts's — an `until` moves the window's
+   *    end) and the switch is held 'open' with `until` (ms | null = the normal close). While
+   *    held open the automatic early close never fires (the elimination test, the 1:00 PM
+   *    tick, the lazy reads, the top of addLateEntrant / reinstateForReentry) and
+   *    lateEntryCloseArmed answers false. lateEntryPeakAlive keeps being recorded. The same
+   *    'open' again (same `until`) keeps the first record.
+   *  - 'closed': late entry and re-entry CLOSED now (lateEntryClosed, trigger 'director',
+   *    playerId null) — every later late entry / re-entry is refused at the same two locks
+   *    as the early close — until 'open' or 'auto'. Already closed by the director: kept.
+   *  - 'auto': the switch and any extension cleared, a DIRECTOR close cleared (an automatic
+   *    close is kept), then the normal rule applied AT ONCE (closeLateEntryIfDue: a close
+   *    that is due now is recorded through the existing path, its 'lateEntryClosedAtBubble'
+   *    event and notices included).
+   * The switch's own changes emit nothing (index.ts logs, audits and tells). Never throws.
+   */
+  setLateEntryOverride(tournamentId: string, mode: 'open' | 'closed' | 'auto', opts: { by?: string | null; until?: number | null } = {}): boolean {
+    const t = this.tournaments.get(tournamentId);
+    if (!t || t.status !== 'running') return false;
+    const now = Date.now();
+    const by = typeof opts.by === 'string' && opts.by ? opts.by : null;
+    if (mode === 'open') {
+      const until = typeof opts.until === 'number' && Number.isFinite(opts.until) ? opts.until : null;
+      t.lateEntryClosed = null;
+      const cur = t.lateEntryOverride;
+      if (!(cur && cur.mode === 'open' && cur.until === until)) t.lateEntryOverride = { mode: 'open', at: now, by, until };
+      return true;
+    }
+    if (mode === 'closed') {
+      if (t.lateEntryOverride?.mode === 'closed' && t.lateEntryClosed?.trigger === 'director') return true;
+      const rule = this.lateEntryRuleOf(tournamentId);
+      t.lateEntryClosed = {
+        at: now, alive: t.players.filter((p) => !p.eliminated).length, closeAtAlive: rule ? rule.closeAtAlive : 0,
+        playerId: null, trigger: 'director',
+      };
+      t.lateEntryOverride = { mode: 'closed', at: now, by, until: null };
+      return true;
+    }
+    if (mode !== 'auto') return false;
+    t.lateEntryOverride = null;
+    if (t.lateEntryClosed?.trigger === 'director') t.lateEntryClosed = null;
+    this.closeLateEntryIfDueOn(tournamentId, t);
+    return true;
   }
 
   /** The resolver's answer, validated (see LateEntryBubble); a throw is counted (resolverErrors) and is no rule. */
@@ -1701,6 +1805,8 @@ export class TournamentManager {
   /** closeLateEntryIfDue on a record already looked up (see there). */
   private closeLateEntryIfDueOn(tournamentId: string, t: Tournament): LateEntryClosedAtBubble | null {
     if (t.lateEntryClosed) return t.lateEntryClosed;
+    // 2026-12-06 — held OPEN by the director's switch: no automatic close (1:00 PM tick, lazy read, entry tap).
+    if (t.lateEntryOverride?.mode === 'open') return null;
     if (t.status !== 'running' || !this.lateEntryBubbleOf) return null;
     const peak = t.lateEntryPeakAlive ?? 0;
     if (!(peak > 0)) return null;                                      // no elimination after the deal yet: the field never "played"
@@ -1738,11 +1844,16 @@ export class TournamentManager {
    * throws is counted and closes nothing.
    */
   private closeLateEntryIfBubbleReached(tournamentId: string, t: Tournament, alive: number, playerId: string): void {
-    if (t.lateEntryClosed || !this.lateEntryBubbleOf) return;
+    if (!this.lateEntryBubbleOf) return;
     // Review fix-up — the field that played (alive + 1 were playing), recorded
     // BEFORE the resolver is asked, so a moment it has no answer is not lost (and
     // so a field that played above closeAtAlive before 1:00 PM closes at 1:00 PM).
+    // 2026-12-06 — recorded in EVERY state (closed, or held open by the director's switch):
+    // a reopened event's 'auto' must judge the field that really played.
     if (!(t.paused && t.pauseReason === 'prestart')) t.lateEntryPeakAlive = Math.max(t.lateEntryPeakAlive ?? 0, alive + 1);
+    if (t.lateEntryClosed) return;
+    // 2026-12-06 — held OPEN by the director: this elimination closes nothing.
+    if (t.lateEntryOverride?.mode === 'open') return;
     const rule = this.lateEntryRuleOf(tournamentId);
     if (!rule) return;
     const { closeAtAlive, notBefore, openUntil } = rule;

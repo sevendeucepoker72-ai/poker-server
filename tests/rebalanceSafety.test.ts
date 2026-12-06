@@ -6630,4 +6630,52 @@ hx.short = tournamentShortTableHolds;
     expect(b.hx.tripped.size).toBe(0);
     expect(b.hx.stats).toMatchObject({ errors: 0 });
   });
+
+  // 2026-12-06 (owner, Sun ~11:40 AM MT: "Also need a switch to open registration without
+  // restarting the server") — the director's LATE-ENTRY SWITCH (POST /api/qualifiers/late-reg,
+  // the REAL switch block) on the REAL hand-for-hand: 'open' ends it at once and it never runs
+  // while late entry is held open (the effective late-window end); 'closed' lets it engage.
+  // tests/qualifierLateRegSwitch.test.ts covers the rest of the switch.
+  it('H23 — the late-entry switch: "open" while hand-for-hand is engaged (2:01 PM, closed by the clock; 11 alive, top 10) ends it AT ONCE (late_reg_open): the held table is dealt, the rooms told; no re-engage at the next boundary while held open; "closed" by the director lets it engage again', async () => {
+    const SW = slice('// ===== Director late-entry switch (2026-12-06) =====', '// ===== end director late-entry switch =====\n');
+    const x = hfh({
+      helpersOver: (h) => `${h}\n${SW}\nhx.lateReg = applyQualifierLateRegSwitch;\n`,
+      scope: {
+        QUALIFIER_LATE_REG_SWITCH_MAX_MS: QS.QUALIFIER_LATE_REG_SWITCH_MAX_MS, denverClockText: QS.denverClockText,
+        qualifierLateRegReopenedText: QS.qualifierLateRegReopenedText,
+        QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT: QS.QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT,
+        QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT: QS.QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT,
+        parseQualifierLateRegUntil: QS.parseQualifierLateRegUntil, cleanQualifierLateRegBy: QS.cleanQualifierLateRegBy,
+        broadcastQualifierUpdate() {},
+      },
+    });
+    await toRound1(x);
+    expect(x.hx.states.has(x.w.tid)).toBe(true);
+    await endHand(x, 'TA');
+    x.w.m.autoStartNextHand('TA');                                           // TA held: TB still in its round hand
+    expect(x.t('TA').handNumber).toBe(1);
+    x.w.scheduled.length = 0;
+    const until = Date.now() + 30 * 60_000;
+    const r = x.hx.lateReg({ mode: 'open', until: new Date(until).toISOString(), by: 'TD' });
+    expect(r).toMatchObject({ status: 200, body: { success: true, changed: true, lateReg: { mode: 'open', lateRegOpen: true, handForHand: false, lateRegUntil: new Date(until).toISOString() } } });
+    expect(x.hx.states.has(x.w.tid)).toBe(false);
+    expect(x.hx.stats.released).toMatchObject({ late_reg_open: 1 });
+    expect(x.lines('qualifier_hand_for_hand_ended')).toEqual([expect.objectContaining({ reason: 'late_reg_open' })]);
+    expect(x.lines('qualifier_late_reg_switch')).toEqual([expect.objectContaining({ mode: 'open', changed: true, handForHandEnded: 'late_reg_open' })]);
+    expect(announcements(x)).toEqual(expect.arrayContaining([['table:TA', 'hand_for_hand', false], ['table:TA', 'late_reg_reopened', undefined], ['table:TB', 'late_reg_reopened', undefined]]));
+    expect(runScheduled(x)).toEqual(['TA']);
+    expect(x.t('TA').handNumber).toBe(2);                                    // dealt at once
+    await endHand(x, 'TB');                                                  // TB's round hand ends
+    x.w.m.autoStartNextHand('TB');
+    expect(x.t('TB').handNumber).toBe(2);                                    // deals on: no re-engage while held open
+    expect(x.lines('qualifier_hand_for_hand_engaged')).toHaveLength(1);
+    // Closed by the director: the bubble (11 alive, 2 tables) engages again at the next boundary.
+    expect(x.hx.lateReg({ mode: 'closed' }).body).toMatchObject({ changed: true, lateReg: { lateRegClosedReason: 'director', lateRegOpen: false } });
+    await endHand(x, 'TA');
+    x.w.m.autoStartNextHand('TA');
+    expect(x.hx.states.has(x.w.tid)).toBe(true);
+    expect(x.t('TA').handNumber).toBe(2);                                    // held
+    expect(x.lines('qualifier_hand_for_hand_engaged')).toHaveLength(2);
+    expect(x.hx.stats).toMatchObject({ errors: 0 });
+  });
 });

@@ -443,6 +443,9 @@ describe('registerQualifierTournament — only listed events, the master account
         // 2026-12-06 (owner) — additive: the early late-entry close (the weekly default, top 3: at 3
         // left, never before start + 2 h); no players-left count until it runs.
         lateRegCloseNotBefore: new Date(new Date(qt.scheduledAt).getTime() + 2 * H).toISOString(), lateRegCloseAtPlayersLeft: 3, playersLeft: null,
+        // 2026-12-06 (owner: "Also need a switch to open registration without restarting the server") —
+        // additive: the director's late-entry switch in force (null = automatic; never set before the start).
+        lateRegOverride: null,
       },
     ]);
     expect(w.fetches.filter((f) => f.method === 'POST').map((f) => [f.url, f.body])).toEqual([[`https://master.test/qualifiers/${WEEKLY}/register/internal`, { userId: 'm-alice' }]]);
