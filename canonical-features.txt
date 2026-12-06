@@ -2090,6 +2090,14 @@ Late entry and re-entry are now closed by the tournament director.
 Late entry and re-entry were closed by the tournament director.
 Late entry and re-entry are open again until
 qualifier_late_reg_closed_notice_skipped
+# 2026-12-06 switch review fixes: (S-SRV-1) the POST's "before" read never applies a due close
+# (TournamentManager.lateEntryClosedRecord), a queued close notice re-checks the close it noted
+# and is skipped when the switch reopened or REPLACED it (health lateRegBubble.noticesSkipped);
+# (S-SRV-2) 'auto' over a director close records a due close quietly (no second toast);
+# (S-SRV-3) 'auto' that ends an extension after the normal close tells the rooms (reason time).
+lateEntryClosedRecord
+noticesSkipped
+Late entry and re-entry are now closed: it is past the normal
 # 2026-10-24 (owner 2026-10-23: "Fix both") - a RUNNING qualifier's fairness seeds are held
 # until it ends: /api/fairness serves the hash with seed:null + seedHeld:true (deckCommitment
 # carries seedHeld:true); every seed verifies once the qualifier ends. Lobby flag seedsHeldUntilEnd.

@@ -642,7 +642,9 @@ export const QUALIFIER_HAND_FOR_HAND_OFF_TEXT = 'Hand-for-hand is over: normal p
  * From notBefore it closes at the first elimination that leaves seatsForTop or fewer,
  * or — for a field already that small at 1:00 PM — at the 1:00 PM tick / the next
  * entry attempt; only for a field that PLAYED above seatsForTop (a field that never
- * went above it stays open until 2:00 PM). Once closed it never reopens. (History:
+ * went above it stays open until 2:00 PM). Once closed the automatic rules never reopen
+ * it; only the director's late-entry switch can (2026-12-06, QUALIFIER_LATE_REG_SWITCH_MAX_MS
+ * below: 'open' reopens it and holds it open, 'auto' applies this rule again). (History:
  * 2026-10-24 "Fix both" closed it at seatsForTop + 1 at any time inside the window;
  * the 2026-12-06 weekly closed at 11:10 AM on its first knockout, 12 → 11.)
  * TournamentManager applies it (lateEntryBubbleOf = index.ts qualifierLateEntryBubbleOf,
@@ -719,6 +721,16 @@ export function qualifierLateRegReopenedText(untilMs: number): string {
 export const QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT = 'Late entry and re-entry are now closed by the tournament director.';
 /** A late entry / re-entry refused while the director holds it closed (registration_closed, reason 'director') — the .online card's own sentence. */
 export const QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT = 'Late entry and re-entry were closed by the tournament director.';
+/**
+ * 2026-12-06 review fix (S-SRV-3) — every table room of the event, when the switch's 'auto'
+ * ENDS an extension after the normal close (late entry was open, held past `normalUntilMs`,
+ * and is closed by the clock at once: lateRegClosedReason 'time'; kind 'late_reg_closed').
+ * The rooms had been told "open again until H:MM PM MT", so they are told it ended. The
+ * extension simply running out at its own `until` stays silent, as the 2:00 PM close always has.
+ */
+export function qualifierLateRegClosedTimeText(normalUntilMs: number): string {
+  return `Late entry and re-entry are now closed: it is past the normal ${denverClockText(normalUntilMs)} MT close.`;
+}
 
 /** An ISO-8601 date-time WITH a time zone ('Z' or +hh:mm): a director's `until` never depends on a machine's local zone. */
 const LATE_REG_UNTIL_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;

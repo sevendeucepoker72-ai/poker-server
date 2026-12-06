@@ -16,7 +16,7 @@ import {
   PokerTableSnapshot,
 } from './game/PokerTable';
 import { quickGameOutcome, QuickFormat, spinGoMultiplierFor } from './game/quickGames';
-import { parseMasterSchedule, MasterScheduleEntry, qualifierEventConfig, leagueFinishFrameFields, qualifierWindows, qualifierStatusOf, seatsForTopWith, seatsWonAt, qualifierStructure, qualifierBlindLevels, QUALIFIER_BASE_STACK, QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, QUALIFIER_OVERFLOW_TABLES_MAX, qualifierOverflowTablesCap, parseQualifierOverflowCapUpdate, qualifierOverflowCapLabel, qualifierTestTimeScale, qualifierBreakConfig, QUALIFIER_BREAK_EVERY_LEVELS, QUALIFIER_BREAK_MINUTES, qualifierTablesOpenBeforeMin, parseQualifierTablesOpenUpdate, handForHandApplies, qualifierHandForHandOnAtBoot, qualifierHandForHandWatchdogMs, qualifierHandForHandHardCapMs, QUALIFIER_HAND_FOR_HAND_STALL_MS, qualifierHandForHandOnText, QUALIFIER_HAND_FOR_HAND_TEXT, QUALIFIER_HAND_FOR_HAND_OFF_TEXT, QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT, qualifierLateRegClosedText, qualifierLateRegCloseRule, QUALIFIER_HELP_TOOLS_OFF_TEXT, notQualifiedText, onlineLeagueGivesWeeklyCredits, QUALIFIER_LATE_REG_SWITCH_MAX_MS, denverClockText, qualifierLateRegReopenedText, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT, parseQualifierLateRegUntil, cleanQualifierLateRegBy } from './game/qualifierSchedule';
+import { parseMasterSchedule, MasterScheduleEntry, qualifierEventConfig, leagueFinishFrameFields, qualifierWindows, qualifierStatusOf, seatsForTopWith, seatsWonAt, qualifierStructure, qualifierBlindLevels, QUALIFIER_BASE_STACK, QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, QUALIFIER_OVERFLOW_TABLES_MAX, qualifierOverflowTablesCap, parseQualifierOverflowCapUpdate, qualifierOverflowCapLabel, qualifierTestTimeScale, qualifierBreakConfig, QUALIFIER_BREAK_EVERY_LEVELS, QUALIFIER_BREAK_MINUTES, qualifierTablesOpenBeforeMin, parseQualifierTablesOpenUpdate, handForHandApplies, qualifierHandForHandOnAtBoot, qualifierHandForHandWatchdogMs, qualifierHandForHandHardCapMs, QUALIFIER_HAND_FOR_HAND_STALL_MS, qualifierHandForHandOnText, QUALIFIER_HAND_FOR_HAND_TEXT, QUALIFIER_HAND_FOR_HAND_OFF_TEXT, QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT, qualifierLateRegClosedText, qualifierLateRegCloseRule, QUALIFIER_HELP_TOOLS_OFF_TEXT, notQualifiedText, onlineLeagueGivesWeeklyCredits, QUALIFIER_LATE_REG_SWITCH_MAX_MS, denverClockText, qualifierLateRegReopenedText, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT, parseQualifierLateRegUntil, cleanQualifierLateRegBy, qualifierLateRegClosedTimeText } from './game/qualifierSchedule';
 import { samplePresence, partitionByPresence, QUALIFIER_PRESENCE_LEAD_MS, noShowsSeatedAbsent, presentNeededToStart } from './game/qualifierNoShow';
 import { registrantNamesOf, qualifierResultsPointer, serializeFinishedStandings, parseFinishedStandings, FinishedStandingsPersistence } from './game/lobbyLists';
 import { clubTournamentBlindLevels } from './game/clubTournaments';
@@ -4599,8 +4599,12 @@ const qualifierLateEntries = { seated: 0, refundedNoSeat: 0, reentrySeatedOnBust
  * 2026-12-06 review fix-up — playersLeftPushes = lobby pushes of the live
  * players-left count after an elimination (pushQualifierPlayersLeftSoon);
  * playersLeftPushErrors should stay 0.
+ * 2026-12-06 review fix (S-SRV-1) — noticesSkipped = closes whose queued room toast / lobby
+ * card were dropped because the director's switch reopened or replaced the close first
+ * (log qualifier_late_reg_closed_notice_skipped). TournamentManager's `closed` also counts
+ * the quiet close an 'auto' records over a director close, which is never "noticed".
  */
-const qualifierLateRegBubble = { noticed: 0, refusedBeforeConsume: 0, refundedAfterConsume: 0, noticeErrors: 0, playersLeftPushes: 0, playersLeftPushErrors: 0 };
+const qualifierLateRegBubble = { noticed: 0, refusedBeforeConsume: 0, refundedAfterConsume: 0, noticeErrors: 0, playersLeftPushes: 0, playersLeftPushErrors: 0, noticesSkipped: 0 };
 
 /** R2 — the master's registration row for this event (so the master knows who entered). Fire-and-forget. */
 function persistQualifierRegistration(qt: QualifierTournamentReg, masterId: string): void {
@@ -5239,7 +5243,16 @@ app.post('/api/qualifiers/pause', (req, res) => {
  *  - 'closed': closed NOW by the director (lateRegClosedReason 'director'); every later late
  *    entry / re-entry is refused before any credit is consumed; hand-for-hand may engage.
  *  - 'auto': the switch and any extension cleared, then the normal rules applied AT ONCE
- *    (a close that is due now is recorded through the existing path and its own notices).
+ *    (a close that is due now is recorded through the existing path and its own notices;
+ *    review fix S-SRV-2: over a DIRECTOR close it is recorded quietly — still closed, so no
+ *    second "now closed" toast / ticker line / close audit; this switch's lobby push and
+ *    audit carry the new reason). Review fix S-SRV-3: an 'auto' that ENDS an extension after
+ *    the normal close (closed by the clock at once) tells the rooms (kind 'late_reg_closed',
+ *    reason 'time', qualifierLateRegClosedTimeText) — they had been told "open again until".
+ * Review fix S-SRV-1: the POST's "before" read never applies a close that is due (no notice
+ * queued by the switch's own read); a close's notice still queued from earlier in the same
+ * event-loop turn is skipped when the switch reopens or replaces it, and the switch's toast
+ * then speaks as if the rooms last heard "open" (they did).
  * Every accepted POST: one stdout line `qualifier_late_reg_switch`, the durable audit
  * QUALIFIER_LATE_REG_SWITCH, health r2Play.qualifiers.lateRegSwitch. When something
  * changed: the table rooms are told ('serverAnnouncement' kind 'late_reg_reopened' /
@@ -5251,8 +5264,27 @@ const qualifierLateRegSwitchStats = {
   open: 0, closed: 0, auto: 0, unchanged: 0, refused: 0, lastMode: null as string | null, lastAt: null as string | null,
 };
 
-/** The switch's view of one running qualifier (the contract's LateRegStatus). Reads TournamentManager live; never throws on a sane registry row. */
-function qualifierLateRegStatus(qualId: string, qt: QualifierTournamentReg, now: number = Date.now()): {
+/**
+ * 2026-12-06 review fix (S-SRV-1) — an automatic close whose room toast / lobby card are
+ * still QUEUED (noteQualifierLateRegClosedAtBubble set it; its setImmediate clears it):
+ * tournamentId → the close it will announce ({at, trigger}). A switch POST that lands in
+ * that gap (the close came from an elimination earlier in the same event-loop turn) and
+ * reopens or replaces it knows the rooms were never told "closed": the notice is skipped
+ * (it re-checks), so the switch speaks for them. In memory only.
+ */
+const qualifierLateRegCloseNoticesPending = new Map<string, { at: number; trigger: string }>();
+
+/** Is `cur` (the close in force now) the very close `noted` (an automatic one, same time and trigger)? A director close never is. */
+function sameAutomaticLateRegClose(cur: { at: number; trigger?: string } | null | undefined, noted: { at?: unknown; trigger?: unknown } | null | undefined): boolean {
+  return !!cur && !!noted && cur.trigger !== 'director' && cur.at === Number(noted.at) && cur.trigger === noted.trigger;
+}
+
+/**
+ * The switch's view of one running qualifier (the contract's LateRegStatus). Reads TournamentManager live; never throws on a sane registry row.
+ * `applyDueClose` false (review fix S-SRV-1: only the POST's "before" read) = the close AS RECORDED, a close that is
+ * due now NOT applied — so the switch's own read never queues that close's notices just before it reopens or replaces it.
+ */
+function qualifierLateRegStatus(qualId: string, qt: QualifierTournamentReg, now: number = Date.now(), applyDueClose = true): {
   qualifierId: string; tournamentId: string; name: string; qualifierType: string; scheduledAt: string | null;
   mode: 'auto' | 'open' | 'closed'; lateRegOpen: boolean; lateRegClosedReason: 'seat_bubble' | 'time' | 'director' | null;
   lateRegClosedAt: string | null; lateRegUntil: string | null; lateRegUntilDefault: string | null;
@@ -5266,8 +5298,10 @@ function qualifierLateRegStatus(qualId: string, qt: QualifierTournamentReg, now:
   const defaultUntil = qualifierWindows(scheduledAtMs, qt.qualifierType).lateRegUntil;
   const untilOverride = tournamentManager.lateEntryOpenUntil?.(tid) ?? null;
   const until = typeof untilOverride === 'number' && Number.isFinite(untilOverride) ? untilOverride : defaultUntil;
-  // Reading it APPLIES a close that is due now (as every other reader).
-  const closed = tournamentManager.lateEntryClosedAtBubble?.(tid) ?? null;
+  // Reading it APPLIES a close that is due now (as every other reader) — except the POST's "before" read.
+  const closed = applyDueClose
+    ? (tournamentManager.lateEntryClosedAtBubble?.(tid) ?? null)
+    : (tournamentManager.lateEntryClosedRecord?.(tid) ?? null);
   const override = tournamentManager.lateEntryOverrideOf?.(tid) ?? null;
   const lateRegOpen = now <= until && !closed;
   const lateRegClosedReason = closed ? (closed.trigger === 'director' ? 'director' : 'seat_bubble') : (now > until ? 'time' : null);
@@ -5368,7 +5402,12 @@ function applyQualifierLateRegSwitch(input: any, actor = 'internal:late-reg'): {
         });
       }
     }
-    const before = qualifierLateRegStatus(qualId, qt, now);
+    // Review fix (S-SRV-1): the close AS RECORDED — a close that is due now is NOT applied by
+    // this read (it would queue that close's toast / lobby card / ticker line / audit just
+    // before 'open' undoes it or 'closed' replaces it). 'auto' applies it itself, with its notices.
+    const before = qualifierLateRegStatus(qualId, qt, now, false);
+    // A close recorded earlier in this event-loop turn whose notice has not gone out yet.
+    const pendingCloseNotice = qualifierLateRegCloseNoticesPending.get(tid) ?? null;
     if (!tournamentManager.setLateEntryOverride(tid, mode, { by, until: mode === 'open' ? until : null })) {
       return refuse(404, 'qualifier_not_running');
     }
@@ -5401,21 +5440,30 @@ function applyQualifierLateRegSwitch(input: any, actor = 'internal:late-reg'): {
     qualifierLateRegSwitchStats.lastMode = mode;
     qualifierLateRegSwitchStats.lastAt = new Date(now).toISOString();
     if (changed) {
-      // The table rooms: reopened (or its end moved), or closed by the director. An 'auto' that
-      // closed at once was told by the close's own notice (noteQualifierLateRegClosedAtBubble).
-      let toast: { message: string; kind: string } | null = null;
+      // The table rooms: reopened (or its end moved), closed by the director, or (review fix
+      // S-SRV-3) an extension ended at once by 'auto' after the normal close. An 'auto' that
+      // closed at the seat-winning places was told by the close's own notice
+      // (noteQualifierLateRegClosedAtBubble). What the ROOMS last heard: open, if late entry was
+      // open, or if a close's queued notice will now be skipped (reopened / replaced before it
+      // went out — review fix S-SRV-1), so the rooms never heard "closed".
+      const pendingNoticeSkipped = !!pendingCloseNotice
+        && !sameAutomaticLateRegClose(tournamentManager.lateEntryClosedRecord?.(tid) ?? null, pendingCloseNotice);
+      const roomsHeardOpen = before.lateRegOpen || pendingNoticeSkipped;
+      let toast: { message: string; kind: string; reason?: 'director' | 'time' } | null = null;
       const afterUntil = after.lateRegUntil ? Date.parse(after.lateRegUntil) : NaN;
-      if (after.lateRegOpen && (!before.lateRegOpen || before.lateRegUntil !== after.lateRegUntil) && Number.isFinite(afterUntil)) {
+      if (after.lateRegOpen && (!roomsHeardOpen || before.lateRegUntil !== after.lateRegUntil) && Number.isFinite(afterUntil)) {
         toast = { message: qualifierLateRegReopenedText(afterUntil), kind: 'late_reg_reopened' };
-      } else if (before.lateRegOpen && !after.lateRegOpen && after.lateRegClosedReason === 'director') {
-        toast = { message: QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT, kind: 'late_reg_closed' };
+      } else if (roomsHeardOpen && !after.lateRegOpen && after.lateRegClosedReason === 'director') {
+        toast = { message: QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT, kind: 'late_reg_closed', reason: 'director' };
+      } else if (roomsHeardOpen && !after.lateRegOpen && after.lateRegClosedReason === 'time' && Number.isFinite(afterUntil)) {
+        toast = { message: qualifierLateRegClosedTimeText(afterUntil), kind: 'late_reg_closed', reason: 'time' };
       }
       if (toast) {
         for (const tableId of t.tableIds?.length ? t.tableIds : (t.tableId ? [t.tableId] : [])) {
           try {
             io.to(`table:${tableId}`).emit('serverAnnouncement', {
               message: toast.message, kind: toast.kind, tournamentId: tid, qualifierId: qualId, at: Date.now(),
-              ...(toast.kind === 'late_reg_closed' ? { reason: 'director' } : { lateRegUntil: after.lateRegUntil }),
+              ...(toast.kind === 'late_reg_closed' ? { reason: toast.reason } : { lateRegUntil: after.lateRegUntil }),
             });
           } catch (e) {
             try { console.error(`[Qualifier] ${JSON.stringify({ event: 'qualifier_late_reg_switch_notice_failed', tournamentId: tid, tableId, error: String((e as any)?.message || e) })}`); } catch (_) { /* never */ }
@@ -5789,14 +5837,25 @@ function noteQualifierLateRegClosedAtBubble(
     };
     console.log(`[Qualifier] ${JSON.stringify({ event: 'qualifier_late_reg_closed_at_bubble', ...record })}`);
     auditLog('SYSTEM', 'QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE', record);
+    // 2026-12-06 review fix (S-SRV-1) — queued: the director's switch reads this (see the map).
+    const noted = { at: Number(data?.at), trigger: String(data?.trigger ?? '') };
+    qualifierLateRegCloseNoticesPending.set(tournamentId, noted);
     setImmediate(() => {
       try {
+        if (qualifierLateRegCloseNoticesPending.get(tournamentId) === noted) qualifierLateRegCloseNoticesPending.delete(tournamentId);
         // 2026-12-06 (owner: "Also need a switch to open registration without restarting the
-        // server") — the director's switch may have REOPENED late entry in the meantime (a POST
-        // whose own read applied a close that was due, then held it open): nobody is told it closed.
-        if (typeof tournamentManager.lateEntryClosedAtBubble === 'function' && !tournamentManager.lateEntryClosedAtBubble(tournamentId)) {
-          console.log(`[Qualifier] ${JSON.stringify({ event: 'qualifier_late_reg_closed_notice_skipped', tournamentId, why: 'reopened' })}`);
-          return;
+        // server") — the director's switch may have changed it in the meantime (a POST in the
+        // same event-loop turn as the closing elimination): REOPENED → nobody is told it closed;
+        // REPLACED (review fix S-SRV-1: closed by the director, whose own toast and lobby push
+        // carry reason 'director') → this close's 'seat_bubble' toast and card never go out.
+        if (typeof tournamentManager.lateEntryClosedAtBubble === 'function') {
+          const cur = tournamentManager.lateEntryClosedAtBubble(tournamentId);
+          const why = !cur ? 'reopened' : (sameAutomaticLateRegClose(cur, data) ? null : 'replaced');
+          if (why) {
+            qualifierLateRegBubble.noticesSkipped++;
+            console.log(`[Qualifier] ${JSON.stringify({ event: 'qualifier_late_reg_closed_notice_skipped', tournamentId, why })}`);
+            return;
+          }
         }
         const live = qualifierOfTournament(tournamentId);
         // Review fix-up — the count NOW, not at the closing elimination: the bust check
@@ -16686,7 +16745,8 @@ io.on('connection', (socket: Socket) => {
     } catch (_) { /* fail open: a broken check never blocks an entry */ }
     // 2026-10-24 — late entry and re-entry ALSO close early (owner 2026-12-06: "Late entry
     // shouldn't close until atleast 1pm and after that when it reach 10 players" — not before
-    // 1:00 PM, then at seatsForTop left; it never reopens). Read through TournamentManager (no
+    // 1:00 PM, then at seatsForTop left; the automatic rules never reopen it, only the director's
+    // late-entry switch can: POST /api/qualifiers/late-reg 'open'). Read through TournamentManager (no
     // module helper) at every step below: before any credit is touched, and again after each
     // await that follows a consume. The read APPLIES a close that is due now (1:00 PM passed
     // with the field already at 10 or fewer), so a tap at 1:00:05 is refused before the 30 s

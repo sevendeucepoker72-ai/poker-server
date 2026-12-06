@@ -559,7 +559,9 @@ export class TournamentManager {
   lateEntryBubbleOf: ((tournamentId: string) => LateEntryBubble | null) | null = null;
   /**
    * 2026-10-24 — health r2Play.qualifiers.lateRegBubble: `closed` = events closed
-   * early (at an elimination or at the not-before time); `resolverErrors` = lateEntryBubbleOf threw (nothing closed —
+   * early (at an elimination or at the not-before time; 2026-12-06 also the quiet close
+   * the director's 'auto' records over his own close, which index.ts does not "notice");
+   * `resolverErrors` = lateEntryBubbleOf threw (nothing closed —
    * should stay 0); `lockRefusals` = late entries / re-entries refused HERE
    * because the event was closed (index.ts refuses them before any credit is
    * consumed, so this is the second lock).
@@ -1681,6 +1683,19 @@ export class TournamentManager {
   }
 
   /**
+   * 2026-12-06 review fix (S-SRV-1) — the close AS RECORDED (a copy), WITHOUT applying one
+   * that is due now (lateEntryClosedAtBubble applies it). Only the director's switch reads
+   * this, for its "before" state: a read that applied a due close would queue that close's
+   * notices (room toast, lobby card, stream ticker, audit) as a side effect of the switch's
+   * own read, and the switch then undoes or replaces it at once. Every gate keeps the
+   * applying read. Never throws.
+   */
+  lateEntryClosedRecord(tournamentId: string): LateEntryClosedAtBubble | null {
+    const rec = this.tournaments.get(tournamentId)?.lateEntryClosed;
+    return rec ? { ...rec } : null;
+  }
+
+  /**
    * 2026-12-06 (owner: "Late entry shouldn't close until atleast 1pm and after that
    * when it reach 10 players") — the close WITHOUT an elimination: a running
    * tournament whose rule (lateEntryBubbleOf) is in force now (notBefore <= now <=
@@ -1752,7 +1767,12 @@ export class TournamentManager {
    *  - 'auto': the switch and any extension cleared, a DIRECTOR close cleared (an automatic
    *    close is kept), then the normal rule applied AT ONCE (closeLateEntryIfDue: a close
    *    that is due now is recorded through the existing path, its 'lateEntryClosedAtBubble'
-   *    event and notices included).
+   *    event and notices included). Review fix (S-SRV-2): when 'auto' REPLACES a director
+   *    close with an automatic close that is due now, that close is recorded QUIETLY (no
+   *    'lateEntryClosedAtBubble' event): late entry was never open in between, so the rooms
+   *    get no second "now closed" toast, the stream ticker no second "closed" line and the
+   *    audit no QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE for it; index.ts's switch log, its
+   *    durable audit (before 'director' → after 'seat_bubble') and its lobby push carry it.
    * The switch's own changes emit nothing (index.ts logs, audits and tells). Never throws.
    */
   setLateEntryOverride(tournamentId: string, mode: 'open' | 'closed' | 'auto', opts: { by?: string | null; until?: number | null } = {}): boolean {
@@ -1778,9 +1798,10 @@ export class TournamentManager {
       return true;
     }
     if (mode !== 'auto') return false;
+    const replacesDirectorClose = t.lateEntryClosed?.trigger === 'director';
     t.lateEntryOverride = null;
-    if (t.lateEntryClosed?.trigger === 'director') t.lateEntryClosed = null;
-    this.closeLateEntryIfDueOn(tournamentId, t);
+    if (replacesDirectorClose) t.lateEntryClosed = null;
+    this.closeLateEntryIfDueOn(tournamentId, t, replacesDirectorClose);
     return true;
   }
 
@@ -1802,8 +1823,8 @@ export class TournamentManager {
     return { closeAtAlive, notBefore, openUntil };
   }
 
-  /** closeLateEntryIfDue on a record already looked up (see there). */
-  private closeLateEntryIfDueOn(tournamentId: string, t: Tournament): LateEntryClosedAtBubble | null {
+  /** closeLateEntryIfDue on a record already looked up (see there). `quiet`: record a due close without its event (setLateEntryOverride 'auto' over a director close only). */
+  private closeLateEntryIfDueOn(tournamentId: string, t: Tournament, quiet = false): LateEntryClosedAtBubble | null {
     if (t.lateEntryClosed) return t.lateEntryClosed;
     // 2026-12-06 — held OPEN by the director's switch: no automatic close (1:00 PM tick, lazy read, entry tap).
     if (t.lateEntryOverride?.mode === 'open') return null;
@@ -1816,18 +1837,20 @@ export class TournamentManager {
     if (now < rule.notBefore || now > rule.openUntil) return null;
     const alive = t.players.filter((p) => !p.eliminated).length;
     if (!(peak > rule.closeAtAlive && alive <= rule.closeAtAlive)) return null;
-    return this.recordLateEntryClose(tournamentId, t, { at: now, alive, closeAtAlive: rule.closeAtAlive, playerId: null, trigger: 'not_before' });
+    return this.recordLateEntryClose(tournamentId, t, { at: now, alive, closeAtAlive: rule.closeAtAlive, playerId: null, trigger: 'not_before' }, quiet);
   }
 
   /**
    * The close itself (both triggers): the state FIRST (the lock holds even if a
    * listener throws), counted, then 'lateEntryClosedAtBubble' {tournamentId, alive,
    * closeAtAlive, playerId, at, trigger}; a throwing listener is logged and never
-   * breaks the caller.
+   * breaks the caller. `quiet` (review fix S-SRV-2: 'auto' replacing a director close,
+   * late entry never open in between): the state and the count only, no event.
    */
-  private recordLateEntryClose(tournamentId: string, t: Tournament, rec: LateEntryClosedAtBubble): LateEntryClosedAtBubble {
+  private recordLateEntryClose(tournamentId: string, t: Tournament, rec: LateEntryClosedAtBubble, quiet = false): LateEntryClosedAtBubble {
     t.lateEntryClosed = rec;
     this.lateEntryBubbleStats.closed++;
+    if (quiet) return rec;
     try {
       this.emitEvent(tournamentId, 'lateEntryClosedAtBubble', {
         tournamentId, alive: rec.alive, closeAtAlive: rec.closeAtAlive, playerId: rec.playerId, at: rec.at, trigger: rec.trigger,

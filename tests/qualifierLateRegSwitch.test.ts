@@ -30,6 +30,7 @@ import {
   parseQualifierOverflowCapUpdate, qualifierOverflowCapLabel,
   QUALIFIER_LATE_REG_SWITCH_MAX_MS, denverClockText, qualifierLateRegReopenedText, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT,
   QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT, parseQualifierLateRegUntil, cleanQualifierLateRegBy, handForHandApplies,
+  qualifierLateRegClosedTimeText,
 } from '../src/game/qualifierSchedule';
 import { samplePresence, partitionByPresence, QUALIFIER_PRESENCE_LEAD_MS, noShowsSeatedAbsent, presentNeededToStart } from '../src/game/qualifierNoShow';
 import { SRC, slice, fnSrc, handlerSrc, load, flush } from './helpers/indexSource';
@@ -72,6 +73,7 @@ describe('qualifierSchedule — the switch\'s pure pieces', () => {
     expect(qualifierLateRegReopenedText(Date.parse('2026-12-06T22:00:00.000Z'))).toBe('Late entry and re-entry are open again until 3:00 PM MT.');
     expect(QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT).toBe('Late entry and re-entry are now closed by the tournament director.');
     expect(QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT).toBe('Late entry and re-entry were closed by the tournament director.');
+    expect(qualifierLateRegClosedTimeText(Date.parse('2026-12-06T21:00:00.000Z'))).toBe('Late entry and re-entry are now closed: it is past the normal 2:00 PM MT close.');
     expect(QUALIFIER_LATE_REG_SWITCH_MAX_MS).toBe(6 * H);
   });
 
@@ -166,21 +168,47 @@ describe('TournamentManager.setLateEntryOverride — the state the switch moves 
     f.tm.setLateEntryOverride(f.tid, 'auto');
     expect(f.tm.lateEntryClosedAtBubble(f.tid)).toBeNull();
     expect(f.tm.lateEntryOverrideOf(f.tid)).toBeNull();
-    // closed again, the field down to 10, then auto after 1:00 PM: closes AT ONCE (not_before, its event).
+    // closed again, the field down to 10, then auto after 1:00 PM: closes AT ONCE (not_before) —
+    // review fix S-SRV-2: QUIETLY over the director's close (no event: it was never open in between).
     f.tm.setLateEntryOverride(f.tid, 'closed');
     f.bust();                                                                 // 11 → 10 while closed: no automatic close
     expect(f.closes).toEqual([]);
     at(13, 10);
+    const closedBefore = f.tm.lateEntryBubbleStats.closed;
     f.tm.setLateEntryOverride(f.tid, 'auto');
     expect(f.tm.lateEntryClosedAtBubble(f.tid)).toMatchObject({ trigger: 'not_before', alive: 10, playerId: null });
-    expect(f.closes).toEqual([expect.objectContaining({ trigger: 'not_before', alive: 10 })]);
+    expect(f.closes).toEqual([]);                                             // quiet: no 'lateEntryClosedAtBubble'
+    expect(f.tm.lateEntryBubbleStats.closed).toBe(closedBefore + 1);          // still counted (a close recorded)
     // auto keeps an AUTOMATIC close.
     f.tm.setLateEntryOverride(f.tid, 'auto');
     expect(f.tm.lateEntryClosedAtBubble(f.tid)).toMatchObject({ trigger: 'not_before' });
+    expect(f.closes).toEqual([]);
+    // auto over an OPEN switch (not a director close): a due close is recorded WITH its event.
+    f.tm.setLateEntryOverride(f.tid, 'open');
+    expect(f.tm.lateEntryClosedAtBubble(f.tid)).toBeNull();
+    f.tm.setLateEntryOverride(f.tid, 'auto');
+    expect(f.closes).toEqual([expect.objectContaining({ trigger: 'not_before', alive: 10, playerId: null })]);
     expect(f.tm.setLateEntryOverride('no-such', 'open')).toBe(false);
     expect(f.tm.setLateEntryOverride(f.tid, 'bogus' as any)).toBe(false);
     expect(f.tm.lateEntryOverrideOf('no-such')).toBeNull();
     expect(f.tm.lateEntryOpenUntil('no-such')).toBeNull();
+  });
+
+  it('lateEntryClosedRecord (review fix S-SRV-1): the close AS RECORDED — a due close is NOT applied by it (no event), a copy', () => {
+    const f = tmField(12);
+    at(12);
+    f.bust(); f.bust();                                                       // 12 → 10 before 1:00 PM: nothing closes
+    at(13);
+    jest.setSystemTime(Date.now() + 5_000);                                   // 1:00:05 PM: due, not applied yet
+    expect(f.tm.lateEntryClosedRecord(f.tid)).toBeNull();
+    expect(f.closes).toEqual([]);
+    expect(f.t.lateEntryClosed ?? null).toBeNull();
+    const rec = f.tm.lateEntryClosedAtBubble(f.tid)!;                         // the applying read
+    expect(rec).toMatchObject({ trigger: 'not_before', alive: 10 });
+    expect(f.closes).toHaveLength(1);
+    expect(f.tm.lateEntryClosedRecord(f.tid)).toEqual(rec);
+    expect(f.tm.lateEntryClosedRecord(f.tid)).not.toBe(rec);                  // a copy
+    expect(f.tm.lateEntryClosedRecord('no-such')).toBeNull();
   });
 });
 
@@ -314,6 +342,7 @@ function world() {
     // The switch's pure pieces.
     QUALIFIER_LATE_REG_SWITCH_MAX_MS, denverClockText, qualifierLateRegReopenedText, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT,
     QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT, parseQualifierLateRegUntil, cleanQualifierLateRegBy,
+    qualifierLateRegClosedTimeText: QS.qualifierLateRegClosedTimeText,
     handForHandStates,
     handForHandEndReason: () => hfh.endReason,
     releaseHandForHand: (tid: string, why: string) => { released.push([tid, why]); handForHandStates.delete(tid); },
@@ -623,18 +652,72 @@ describe('mode "open" — reopens late entry and re-entry; every automatic close
     expect(x.w.m.qualifierLateRegBubble).toMatchObject({ noticed: 0, refusedBeforeConsume: 0 });
   });
 
-  it('a POST whose own read applies a close that was DUE (no tick yet) and then holds it open: the close\'s queued toast / lobby card are skipped (nobody is told "closed" after "open again")', async () => {
+  it('review fix S-SRV-1: a close that is DUE (no tick yet) is NOT applied by the POST\'s own read — "open" holds it open with no close recorded, no toast, no notice, no ticker event', async () => {
     const x = field(14, 4, H);                                                // noon, 10 alive (played above 10)
     x.qt.scheduledAt = iso(Date.now() - 2 * H - 5_000);                       // 1:00:05 PM: due, not applied yet
     expect(x.closeAudits()).toEqual([]);
+    const tmEvents: string[] = [];
+    x.w.tm.onEvent(x.tid, (ev: string) => { tmEvents.push(ev); });             // what the stream ticker would capture
     const r = x.w.post({ mode: 'open' });
     expect(r.body).toMatchObject({ changed: true, lateReg: { lateRegOpen: true, mode: 'open' } });
-    expect(x.closeAudits()).toHaveLength(1);                                 // the due close was recorded (by the read) …
+    expect(x.switchAudits()[0].d).toMatchObject({ before: { mode: 'auto', lateRegOpen: true, reason: null }, after: { mode: 'open', lateRegOpen: true } });
     await flush();
-    expect(x.toasts('late_reg_closed')).toEqual([]);                          // … but never told: it was reopened
+    expect(x.closeAudits()).toEqual([]);                                      // never recorded
+    expect(tmEvents).not.toContain('lateEntryClosedAtBubble');
+    expect(x.toasts()).toEqual([]);                                           // the rooms heard "open" and it is open, same end
     expect(x.updates().filter((d) => d.lateRegClosedReason === 'seat_bubble')).toEqual([]);
-    expect(x.w.logEvents('qualifier_late_reg_closed_notice_skipped')).toEqual([{ event: 'qualifier_late_reg_closed_notice_skipped', tournamentId: x.tid, why: 'reopened' }]);
-    expect(x.toasts('late_reg_reopened')).toHaveLength(2);
+    expect(x.updates().slice(-1)[0]).toMatchObject({ lateRegOpen: true, lateRegOverride: 'open' });
+    expect(x.w.logEvents('qualifier_late_reg_closed_notice_skipped')).toEqual([]);
+  });
+
+  it('review fix S-SRV-1: a close that is DUE and the director CLOSES: his close and his toast, never the seat_bubble notice / card', async () => {
+    const x = field(14, 4, H);
+    x.qt.scheduledAt = iso(Date.now() - 2 * H - 5_000);                       // 1:00:05 PM: due, not applied yet
+    const r = x.w.post({ mode: 'closed', by: BY });
+    expect(r.body).toMatchObject({ changed: true, lateReg: { lateRegOpen: false, lateRegClosedReason: 'director', mode: 'closed' } });
+    await flush();
+    expect(x.closeAudits()).toEqual([]);
+    expect(x.toasts().map(([room, , d]) => [room, d.kind, d.reason, d.message])).toEqual([
+      ['table:Q1', 'late_reg_closed', 'director', QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT],
+      ['table:Q2', 'late_reg_closed', 'director', QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT],
+    ]);
+    expect(x.updates().map((d) => d.lateRegClosedReason)).toEqual(['director']);
+    expect(x.item()).toMatchObject({ lateRegOpen: false, lateRegClosedReason: 'director', lateRegOverride: 'closed' });
+  });
+
+  it('review fix S-SRV-1: a close RECORDED earlier in the same event-loop turn (its notice still queued), then the switch: "closed" → notice skipped (replaced), the director\'s toast + card only; "open" → skipped (reopened), no "closed", no "open again"', async () => {
+    // closed
+    const a = field(14, 3);                                                   // 1:10 PM, 11 alive
+    a.bust('user-304');                                                       // 11 → 10: closed (seat_bubble), notice QUEUED
+    const ra = a.w.post({ mode: 'closed', by: BY });                         // same turn: before the notice runs
+    expect(ra.body).toMatchObject({ changed: true, lateReg: { lateRegClosedReason: 'director' } });
+    await flush();
+    expect(a.closeAudits()).toHaveLength(1);                                  // the elimination's close is a fact (audited)
+    expect(a.w.logEvents('qualifier_late_reg_closed_notice_skipped')).toEqual([{ event: 'qualifier_late_reg_closed_notice_skipped', tournamentId: a.tid, why: 'replaced' }]);
+    expect(a.toasts().map(([, , d]) => [d.kind, d.reason, d.message])).toEqual([
+      ['late_reg_closed', 'director', QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT],
+      ['late_reg_closed', 'director', QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT],
+    ]);
+    expect(a.updates().filter((d) => d.lateRegClosedReason === 'seat_bubble')).toEqual([]);
+    expect(a.updates().filter((d) => 'lateRegClosedReason' in d).slice(-1)[0]).toMatchObject({ lateRegClosedReason: 'director', lateRegOverride: 'closed' });
+    expect(a.w.m.qualifierLateRegBubble).toMatchObject({ noticed: 1, noticesSkipped: 1 });
+    // open
+    const b = field(14, 3);
+    b.bust('user-304');
+    const rb = b.w.post({ mode: 'open' });
+    expect(rb.body).toMatchObject({ changed: true, lateReg: { lateRegOpen: true, lateRegClosedReason: null } });
+    await flush();
+    expect(b.w.logEvents('qualifier_late_reg_closed_notice_skipped')).toEqual([{ event: 'qualifier_late_reg_closed_notice_skipped', tournamentId: b.tid, why: 'reopened' }]);
+    expect(b.toasts()).toEqual([]);                                           // never told "closed", still open until 2:00 PM
+    expect(b.updates().filter((d) => d.lateRegClosedReason === 'seat_bubble')).toEqual([]);
+    expect(b.item()).toMatchObject({ lateRegOpen: true, lateRegOverride: 'open' });
+    // A close whose notice DID go out first: "open" → "open again" (the rooms heard "closed").
+    const c = field(14, 3);
+    c.bust('user-304');
+    await flush();
+    expect(c.toasts('late_reg_closed')).toHaveLength(2);
+    c.w.post({ mode: 'open' });
+    expect(c.toasts('late_reg_reopened')).toHaveLength(2);
   });
 
   it('hand-for-hand engaged: ended at once (late_reg_open), recorded in the log / audit; with nothing engaged nothing is released', () => {
@@ -716,7 +799,7 @@ describe('mode "closed" — closed by the director, refused before any credit', 
 });
 
 describe('mode "auto" — the rules again, at once', () => {
-  it('after closed (before 1:00 PM, nothing due): reopened — toast + lobby with no override; then after 1:00 PM with 10 left a closed → auto CLOSES AT ONCE through the existing close (its own toast, no switch toast)', async () => {
+  it('after closed (before 1:00 PM, nothing due): reopened — toast + lobby with no override; then after 1:00 PM with 10 left a closed → auto CLOSES AT ONCE, QUIETLY (review fix S-SRV-2: still closed — no second toast, no close audit; the switch\'s lobby push + audit carry seat_bubble)', async () => {
     const x = field(14, 2, H);                                                // noon, 12 alive
     x.w.post({ mode: 'closed' });
     const r = x.w.post({ mode: 'auto' });
@@ -731,17 +814,18 @@ describe('mode "auto" — the rules again, at once', () => {
     expect(x.closeAudits()).toEqual([]);
     x.qt.scheduledAt = iso(Date.now() - 2 * H - 10 * M);
     await flush();
-    const switchToasts = x.toasts('late_reg_reopened').length;
+    const toastsBefore = x.toasts().length;
     const a = x.w.post({ mode: 'auto' });
     expect(a.body).toMatchObject({ changed: true, lateReg: { mode: 'auto', lateRegOpen: false, lateRegClosedReason: 'seat_bubble', override: null } });
-    expect(x.closeAudits()).toEqual([{ actor: 'SYSTEM', action: 'QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE', d: expect.objectContaining({ alive: 10, trigger: 'not_before', playerId: null }) }]);
+    expect(x.w.tm.lateEntryClosedAtBubble(x.tid)).toMatchObject({ alive: 10, trigger: 'not_before', playerId: null });
     await flush();
-    expect(x.toasts('late_reg_reopened')).toHaveLength(switchToasts);
-    const closedToasts = x.toasts('late_reg_closed').filter(([, , d]) => d.message !== QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT);
-    expect(closedToasts.map(([, , d]) => d.message)).toEqual([
-      'Late entry and re-entry are now closed: 10 players are left and the top 10 win seats.',
-      'Late entry and re-entry are now closed: 10 players are left and the top 10 win seats.',
-    ]);
+    expect(x.closeAudits()).toEqual([]);                                      // quiet: no QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE
+    expect(x.toasts().length).toBe(toastsBefore);                             // the rooms heard "closed by the director": still closed
+    expect(x.w.m.qualifierLateRegBubble).toMatchObject({ noticed: 0 });
+    expect(x.updates().slice(-1)[0]).toMatchObject({ lateRegOpen: false, lateRegClosedReason: 'seat_bubble', lateRegOverride: null });
+    expect(x.switchAudits().slice(-1)[0].d).toMatchObject({
+      mode: 'auto', changed: true, before: { mode: 'closed', lateRegOpen: false, reason: 'director' }, after: { mode: 'auto', lateRegOpen: false, reason: 'seat_bubble' },
+    });
     const alice = x.w.mkSocket('SA', ALICE, 'm-alice', 'Alice');
     await enter(alice);
     expect(last(x.w, 'SA')).toMatchObject({ success: false, reason: 'seat_bubble' });
@@ -803,6 +887,37 @@ describe('an "open" with an until — the ONE effective late-window end every ga
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('review fix S-SRV-3: an extension past 2:00 PM ended by "auto" (closed by the clock at once) is TOLD to the rooms (late_reg_closed, reason time); the extension running out by itself, and "auto" / "closed" after a clock close, stay silent', async () => {
+    const x = field(14, 3, 3 * H + 30 * M);                                   // 2:30 PM, closed by the clock
+    const until = x.start + 4 * H;                                            // 3:00 PM
+    x.w.post({ mode: 'open', until: iso(until), by: BY });
+    expect(x.toasts('late_reg_reopened')).toHaveLength(2);                    // "open again until 3:00 PM MT"
+    const r = x.w.post({ mode: 'auto', by: BY });
+    expect(r.body).toMatchObject({ changed: true, lateReg: {
+      mode: 'auto', lateRegOpen: false, lateRegClosedReason: 'time', lateRegClosedAt: iso(x.start + LATE), lateRegUntil: iso(x.start + LATE), override: null,
+    } });
+    const told = { message: qualifierLateRegClosedTimeText(x.start + LATE), kind: 'late_reg_closed', reason: 'time', tournamentId: x.tid, qualifierId: WEEKLY, at: expect.any(Number) };
+    expect(x.toasts('late_reg_closed').map(([room, , d]) => [room, d])).toEqual([['table:Q1', told], ['table:Q2', told]]);
+    expect(x.updates().slice(-1)[0]).toMatchObject({ lateRegOpen: false, lateRegClosedReason: 'time', lateRegUntil: iso(x.start + LATE), lateRegOverride: null });
+    // Silent: 'closed' then 'auto' after a clock close (the rooms already know it is closed).
+    const y = field(14, 3, 3 * H + 30 * M);
+    expect(y.w.post({ mode: 'closed' }).body).toMatchObject({ changed: true, lateReg: { lateRegClosedReason: 'director' } });
+    expect(y.w.post({ mode: 'auto' }).body).toMatchObject({ changed: true, lateReg: { lateRegOpen: false, lateRegClosedReason: 'time' } });
+    expect(y.toasts()).toEqual([]);
+    // Silent: the extension running out at its own until (as the 2:00 PM close always has).
+    const z = field(14, 3, 3 * H + 30 * M);
+    z.w.post({ mode: 'open', until: iso(until) });
+    const spy = jest.spyOn(Date, 'now').mockReturnValue(until + 1_000);
+    try {
+      expect(z.item()).toMatchObject({ lateRegOpen: false, lateRegClosedReason: 'time' });
+      expect(z.w.get().body.qualifiers[0]).toMatchObject({ lateRegOpen: false, lateRegClosedReason: 'time' });
+    } finally {
+      spy.mockRestore();
+    }
+    await flush();
+    expect(z.toasts('late_reg_closed')).toEqual([]);
   });
 
   it('an until EARLIER than 2:00 PM shortens the window (closed by "time" at it); an until moved while open is changed + told again; the same until again is unchanged', async () => {
@@ -939,7 +1054,12 @@ describe('wiring + locks', () => {
       'finishedInSeatPlaces', 'lateRegSwitch', 'late_reg_open', 'Late entry and re-entry are now closed by the tournament director.',
       'Late entry and re-entry were closed by the tournament director.', 'Late entry and re-entry are open again until',
       'qualifier_late_reg_closed_notice_skipped', 'lateEntryOpenUntil',
+      // Review fixes S-SRV-1 / S-SRV-3.
+      'lateEntryClosedRecord', 'noticesSkipped', 'Late entry and re-entry are now closed: it is past the normal',
     ]) expect({ tok, inManifest: manifest.split(/\r?\n/).includes(tok) }).toEqual({ tok, inManifest: true });
+    // S-SRV-1: the POST's "before" read is the non-applying one; the queued close notice re-checks the close it noted.
+    expect(SWITCH).toContain('const before = qualifierLateRegStatus(qualId, qt, now, false);');
+    expect(fnSrc('function noteQualifierLateRegClosedAtBubble(')).toContain('sameAutomaticLateRegClose(cur, data)');
   });
 
   it('the switch slice resolves nothing it relies on to an inert stub', () => {

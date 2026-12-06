@@ -154,6 +154,10 @@ const CODE = [
   // bubble: the per-event bubble TournamentManager asks, and the close's notice.
   optFnSrc('function qualifierLateEntryBubbleOf('),
   optFnSrc('function noteQualifierLateRegClosedAtBubble('),
+  // 2026-12-06 switch review fix (S-SRV-1) — the notice re-checks the close it noted (the
+  // director's switch may have reopened / replaced it first): its map and its test.
+  slice('const qualifierLateRegCloseNoticesPending = new Map', ';\n'),
+  fnSrc('function sameAutomaticLateRegClose('),
 ].join('\n');
 /**
  * Review fix-up (ff9a1cb) — the REAL tournament deal hold (it used to be a stub

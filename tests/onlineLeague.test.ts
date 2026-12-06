@@ -268,6 +268,9 @@ const CODE = [
   slice("app.post('/api/qualifiers/overflow'", '\n});\n'),
   fnSrc('function qualifierLateEntryBubbleOf('),
   fnSrc('function noteQualifierLateRegClosedAtBubble('),
+  // 2026-12-06 switch review fix (S-SRV-1) — the notice re-checks the close it noted.
+  slice('const qualifierLateRegCloseNoticesPending = new Map', ';\n'),
+  fnSrc('function sameAutomaticLateRegClose('),
   // 2026-11-21 — the Online League's health counters and the REST lobby list.
   slice('const onlineLeagueStats = {', ';\n'),
   slice("app.get('/api/qualifier-tournaments', ", '\n});\n'),
