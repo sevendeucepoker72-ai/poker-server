@@ -2014,7 +2014,8 @@ qualifier_prestart_cancelled
 qualifier_tables_open_closed
 
 # 2026-10-24 (owner 2026-10-23: "Build it for Sunday") — HAND-FOR-HAND at an online
-# qualifier's seat bubble (late registration closed, 2+ tables, alive = the seat
+# qualifier's seat bubble (late registration settled: closed by the clock or early, or -
+# 2026-12-06 - the early close ARMED from 1:00 PM; 2+ tables, alive = the seat
 # package's last paid place + 1): every table plays ONE hand per round and waits
 # for the others; a 4-minute watchdog releases every held table (fail open); busts
 # of the same round are placed by their starting stack and told only then. Runtime
@@ -2036,11 +2037,11 @@ insurance_clawback_refund_2026_10_24
 minPlayers: 9,
 minPlayers: 6,
 # 2026-10-24 (owner 2026-10-23: "Fix both") - online qualifier late entry AND re-entry close
-# at the SEAT BUBBLE (or 2:00 PM, whichever comes first): TournamentManager records the close
-# inside the elimination that reached it; every later late entry / re-entry is refused
-# registration_closed (reason seat_bubble) before any credit is consumed; durable audit;
-# room toast kind late_reg_closed; lobby item lateRegClosesAtBubble + lateRegOpen; hand-for-hand
-# engages at once when the bubble is reached inside the window.
+# EARLY (or at 2:00 PM, whichever comes first; the WHEN moved 2026-12-06, below - it was the
+# seat bubble at any time): TournamentManager records the close; every later late entry /
+# re-entry is refused registration_closed (reason seat_bubble, the kept code) before any credit
+# is consumed; durable audit; room toast kind late_reg_closed; lobby item lateRegClosesAtBubble
+# + lateRegOpen; hand-for-hand treats the close as late registration settled.
 qualifier_late_reg_closed_at_bubble
 QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE
 lateRegClosesAtBubble
@@ -2057,7 +2058,14 @@ lateRegCloseAtPlayersLeft
 lateRegCloseArmed
 qualifier_late_reg_close_tick_failed
 bustsReentered
-every player left wins a seat
+# 2026-12-06 review fix-up - the refusal says the field is down to the seat-winning PLACES (the
+# master's 10-seat cap / suspension pass-down mean not every player left is sure of a seat; the
+# retired token was "every player left wins a seat"). The start + early-rooms 'running' updates
+# carry the three fields too, and every elimination of a running qualifier pushes the lobby its
+# live playersLeft (one push per bust check, outside it).
+the field is down to the seat-winning places
+qualifier_players_left_push_failed
+playersLeftPushes
 # 2026-10-24 (owner 2026-10-23: "Fix both") - a RUNNING qualifier's fairness seeds are held
 # until it ends: /api/fairness serves the hash with seed:null + seedHeld:true (deckCommitment
 # carries seedHeld:true); every seed verifies once the qualifier ends. Lobby flag seedsHeldUntilEnd.

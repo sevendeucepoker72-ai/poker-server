@@ -655,6 +655,10 @@ export const QUALIFIER_LATE_REG_CLOSE_NOT_BEFORE_MS = 2 * 60 * 60 * 1000;
  * that is not before the late window's end — an Online League night (late entry until
  * 1 hour after its start, notBefore 2 hours after) never has one. `openUntil` = the
  * event's lateRegUntil (qualifierWindows). Pure.
+ * Review note (2026-12-06): before this rule a 1-seat event (the TOC) closed at 2 left
+ * (seatsForTop + 1); now it has no early close. Moot online today: the master gives a TOC
+ * no scheduled time (poker-api qualifiers.js computeScheduledAt returns null for 'toc')
+ * and parseMasterSchedule drops an entry without one, so no TOC reaches this server.
  */
 export function qualifierLateRegCloseRule(scheduledAt: number, type: unknown, seatsForTop: number): { closeAtAlive: number; notBefore: number; openUntil: number } | null {
   if (typeof scheduledAt !== 'number' || !Number.isFinite(scheduledAt)) return null;
@@ -668,9 +672,14 @@ export function qualifierLateRegCloseRule(scheduledAt: number, type: unknown, se
 /**
  * The refusal of a late entry / re-entry after the early close (qualifierRegistrationResult
  * `registration_closed`, reason 'seat_bubble' — the code clients key on is kept). True by the
- * rule: it closes only at seatsForTop or fewer left, and the field only shrinks after it.
+ * rule: it closes only at seatsForTop (the LAST place that wins a seat) or fewer left, and the
+ * field only shrinks after it, so every player left finishes inside the seat-winning places.
+ * Review fix-up (2026-12-06) — it says PLACES, not "every player left wins a seat": the master
+ * does not guarantee each of those players a seat (the 10-seat yearly cap and a suspended
+ * finisher pass a place's seat down — poker-api championshipCap.awardSeatPackageWithPassdown —
+ * and a sparse package can have a place inside its range that wins 0).
  */
-export const QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT = 'Late entry and re-entry are closed: every player left wins a seat.';
+export const QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT = 'Late entry and re-entry are closed: the field is down to the seat-winning places.';
 /** What every table room of the event is told at the close (the existing 'serverAnnouncement' toast, kind 'late_reg_closed'). */
 export function qualifierLateRegClosedText(alive: number, seatsForTop: number): string {
   return `Late entry and re-entry are now closed: ${alive} players are left and the top ${seatsForTop} win seats.`;

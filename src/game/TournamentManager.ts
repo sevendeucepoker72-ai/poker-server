@@ -1852,8 +1852,14 @@ export class TournamentManager {
    *    them tied (the existing tie rule; a qualifier's pool is 0).
    *  - eliminationOrder: the members' slots are refilled worst place first.
    * Only the members' own numbers are permuted, so places stay a permutation of
-   * 1..N, everyone once (the place range is fixed: hand-for-hand runs only after
-   * the late close). No chip or credit moves. Returns every member's
+   * 1..N, everyone once. The members are re-placed among their place numbers AS
+   * THEY STAND AT THE SETTLE: since 2026-12-06 hand-for-hand can run while late
+   * entry is still open (from 1:00 PM at the bubble, the close ARMED), so a late
+   * entry / re-entry during a round can shift places before this runs (a late
+   * entrant moves every busted place down one; a re-entrant frees his place and
+   * everyone who busted after him moves down one — shiftBustedPlaces keeps 1..N
+   * either way). index.ts drops a round bust who re-entered before the settle
+   * (still alive: not a member here, never told). No chip or credit moves. Returns every member's
    * {playerId, from, to}, best place first.
    */
   placeSimultaneousBusts(

@@ -483,7 +483,10 @@ describe('LB9 — lateEntryCloseArmed (index.ts hand-for-hand reads it as "late 
 
 describe('LB10 — the player-facing sentences (plain ASCII, short)', () => {
   it('the refusal and the room notice', () => {
-    expect(QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT).toBe('Late entry and re-entry are closed: every player left wins a seat.');
+    // Review fix-up (2026-12-06) — PLACES, true by construction: the master's 10-seat cap and a
+    // suspended finisher pass a place's seat down, so "every player left wins a seat" could be false.
+    expect(QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT).toBe('Late entry and re-entry are closed: the field is down to the seat-winning places.');
+    expect(QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT).not.toContain('wins a seat');
     expect(qualifierLateRegClosedText(10, 10)).toBe('Late entry and re-entry are now closed: 10 players are left and the top 10 win seats.');
     for (const s of [QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT, qualifierLateRegClosedText(10, 10)]) {
       expect(s.length).toBeLessThanOrEqual(200);

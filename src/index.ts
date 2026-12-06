@@ -4563,8 +4563,11 @@ const qualifierLateEntries = { seated: 0, refundedNoSeat: 0, reentrySeatedOnBust
  * refusedBeforeConsume = taps refused before any credit was consumed;
  * refundedAfterConsume = entries refused after their consume (the close landed
  * while the master answered) — every one refunded; noticeErrors should stay 0.
+ * 2026-12-06 review fix-up — playersLeftPushes = lobby pushes of the live
+ * players-left count after an elimination (pushQualifierPlayersLeftSoon);
+ * playersLeftPushErrors should stay 0.
  */
-const qualifierLateRegBubble = { noticed: 0, refusedBeforeConsume: 0, refundedAfterConsume: 0, noticeErrors: 0 };
+const qualifierLateRegBubble = { noticed: 0, refusedBeforeConsume: 0, refundedAfterConsume: 0, noticeErrors: 0, playersLeftPushes: 0, playersLeftPushErrors: 0 };
 
 /** R2 — the master's registration row for this event (so the master knows who entered). Fire-and-forget. */
 function persistQualifierRegistration(qt: QualifierTournamentReg, masterId: string): void {
@@ -4594,6 +4597,65 @@ function broadcastQualifierUpdate(qualId: string, qt: QualifierTournamentReg, ex
     ...((!!qt.tournamentId && tournamentManager.getTournament(qt.tournamentId)?.pauseReason === 'prestart') ? qualifierTablesOpenFields(qt) : {}),
     ...(extra || {}),
   });
+}
+
+/**
+ * 2026-12-06 review fix-up (F2) — the three additive early-close fields of an
+ * event (lateRegCloseNotBefore, lateRegCloseAtPlayersLeft, playersLeft: the list
+ * item's values, exactly as broadcastQualifierUpdate sends them) for the two
+ * 'running' qualifierTournamentUpdate emits that do not go through
+ * broadcastQualifierUpdate (the start in tickQualifierAutoStart and the early
+ * rooms' openQualifierTablesEarly). {} if anything throws: those emits must
+ * never fail (the start path is uncaught on purpose — qualifierLifecycleS1).
+ */
+function qualifierUpdateCloseRuleFields(qualId: string, qt: QualifierTournamentReg): Record<string, unknown> {
+  try {
+    const item = qualifierListItem(qualId, qt, Date.now(), null);
+    return {
+      lateRegCloseNotBefore: item.lateRegCloseNotBefore ?? null,
+      lateRegCloseAtPlayersLeft: item.lateRegCloseAtPlayersLeft ?? null,
+      playersLeft: item.playersLeft ?? null,
+    };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * 2026-12-06 review fix-up (F1) — the lobby's live `playersLeft` follows every
+ * ELIMINATION of a running qualifier: one qualifierTournamentUpdate
+ * (broadcastQualifierUpdate — the same payload as a registration's) per event
+ * per turn of the event loop, OUTSIDE the bust check (setImmediate), so a bust
+ * check that eliminates several players pushes once with the count after all of
+ * them. Before, the push only followed a registration / late entry / re-entry /
+ * the close, and a lobby card read e.g. 12 left while 10 were (the list item —
+ * GET /api/qualifier-tournaments and the socket list — was always fresh).
+ * Called from the bootstrap listener's 'playerEliminated' branch. Never throws.
+ * Health r2Play.qualifiers.lateRegBubble.{playersLeftPushes, playersLeftPushErrors}.
+ */
+const qualifierPlayersLeftPushPending = new Set<string>();
+function pushQualifierPlayersLeftSoon(tournamentId: string): void {
+  try {
+    if (qualifierPlayersLeftPushPending.has(tournamentId) || !qualifierOfTournament(tournamentId)) return;
+    qualifierPlayersLeftPushPending.add(tournamentId);
+    setImmediate(() => {
+      qualifierPlayersLeftPushPending.delete(tournamentId);
+      try {
+        const q = qualifierOfTournament(tournamentId);
+        // A finished / cancelled event already told its lobbies (status 'finished').
+        if (!q || q.qt.status !== 'running') return;
+        broadcastQualifierUpdate(q.qualId, q.qt);
+        qualifierLateRegBubble.playersLeftPushes++;
+      } catch (e: any) {
+        qualifierLateRegBubble.playersLeftPushErrors++;
+        console.error(`[Qualifier] ${JSON.stringify({ event: 'qualifier_players_left_push_failed', tournamentId, error: String(e?.message || e) })}`);
+      }
+    });
+  } catch (e: any) {
+    qualifierPlayersLeftPushPending.delete(tournamentId);
+    qualifierLateRegBubble.playersLeftPushErrors++;
+    console.error(`[Qualifier] ${JSON.stringify({ event: 'qualifier_players_left_push_failed', tournamentId, error: String(e?.message || e) })}`);
+  }
 }
 
 /** R2 — give back a FIRST entry's consumed credit (the entry did not happen). Audited; never throws. */
@@ -5998,6 +6060,9 @@ function tickQualifierAutoStart(now: number = Date.now()): void {
         tableCount: result.tableCount,
         registeredCount: playerCount,   // R2 (C3) — numbers
         players: playerCount,
+        // 2026-12-06 review fix-up (F2) — additive: the early-close rule + players left, as
+        // every broadcastQualifierUpdate payload carries them ({} if they cannot be read).
+        ...qualifierUpdateCloseRuleFields(qualId, qt),
       });
     } else {
       qt.status = 'registering'; // revert on failure
@@ -6319,6 +6384,8 @@ function openQualifierTablesEarly(qualId: string, qt: QualifierTournamentReg, sc
   io.emit('qualifierTournamentUpdate', {
     qualifierId: qualId, status: 'running', tournamentId, playerCount: qt.players.length, tableCount: result.tableCount,
     registeredCount: qt.players.length, players: qt.players.length, tablesOpen: true, dealsAt: dealsAtIso,
+    // 2026-12-06 review fix-up (F2) — additive: the early-close rule + players left ({} if unreadable).
+    ...qualifierUpdateCloseRuleFields(qualId, qt),
   });
   console.log(`[Qualifier] ${JSON.stringify({
     event: 'qualifier_tables_opened_early', qualifierId: qualId, tournamentId, tables: result.tableCount,
@@ -29394,6 +29461,10 @@ function bootstrapTournamentTables(tournamentId: string, tableIds: string[], opt
       }
       // Check table rebalancing after elimination
       handleTableRebalance(tournamentId);
+      // 2026-12-06 review fix-up (F1) — a qualifier's lobby card follows the live players-left
+      // count (one push per event per bust check, outside it; non-qualifiers: nothing). Never
+      // throws into an elimination.
+      try { pushQualifierPlayersLeftSoon(tournamentId); } catch (_) { /* never */ }
     }
     if (event === 'tournamentFinished') {
       void payTournamentPrizes(data).catch(() => {}); // funded prize payouts + staking settlement (mint-free, idempotent)

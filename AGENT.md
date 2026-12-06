@@ -168,7 +168,7 @@ See `src/index.ts`. Key events:
 | `QUALIFIER_BREAKS` | Optional (unset = ON) | Online qualifier scheduled breaks (2026-10-23, lifecycle S3; section "Online qualifier CLOCK, BREAKS, PAUSE"): a 5-minute break after every 5th level. **`0` = OFF** (levels run back to back, as before S3); anything else = on. Only the value AT BOOT (a restart cancels a running qualifier). While the server runs: **`POST /api/qualifiers/breaks` `{"on": 0}`** (or 1 / true / false) + header `X-Internal-Token` (no token configured → always 403). Read at each level boundary; turning it off never ends a break already running (`POST /api/qualifiers/pause {"paused":false}` does). Shown as `r2Play.qualifiers.breaks.on` on `/api/health` |
 | `QUALIFIER_TEST_TIME_SCALE` | **Never set on Railway** (rig only) | Divides the qualifier ENGINE's level and break lengths (60 = a 12-minute level runs 12 s, the break 5 s) so the local rig can play a whole event in minutes. Inert by construction in production: `qualifierTestTimeScale` answers 1 whenever `NODE_ENV=production` or ANY Railway runtime variable is set (`RAILWAY_ENVIRONMENT`, `_NAME`, `_ID`, `RAILWAY_PROJECT_ID`, `RAILWAY_SERVICE_ID`, `RAILWAY_DEPLOYMENT_ID` — nixpacks does not set NODE_ENV). Clamped 1..120; the lobby's advertised 12-minute levels never change. Shown as `r2Play.qualifiers.testTimeScale` on `/api/health` (must read 1 in prod) |
 | `QUALIFIER_TABLES_OPEN_BEFORE_MIN` | Optional (default 10) | Online qualifier EARLY ROOMS (2026-10-23, lifecycle S4; section "Online qualifier EARLY ROOMS (T-10)"): this many minutes before the start the tables open, the online registrants sit down and the tournament is HELD (no card, no blind clock) until the start second, when the no-shows are released and refunded as before and every table is dealt. Clamped 0..30, garbage → 10; **`0` = OFF** = the 11:00 start of before (with S1's on-time timer). Only the value AT BOOT (a restart cancels a running qualifier). While the server runs: **`POST /api/qualifiers/tables-open` `{"minutes": 0}`** + header `X-Internal-Token` (no token configured → always 403); send it BEFORE 10:50 MT to stop the early open (a hold already open still deals at 11:00). AFTER the open, **`{"minutes": 0, "closeOpen": true}`** also undoes every open hold (its tables close, nothing was dealt, every registration and credit kept; the event starts at 11:00 the old way) — S4 review fix-up. Shown as `r2Play.qualifiers.preStart.leadMin` |
-| `QUALIFIER_HAND_FOR_HAND` | Optional (unset = ON) | Online qualifier HAND-FOR-HAND at the seat bubble (2026-10-24, owner 2026-10-23; section "Online qualifier HAND-FOR-HAND at the seat bubble"): after the late close, with 2+ tables and alive = the seat package's last paid place + 1 (Sunday: 11), every table plays one hand per round and waits for the others; same-hand busts are placed by starting stack. **`0` = OFF** (every table deals on its own, busts placed by bust order, as before); anything else = on. Only the value AT BOOT (a restart cancels a running qualifier). While the server runs: **`POST /api/qualifiers/hand-for-hand` `{"on": 0}`** (or 1 / true / false) + header `X-Internal-Token` (no token configured → always 403); OFF releases an engaged event at once, ON also re-arms an event its watchdog tripped (a round stalled 90 s past the 4-minute mark, or past the 10-minute hard cap — a slow round that is still moving is never tripped). Shown as `r2Play.qualifiers.handForHand.on` on `/api/health` |
+| `QUALIFIER_HAND_FOR_HAND` | Optional (unset = ON) | Online qualifier HAND-FOR-HAND at the seat bubble (2026-10-24, owner 2026-10-23; section "Online qualifier HAND-FOR-HAND at the seat bubble"): once late registration is SETTLED — after the late close (2:00 PM or the early close) OR, since 2026-12-06, from 1:00 PM once the early close is ARMED (late entry may still be open at 11; a late entry back to 12 ends it, `not_bubble`) — with 2+ tables and alive = the seat package's last paid place + 1 (Sunday: 11), every table plays one hand per round and waits for the others; same-hand busts are placed by starting stack. **`0` = OFF** (every table deals on its own, busts placed by bust order, as before); anything else = on. Only the value AT BOOT (a restart cancels a running qualifier). While the server runs: **`POST /api/qualifiers/hand-for-hand` `{"on": 0}`** (or 1 / true / false) + header `X-Internal-Token` (no token configured → always 403); OFF releases an engaged event at once, ON also re-arms an event its watchdog tripped (a round stalled 90 s past the 4-minute mark, or past the 10-minute hard cap — a slow round that is still moving is never tripped). Shown as `r2Play.qualifiers.handForHand.on` on `/api/health` |
 | `ALLIN_INSURANCE` | **Leave unset** (owner 2026-10-24: "Turn it off") | `1` turns the all-in insurance (cash-out) offer back on at cash / private / club Hold'em tables. Hard rule 30. |
 | `BOT_STACK_CAP_BUYINS` | **Leave unset** (owner 2026-10-24: "No limit at all") | A whole number N >= 1 brings back the ring-table bot reset: a bot above N buy-ins drops to one buy-in at the next hand. Unset / 0 / junk = bots keep every chip they win. Hard rule 28 (b). |
 | `CASH_TABLE_TARGET_OCCUPIED` | Optional (default **7**, owner 2026-11-25: "Lets make it to where bots auto fill room to 7 players"; was 5) | How many SEATED players (people count) the bots top a cash / home-game / club table up to once someone sits there: at the sit-down and at every hand boundary (`fillWithAI`), trimmed back to it between hands as more people sit (`trimExcessAI`). One takeable seat is always left open, so a 9-max shows 7 seated and 2 open and a table capped lower (home game / club `maxSeats`, 5-card draw 6, 6-card Omaha 6, stud 8) fills to its cap - 1. A whole number 2..8; unset / junk = 7. A table nobody sits at keeps the heartbeat floor of 3 (`LIVE_ROOM_MIN_OCCUPIED`, not an env). Tournament, qualifier, league and quick-game tables never use it. Changing it restarts the service (hard rule 36). Test: `tests/botFillTarget7.test.ts`. |
@@ -275,16 +275,21 @@ credits and each entry consume a credit". Each rule is ONE constant in
   long after its start, or an event still waiting for 2 players is cancelled
   `removed_from_schedule` early (a RUNNING event is never affected).
   **2026-10-24 (owner 2026-10-23: "Fix both"): late entry and re-entry ALSO
-  close the moment the SEAT BUBBLE is reached, whichever comes first** — see
-  "Online qualifier LATE CLOSE AT THE SEAT BUBBLE, HELD SEEDS, HELP TOOLS OFF"
-  below. `lateRegUntil` / `signupClosesAt` stay the 2:00 PM contract; the lobby's
-  `lateRegOpen` / `signupOpen` say whether it is open NOW.
+  close EARLY, whichever comes first** — see "Online qualifier LATE CLOSE AT
+  THE SEAT BUBBLE, HELD SEEDS, HELP TOOLS OFF" below. (Until 2026-12-06 the
+  early close was the moment the SEAT BUBBLE, `seatsForTop + 1`, was reached,
+  at any time — SUPERSEDED, next paragraph.) `lateRegUntil` / `signupClosesAt`
+  stay the 2:00 PM contract; the lobby's `lateRegOpen` / `signupOpen` say
+  whether it is open NOW.
   **2026-12-06 (owner: "Late entry shouldn't close until atleast 1pm and after
   that when it reach 10 players"): the early close is NOT before 1:00 PM
   (scheduledAt + 2 h) and then at `seatsForTop` left (Sunday: 10), not
-  `seatsForTop + 1`.** The lobby / update payloads carry it as
-  `lateRegCloseNotBefore` (ISO) + `lateRegCloseAtPlayersLeft`, plus
-  `playersLeft` (alive while running). Same section, 2026-12-06 sub-section.
+  `seatsForTop + 1`.** It is checked at every elimination, by the 30 s
+  qualifier tick (a field already at 10 or fewer at 1:00 PM) and before any
+  credit is consumed on a late entry / re-entry tap. The lobby / update
+  payloads carry it as `lateRegCloseNotBefore` (ISO) +
+  `lateRegCloseAtPlayersLeft`, plus `playersLeft` (alive while running; pushed
+  after every elimination). Same section, 2026-12-06 sub-section (A2).
 - `QUALIFIER_MAX_REENTRIES` (null = no cap): a busted entrant re-enters as
   often as he holds an unused credit of the tier. Every entry (the first and
   each re-entry) consumes exactly ONE credit through the master's atomic
@@ -1280,12 +1285,14 @@ hand-for-hand =====`) plus the pure `qualifierSchedule.ts` helpers and
     + 180 min — 2:00 PM Denver on Sunday) **OR, since 2026-10-24, late entry
     closed AT THE SEAT BUBBLE** (`handForHandInputs.lateRegClosed` =
     `TournamentManager.lateEntryClosedAtBubble(tid)`; section "Online qualifier
-    LATE CLOSE AT THE SEAT BUBBLE …" below) — so when the bubble is reached
-    inside the window the gate engages at the next hand boundary. After the
-    close no late entry or re-entry can shift a place, so re-placing a round's
-    busts among their own numbers keeps places a permutation of 1..N. A registry
-    row with no `scheduledAt` gives NaN: it never engages (and never closes at
-    the bubble either);
+    LATE CLOSE AT THE SEAT BUBBLE …" below). After a close no late entry or
+    re-entry can shift a place. (Since 2026-12-06 that close comes at
+    `seatsForTop` left, past the bubble, so the ARMED clause below is what
+    engages at the bubble inside the window — and THEN a late entry / re-entry
+    can still shift places during a round: re-placing a round's busts among
+    their own numbers AS THEY STAND AT THE SETTLE still keeps places a
+    permutation of 1..N, rebalanceSafety H22.) A registry row with no
+    `scheduledAt` gives NaN: it never engages (and never closes early either);
     **2026-12-06: OR the early close is ARMED** (`handForHandInputs.lateRegCloseArmed`
     = `TournamentManager.lateEntryCloseArmed(tid)`: the event has a close rule
     and now >= its 1:00 PM `notBefore`). Since the close moved to `seatsForTop`
@@ -1398,8 +1405,11 @@ hand-for-hand =====`) plus the pure `qualifierSchedule.ts` helpers and
   `serverAnnouncement` {kind:'hand_for_hand', on:false} "Hand-for-hand is over:
   normal play resumes." and every held table is kicked): `bubble_burst` (alive <=
   seatsForTop), `one_table`, `switch_off`, `tournament_over`, `watchdog`,
-  `error`, `not_bubble` (alive went ABOVE the bubble — a late entry that committed
-  just after the close; it re-engages at 11).
+  `error`, `not_bubble` (alive went ABOVE the bubble — since 2026-12-06 the normal
+  path is a late entry / re-entry between 1:00 PM and the early close that lifts
+  the field from 11 to 12 while hand-for-hand is engaged with the close ARMED;
+  before that, a late entry that committed just after the close; it re-engages
+  at 11, so each such entry costs every room one OFF and one ON toast).
 - **Watchdog — fail OPEN, but never on a hand that is still moving (review
   fix-up).** A round not settled `watchdogMs` (240 000 ms;
   `qualifierHandForHandWatchdogMs(qualifierTestTimeScale)` — the rig scale divides
@@ -1550,17 +1560,21 @@ hand-for-hand =====`) plus the pure `qualifierSchedule.ts` helpers and
 Owner 2026-10-23: "Fix both" (the late-reg close at the seat bubble and the
 running qualifier's fairness seeds), "Turn all off" (every help tool at a
 qualifier table), "Use the suggestions" (the rules page). The published rules
-(poker-3d `src/content/qualifierRules.js`): "Late entry and re-entry close at
-2:00 PM MT, or as soon as the seat bubble is reached, whichever comes first."
-and "For this qualifier, the seat bubble is reached when {bubble} players are
-left." All qualifiers (weekly and monthly), like hand-for-hand.
+(poker-3d `src/content/qualifierRules.js`, 2026-10-24 wording — kept there only
+for an older server): "Late entry and re-entry close at 2:00 PM MT, or as soon as
+the seat bubble is reached, whichever comes first." and "For this qualifier, the
+seat bubble is reached when {bubble} players are left." All qualifiers (weekly
+and monthly), like hand-for-hand. **2026-12-06: the WHEN of (A) is SUPERSEDED by
+(A2) below** (not before 1:00 PM, then at `seatsForTop` left — poker-3d local
+commit fc55b12, not deployed, words it from the new lobby fields).
 
 **(A) Late entry + re-entry close at the seat bubble.** The interpretation
 (implemented exactly; change it only with the owner):
 
-- The bubble = `seatsForTop + 1`, read LIVE from the event's seat package at each
-  elimination (`qualifierLateEntryBubbleOf`; Sunday's top 10 → 11; the weekly
-  default top 3 → 4; the monthly top 6 → 7).
+- (2026-10-24; SUPERSEDED 2026-12-06 by (A2): the count is now `seatsForTop`,
+  and only from `scheduledAt + 2 h`.) The bubble = `seatsForTop + 1`, read LIVE
+  from the event's seat package at each elimination (`qualifierLateEntryBubbleOf`;
+  Sunday's top 10 → 11; the weekly default top 3 → 4; the monthly top 6 → 7).
 - The bubble is REACHED by an ELIMINATION that takes the alive count from above
   the bubble to the bubble or below, while `now <= lateRegUntil`.
 - Review fix-up (2026-10-24): precisely, by an elimination that leaves the alive
@@ -1653,7 +1667,9 @@ How:
   window, the gate engages at the next hand boundary (alive === 11, alive > 9, two
   or more tables). A skip past the bubble (12 → 10) closes late entry but never
   engages hand-for-hand, as before. The engaged log carries
-  `lateRegClosedAtBubble`.
+  `lateRegClosedAtBubble`. **2026-12-06:** settled = closed OR
+  `lateRegCloseArmed === true` (now >= `notBefore`, 1:00 PM) OR after 2:00 PM —
+  see (A2) and the HAND-FOR-HAND section.
 - **Health:** `r2Play.qualifiers.lateRegBubble` = {closed, resolverErrors,
   lockRefusals, noticed, refusedBeforeConsume, refundedAfterConsume,
   noticeErrors}. `resolverErrors` and `noticeErrors` should stay 0; `closed` is 0
@@ -1668,7 +1684,9 @@ How:
 - **Manifest:** `qualifier_late_reg_closed_at_bubble`,
   `QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE`, `lateRegClosesAtBubble`,
   `late_reg_closed`, `lateEntryPeakAlive`.
-- **Risks (by design):** players who busted before the bubble and still hold
+- **Risks (by design):** (2026-10-24 wording; since 2026-12-06 read "before the
+  close" for "before the bubble", and the close cannot come before 1:00 PM) players
+  who busted before the bubble and still hold
   credits can no longer re-enter, even before 2 PM; hand-for-hand can start
   earlier and last longer (lower blinds) — the 4-minute watchdog (extended up to
   10) and `{"on":0}` cover a slow bubble. A package changed mid-event: an earlier
@@ -1709,9 +1727,15 @@ stands.
   not run yet. Every path emits the same `'lateEntryClosedAtBubble'` {…,
   `trigger`} → the same log / audit / toast / lobby update.
 - **Refusal text** (`QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT`): "Late entry and
-  re-entry are closed: every player left wins a seat." (true by the rule; reason
-  code `seat_bubble` kept for clients). The room toast
-  (`qualifierLateRegClosedText`) is unchanged.
+  re-entry are closed: the field is down to the seat-winning places." (reason
+  code `seat_bubble` kept for clients). Review fix-up (same day): the first
+  wording, "every player left wins a seat", was NOT true by construction — the
+  master's 10-seat yearly cap and a suspended finisher pass a place's seat down
+  (poker-api `championshipCap.awardSeatPackageWithPassdown`), and a sparse package
+  can hold a place inside its range that wins 0. "Down to the seat-winning
+  places" is exactly what the rule guarantees (alive <= the last seat place). The
+  room toast (`qualifierLateRegClosedText`) is unchanged ("N players are left and
+  the top M win seats" — a statement about places too).
 - **Audit / log** `QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE` /
   `qualifier_late_reg_closed_at_bubble`: `bubble` now = `seatsForTop` (the close
   count), plus additive `notBefore` (ISO) and `trigger` ('elimination' |
@@ -1720,8 +1744,33 @@ stands.
   routes; `broadcastQualifierUpdate` payloads): `lateRegCloseNotBefore` (ISO |
   null), `lateRegCloseAtPlayersLeft` (int | null; both null = no early close),
   `playersLeft` (alive while running, else null). `lateRegClosesAtBubble` is kept
-  as is (capability flag; poker-3d's rules text still describes the old bubble —
-  client update open).
+  as is (capability flag, still `true` on every non-league item; poker-3d local
+  commit fc55b12 — not deployed — reads the two new fields and, when they are
+  sent as null, words the 2:00 PM close whatever the flag says; the live
+  b365cdf still words the old bubble). Review fix-ups (same day): (F2) the two
+  'running' `qualifierTournamentUpdate` emits that do not go through
+  `broadcastQualifierUpdate` — the start (`tickQualifierAutoStart`) and the early
+  rooms (`openQualifierTablesEarly`) — spread the same three fields
+  (`qualifierUpdateCloseRuleFields`: the list item's values, `{}` if unreadable,
+  never throws); (F1) every ELIMINATION of a running qualifier pushes the lobby
+  its live `playersLeft` (`pushQualifierPlayersLeftSoon`, called from the
+  bootstrap listener's `'playerEliminated'` branch after the rebalance: one
+  `broadcastQualifierUpdate` per event per bust check, in a `setImmediate` —
+  never inside the bust check; nothing for a non-qualifier or a finished event;
+  health `lateRegBubble.playersLeftPushes` / `playersLeftPushErrors`, log
+  `qualifier_players_left_push_failed`). Before, the push only followed a
+  registration / entry / close, so a card could read 12 left while 10 were
+  (the list item itself was always fresh; poker-3d merges a push's fields only
+  when sent and re-reads the list on a status change).
+- **Events with fewer than 2 seat places** (the TOC, seatsForTop 1): before
+  2026-12-06 the resolver gave `{closeAtAlive: 2}` (late entry closed at heads-up
+  inside the window); now `qualifierLateRegCloseRule` is null (the owner's rule
+  read literally: "at 1 left" is the finish), so a TOC would keep late entry open
+  until its clock. Moot online: the master gives a TOC no `scheduled_at` (poker-api
+  `qualifiers.js computeScheduledAt` → null for `'toc'`) and `parseMasterSchedule`
+  drops an entry without a time — the test fixture's real master answer carries
+  one exactly like that. Its lobby item would still say `lateRegClosesAtBubble:
+  true` with both new fields null (kept: the flag is a fixed contract).
 - **Hand-for-hand:** see the HAND-FOR-HAND section — it also engages once the close
   is ARMED (`lateEntryCloseArmed`, now >= 1:00 PM), with late entry still open at
   11; a late entry back to 12 ends it (`not_bubble`) and is seated and dealt; a
@@ -1731,13 +1780,25 @@ stands.
 - **Tests:** `tests/qualifierLateRegBubble.test.ts` (rewritten, LB1-LB11: fake
   clock, before / after 1 PM, the 1 PM tick close, the entry-tap gate at 1:00:05,
   never above 10, after 2 PM, never reopens, throwing / garbage resolver, the pure
-  rule incl. league null), `tests/r2Qualifiers.test.ts` LB7-LB18 (the real
-  handler + tick + wiring + manifest), `tests/qualifierHandForHand.test.ts` HP8,
+  rule incl. league null), `tests/r2Qualifiers.test.ts` LB7-LB20 (the real
+  handler + tick + wiring + manifest; LB19 the per-elimination players-left push,
+  LB20 the start push's fields) + E1 (the early rooms' push fields),
+  `tests/qualifierHandForHand.test.ts` HP8,
   `tests/rebalanceSafety.test.ts` H18-H22 (real bust check; held-table and
   overflow late entrant seated and dealt; re-entered round bust).
 - **Manifest:** `lateRegCloseNotBefore`, `lateRegCloseAtPlayersLeft`,
   `lateRegCloseArmed`, `qualifier_late_reg_close_tick_failed`, `bustsReentered`,
-  `every player left wins a seat`.
+  `the field is down to the seat-winning places` (replaced `every player left
+  wins a seat` in the review fix-up), `qualifier_players_left_push_failed`,
+  `playersLeftPushes`.
+- **Risks / open (owner calls):** between 1:00 PM and the close, every late entry
+  / re-entry that lifts an 11-left field to 12 while hand-for-hand runs ends it
+  (`not_bubble`, an OFF toast in every room) and the next bust to 11 starts it
+  again (an ON toast) — correct seating and dealing (H20 / H21), but noisy if
+  many arrive in that hour. Not suppressed (owner call if he finds it noisy): the
+  OFF toast is what tells the players why the tables stopped waiting (the table
+  clock's `handForHand` keys in gameState also drop). A player who busted before the close and holds
+  credits can re-enter until it (from 1:00 PM at 10 left, else 2:00 PM).
 
 **(B) A running qualifier's fairness seeds are held until it ends.** The finding:
 `GET /api/fairness/:tableId` and `/:tableId/:handNumber` are unauthenticated and

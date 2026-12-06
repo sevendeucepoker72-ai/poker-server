@@ -319,6 +319,7 @@ function world(opts: {
     qualifierOverflow, qualifierOverflowTables, openQualifierOverflowTable, startFreshTournamentTable, tournamentDealHoldReason,
     qualifierStartTimers,
     qualifierLateEntryBubbleOf, noteQualifierLateRegClosedAtBubble, qualifierLateRegBubble, qualifierNoShowNotices,
+    pushQualifierPlayersLeftSoon,
   }`);
   /** POST /api/qualifiers/overflow through the REAL route: {status, body}. */
   const postOverflowCap = (body: unknown, token?: string) => {
@@ -2397,6 +2398,8 @@ function earlyRoomsWorld(opts: {
     qualifierEventConfig: QS.qualifierEventConfig, leagueFinishFrameFields: QS.leagueFinishFrameFields,
     // 2026-11-25 (owner: lobby lists) — the REAL pure helpers qualifierLobbyListFields reads.
     registrantNamesOf, qualifierResultsPointer,
+    // 2026-12-06 review fix-up (F2) — the early-close rule the list item (and so the early rooms' push) reads.
+    qualifierLateRegCloseRule: QS.qualifierLateRegCloseRule,
     QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, qualifiedPlayers: new Map(),
     samplePresence, partitionByPresence, QUALIFIER_PRESENCE_LEAD_MS, noShowsSeatedAbsent, presentNeededToStart,
     qualifierBlindLevels, qualifierBreakConfig: s4BreakConfig, qualifierTestTimeScale: s4TimeScale,
@@ -2560,6 +2563,15 @@ describe('2026-10-23 (qualifier lifecycle S4, owner: "open the rooms 10 minutes 
     expect(w.m.qualifierList(null)[0]).toMatchObject({ status: 'running', tablesOpen: true, dealsAt, signupOpen: true, tournamentId: qt.tournamentId });
     expect(w.globalEmits.filter(([ev, d]) => ev === 'qualifierTournamentUpdate' && d.status === 'running').map(([, d]) => d))
       .toEqual([expect.objectContaining({ tablesOpen: true, dealsAt, tableCount: 3, registeredCount: 20 })]);
+    // 2026-12-06 review fix-up (F2) — the early rooms' 'running' push carries the early-close rule
+    // and the players left too (the list item's values; before, only broadcastQualifierUpdate did).
+    const openItem = w.m.qualifierList(null)[0];
+    expect(openItem.lateRegCloseNotBefore).toBe(new Date(S4_AT + 2 * H).toISOString());
+    expect(w.globalEmits.filter(([ev, d]) => ev === 'qualifierTournamentUpdate' && d.status === 'running').map(([, d]) => d))
+      .toEqual([expect.objectContaining({
+        lateRegCloseNotBefore: openItem.lateRegCloseNotBefore, lateRegCloseAtPlayersLeft: openItem.lateRegCloseAtPlayersLeft, playersLeft: 12,
+      })]);
+    expect(Number.isInteger(openItem.lateRegCloseAtPlayersLeft)).toBe(true);
     expect(w.m.qualifierPreStartHealth()).toMatchObject({ leadMin: 10, opened: 1, seatedAtOpen: 12, held: [{ qualifierId: WEEKLY, tournamentId: qt.tournamentId, dealsAt }] });
     expect(w.logEvents('qualifier_tables_opened_early')).toEqual([expect.objectContaining({ tables: 3, seated: 12, pending: 8, dealsAt })]);
     // The S3 clock in every state: held, dealsAt = the start second.
@@ -3381,7 +3393,7 @@ describe('2026-12-06 (owner: "Late entry shouldn\'t close until atleast 1pm and 
   const last = (w: any, sid: string) => w.of(sid, 'qualifierRegistrationResult').slice(-1)[0];
   const closedRefusal = () => expect.objectContaining({
     success: false, code: 'registration_closed', reason: 'seat_bubble', qualifierId: WEEKLY,
-    error: 'Late entry and re-entry are closed: every player left wins a seat.', lateRegClosedAt: expect.any(String),
+    error: 'Late entry and re-entry are closed: the field is down to the seat-winning places.', lateRegClosedAt: expect.any(String),
   });
 
   /**
@@ -3700,6 +3712,83 @@ describe('2026-12-06 (owner: "Late entry shouldn\'t close until atleast 1pm and 
     expect(x.w.m.qualifierLateEntryBubbleOf('no-such-tournament')).toBeNull();
   });
 
+  it('LB19 (review fix-up F1) — every elimination pushes the lobby the live playersLeft: ONE push per event per bust check, outside it, with the rule fields; a non-qualifier or a finished event pushes nothing; a throwing push is counted and never escapes', async () => {
+    const x = bubbleField(14, 2, H);                                           // noon: no close in play
+    // The bootstrap listener's 'playerEliminated' branch calls pushQualifierPlayersLeftSoon (wiring: LB13).
+    x.w.tm.onEvent(x.tid, (ev: string) => { if (ev === 'playerEliminated') x.w.m.pushQualifierPlayersLeftSoon(x.tid); });
+    const pushes = () => x.w.globalEmits.filter(([ev]) => ev === 'qualifierTournamentUpdate').map(([, d]) => d);
+    expect(pushes()).toEqual([]);
+    x.bust('user-303');                                                        // 12 → 11
+    x.bust('user-304');                                                        // 11 → 10, the same synchronous bust check
+    expect(pushes()).toEqual([]);                                              // never inside the bust check
+    await flush();
+    expect(pushes()).toEqual([expect.objectContaining({
+      qualifierId: WEEKLY, status: 'running', tournamentId: x.tid, playersLeft: 10,
+      lateRegCloseNotBefore: notBeforeOf(x.qt), lateRegCloseAtPlayersLeft: 10, registeredCount: 14,
+    })]);
+    expect(x.w.m.qualifierLateRegBubble).toMatchObject({ playersLeftPushes: 1, playersLeftPushErrors: 0 });
+    x.bust('user-305');                                                        // 10 → 9: the next bust check, its own push
+    await flush();
+    expect(pushes().map((d: any) => d.playersLeft)).toEqual([10, 9]);
+    // The list item agrees with the last push (both read the same count).
+    expect(x.w.m.qualifierList(null)[0].playersLeft).toBe(9);
+    // Not a qualifier's tournament: nothing.
+    x.w.m.pushQualifierPlayersLeftSoon('not-a-qualifier-tournament');
+    await flush();
+    expect(pushes()).toHaveLength(2);
+    // A finished event (markQualifierFinished already told its lobbies 'finished'): nothing.
+    x.qt.status = 'finished';
+    x.w.m.pushQualifierPlayersLeftSoon(x.tid);
+    await flush();
+    expect(pushes()).toHaveLength(2);
+    // A push that throws is counted and logged; nothing escapes into the elimination.
+    x.qt.status = 'running';
+    const io = x.w.scope.io as any;
+    const emit = io.emit;
+    io.emit = () => { throw new Error('emit failed'); };
+    expect(() => x.bust('user-306')).not.toThrow();
+    await flush();
+    io.emit = emit;
+    expect(x.w.m.qualifierLateRegBubble).toMatchObject({ playersLeftPushes: 2, playersLeftPushErrors: 1 });
+    // The next elimination pushes again (the pending mark was cleared).
+    x.bust('user-307');
+    await flush();
+    expect(pushes().map((d: any) => d.playersLeft)).toEqual([10, 9, 7]);
+  });
+
+  it('LB20 (review fix-up F2) — the START push (tickQualifierAutoStart) carries lateRegCloseNotBefore, lateRegCloseAtPlayersLeft and the live playersLeft, like every broadcastQualifierUpdate', async () => {
+    const w = world();
+    const at = Date.now() + H;
+    w.sync(at);
+    await w.mkSocket('SA', ALICE, 'm-alice', 'Alice').handlers.registerQualifierTournament({ qualifierId: WEEKLY, playerName: 'Alice' });
+    await w.mkSocket('SB', BOB, 'm-bob', 'Bob').handlers.registerQualifierTournament({ qualifierId: WEEKLY, playerName: 'Bob' });
+    // A REAL TournamentManager tournament behind the start (the default stub names one that does not exist).
+    w.scope.startQualifierTournament = (players: any[], stack: number) => {
+      const tid = w.tm.createTournament({ name: 'Qualifier Tournament', buyIn: 0, prizePool: 0, maxPlayers: 99, startInterval: 0, blindLevels: qualifierBlindLevels(stack), startingChips: stack } as any);
+      for (const p of players) w.tm.registerPlayer(tid, p.id, p.name, p.socketId, undefined, p.masterId);
+      expect(w.tm.startTournament(tid)).toBeTruthy();
+      return { tournamentId: tid, tableIds: ['Q9'], tableCount: 1 };
+    };
+    w.m.tickQualifierAutoStart(at);
+    const qt = w.qualifierTournaments.get(WEEKLY);
+    expect(qt.status).toBe('running');
+    const runningPushes = w.globalEmits.filter(([ev, d]) => ev === 'qualifierTournamentUpdate' && d.status === 'running').map(([, d]) => d);
+    expect(runningPushes).toEqual([expect.objectContaining({
+      qualifierId: WEEKLY, tournamentId: qt.tournamentId, registeredCount: 2,
+      // The weekly default (top 3): never before start + 2 h, then at 3 left; 2 players are in.
+      lateRegCloseNotBefore: new Date(at + 2 * H).toISOString(), lateRegCloseAtPlayersLeft: 3, playersLeft: 2,
+    })]);
+    // The same values as the list item.
+    const item = w.m.qualifierList(null)[0];
+    expect(runningPushes[0]).toMatchObject({ lateRegCloseNotBefore: item.lateRegCloseNotBefore, lateRegCloseAtPlayersLeft: item.lateRegCloseAtPlayersLeft, playersLeft: item.playersLeft });
+    // Wiring: both raw 'running' emits spread the same helper.
+    expect(fnSrc('function tickQualifierAutoStart(')).toContain('...qualifierUpdateCloseRuleFields(qualId, qt),');
+    expect(fnSrc('function openQualifierTablesEarly(')).toContain('...qualifierUpdateCloseRuleFields(qualId, qt),');
+    const helper = fnSrc('function qualifierUpdateCloseRuleFields(');
+    expect(helper).toContain('const item = qualifierListItem(qualId, qt, Date.now(), null);');
+    expect(helper).toContain('} catch {\n    return {};');
+  });
+
   it('LB13 — wiring: TournamentManager asks the per-event rule (assigned at boot); the 30 s tick closes a due event; the bootstrap listener tells the close; durable audit, health and manifest tokens', () => {
     expect(SRC).toContain('tournamentManager.lateEntryBubbleOf = qualifierLateEntryBubbleOf;');
     expect(fnSrc('function qualifierLateEntryBubbleOf(')).toContain('qualifierLateRegCloseRule(');
@@ -3711,6 +3800,11 @@ describe('2026-12-06 (owner: "Late entry shouldn\'t close until atleast 1pm and 
     expect(helper).toContain("event: 'qualifier_late_reg_close_tick_failed'");
     const ev = slice('  tournamentManager.onEvent(tournamentId, (event, data) => {', '\n  });\n', SRC.indexOf('function bootstrapTournamentTables('));
     expect(ev).toContain("if (event === 'lateEntryClosedAtBubble') noteQualifierLateRegClosedAtBubble(tournamentId, data);");
+    // Review fix-up (F1) — every elimination pushes the lobby the live count, after the rebalance, never throwing.
+    const elim = ev.slice(ev.indexOf("if (event === 'playerEliminated') {"));
+    expect(elim).toContain('try { pushQualifierPlayersLeftSoon(tournamentId); } catch (_) { /* never */ }');
+    expect(elim.indexOf('pushQualifierPlayersLeftSoon(')).toBeGreaterThan(elim.indexOf('handleTableRebalance(tournamentId);'));
+    expect(elim.indexOf('pushQualifierPlayersLeftSoon(')).toBeLessThan(elim.indexOf("if (event === 'tournamentFinished')"));
     expect(slice('const DURABLE_AUDIT_ACTIONS = new Set([', ']);')).toContain("'QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE'");
     expect(SRC).toContain('lateRegBubble: { ...tournamentManager.lateEntryBubbleStats, ...qualifierLateRegBubble },');
     // Hand-for-hand reads the close AND (2026-12-06) the armed state.
@@ -3722,8 +3816,11 @@ describe('2026-12-06 (owner: "Late entry shouldn\'t close until atleast 1pm and 
     const manifest = require('fs').readFileSync(require('path').join(__dirname, '..', 'canonical-features.txt'), 'utf8');
     for (const tok of [
       'qualifier_late_reg_closed_at_bubble', 'QUALIFIER_LATE_REG_CLOSED_AT_BUBBLE', 'lateRegClosesAtBubble', 'late_reg_closed',
-      'lateRegCloseNotBefore', 'lateRegCloseAtPlayersLeft', 'qualifier_late_reg_close_tick_failed', 'every player left wins a seat',
+      'lateRegCloseNotBefore', 'lateRegCloseAtPlayersLeft', 'qualifier_late_reg_close_tick_failed', 'the field is down to the seat-winning places',
+      'qualifier_players_left_push_failed', 'playersLeftPushes',
     ]) expect(manifest).toContain(tok);
+    // Review fix-up — the retired refusal wording is gone from the manifest (its line was replaced, not left behind).
+    expect(manifest.split(/\r?\n/)).not.toContain('every player left wins a seat');
   });
 });
 
