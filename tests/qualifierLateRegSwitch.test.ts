@@ -972,7 +972,11 @@ describe('an "open" with an until — the ONE effective late-window end every ga
       [qualifierLateRegExtendedText(soon, x.start + LATE), true], [qualifierLateRegExtendedText(soon, x.start + LATE), true],
     ]);
     expect(x.toasts('late_reg_reopened')[0][2].message).toMatch(/^Late entry and re-entry now close at /);
-    expect(x.item().lateRegExtended).toBe(true);
+    // Review fix S2 — a window SHORTENED below the normal close is not "extended" on the card:
+    // lateRegExtended null + lateRegShortened true (.online "Late entry open until H:MM PM MT").
+    // On 49370c4 the item and push said lateRegExtended true ("Late entry extended - open until 1:20 PM MT").
+    expect(x.item()).toMatchObject({ lateRegExtended: null, lateRegShortened: true });
+    expect(x.updates().slice(-1)[0]).toMatchObject({ lateRegUntil: iso(soon), lateRegExtended: null, lateRegShortened: true });
     expect(x.w.post({ mode: 'open', until: iso(soon) }).body.changed).toBe(false);
     expect(x.toasts('late_reg_reopened')).toHaveLength(2);
     const later = Date.now() + 20 * M;
@@ -982,6 +986,15 @@ describe('an "open" with an until — the ONE effective late-window end every ga
       [qualifierLateRegExtendedText(later, soon), true], [qualifierLateRegExtendedText(later, soon), true],
     ]);
     expect(x.toasts('late_reg_reopened')[2][2].message).toMatch(/^Late entry and re-entry are extended until /);
+    // Later than before but still before 2:00 PM: still a SHORTENED window on the card (vs the normal close).
+    expect(x.item()).toMatchObject({ lateRegExtended: null, lateRegShortened: true });
+    // Past the normal close (3:00 PM): an extension again — the flag follows the live end, never sticks.
+    const pastNormal = x.start + 4 * H;
+    expect(x.w.post({ mode: 'open', until: iso(pastNormal) }).body.changed).toBe(true);
+    expect(x.item()).toMatchObject({ lateRegExtended: true, lateRegShortened: false });
+    expect(x.updates().slice(-1)[0]).toMatchObject({ lateRegExtended: true, lateRegShortened: false });
+    expect(x.w.post({ mode: 'open', until: iso(later) }).body.changed).toBe(true);
+    expect(x.item()).toMatchObject({ lateRegExtended: null, lateRegShortened: true });
     const spy = jest.spyOn(Date, 'now').mockReturnValue(later + 1);
     try {
       expect(x.item()).toMatchObject({ lateRegOpen: false, lateRegClosedReason: 'time', lateRegClosedAt: iso(later) });
@@ -1006,8 +1019,8 @@ describe('2026-12-08 — "extended" while open, "reopened" only after a real clo
     expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegOverride: null, lateRegExtended: null });
     expect(x.w.post({ mode: 'open', by: BY }).body).toMatchObject({ changed: true, lateReg: { lateRegOpen: true } });
     expect(x.toasts()).toEqual([]);
-    expect(x.updates()).toEqual([expect.objectContaining({ lateRegOpen: true, lateRegOverride: 'open', lateRegExtended: true })]);
-    expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegOverride: 'open', lateRegExtended: true });
+    expect(x.updates()).toEqual([expect.objectContaining({ lateRegOpen: true, lateRegOverride: 'open', lateRegExtended: true, lateRegShortened: false })]);
+    expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegOverride: 'open', lateRegExtended: true, lateRegShortened: false });
     const until = x.start + 4 * H;                                            // 3:00 PM
     expect(x.w.post({ mode: 'open', until: iso(until), by: BY }).body).toMatchObject({ changed: true, lateReg: { lateRegUntil: iso(until) } });
     const told = x.toasts('late_reg_reopened');
@@ -1063,16 +1076,17 @@ describe('2026-12-08 — "extended" while open, "reopened" only after a real clo
     const x = field(14, 2);                                                   // 1:10 PM, open
     const soon = Date.now() + 10 * M;
     x.w.post({ mode: 'open', until: iso(soon) });
-    expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegExtended: true });
+    // Review fix S2 — held open (never closed) to 1:20 PM, before the normal 2:00 PM close: shortened, not extended.
+    expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegExtended: null, lateRegShortened: true });
     const spy = jest.spyOn(Date, 'now').mockReturnValue(soon + 1_000);
     try {
-      expect(x.item()).toMatchObject({ lateRegOpen: false, lateRegClosedReason: 'time', lateRegExtended: true });
+      expect(x.item()).toMatchObject({ lateRegOpen: false, lateRegClosedReason: 'time', lateRegExtended: null, lateRegShortened: true });
       const again = soon + 30 * M;
       expect(x.w.post({ mode: 'open', until: iso(again) }).body).toMatchObject({ changed: true, lateReg: { lateRegOpen: true, lateRegUntil: iso(again) } });
       expect(x.toasts('late_reg_reopened').slice(2).map(([, , d]) => [d.message, d.extended])).toEqual([
         [qualifierLateRegReopenedText(again), false], [qualifierLateRegReopenedText(again), false],
       ]);
-      expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegExtended: false });
+      expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegExtended: false, lateRegShortened: false });
     } finally {
       spy.mockRestore();
     }
@@ -1187,6 +1201,9 @@ describe('wiring + locks', () => {
     // 2026-12-08 — and lateRegExtended ("extended" vs "reopened"), from the switch's afterClose.
     expect(fnSrc('function broadcastQualifierUpdate(')).toContain('lateRegExtended: item.lateRegExtended ?? null,');
     expect(fnSrc('function qualifierUpdateCloseRuleFields(')).toContain('lateRegExtended: item.lateRegExtended ?? null,');
+    // Review fix S2 — and lateRegShortened (held open, never closed, to an end before the normal close).
+    expect(fnSrc('function broadcastQualifierUpdate(')).toContain('lateRegShortened: item.lateRegShortened === true,');
+    expect(fnSrc('function qualifierUpdateCloseRuleFields(')).toContain('lateRegShortened: item.lateRegShortened === true,');
     expect(SWITCH).toContain('const heardOpenBeforeSwitch = before.lateRegOpen || !!pendingCloseNotice;');
     expect(SWITCH).toContain("{ afterClose: !heardOpenBeforeSwitch }");
     const manifest = require('fs').readFileSync(require('path').join(__dirname, '..', 'canonical-features.txt'), 'utf8');
@@ -1199,6 +1216,8 @@ describe('wiring + locks', () => {
       'lateEntryClosedRecord', 'noticesSkipped', 'Late entry and re-entry are now closed: it is past the normal',
       // 2026-12-08 — "extended" vs "reopened".
       'Late entry and re-entry are extended until', 'Late entry and re-entry now close at', 'lateRegExtended',
+      // Review fix S2.
+      'lateRegShortened',
     ]) expect({ tok, inManifest: manifest.split(/\r?\n/).includes(tok) }).toEqual({ tok, inManifest: true });
     // S-SRV-1: the POST's "before" read is the non-applying one; the queued close notice re-checks the close it noted.
     expect(SWITCH).toContain('const before = qualifierLateRegStatus(qualId, qt, now, false);');

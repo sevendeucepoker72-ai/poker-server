@@ -2882,3 +2882,8 @@ Late entry and re-entry now close at
 # Review fix S1 (2026-12-08): EVERY bubble burst pops "Hand-for-hand is over" (an earlier "over" - a
 # burst a director reopen undid, a watchdog / switch_off end re-armed - never silences the burst that
 # decides the seats); the first other real end still pops once. Same tokens (no new text).
+# Review fix S2 (2026-12-08): a late entry the director holds open while it had NOT closed, to an end
+# EARLIER than the normal close (a raw API until), is neither "extended" nor "reopened": lobby item +
+# every lobby push carry lateRegShortened true (and lateRegExtended null); .online says "Late entry
+# open until H:MM PM MT". Additive, always a boolean.
+lateRegShortened

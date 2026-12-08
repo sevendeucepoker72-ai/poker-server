@@ -4467,7 +4467,17 @@ function qualifierListItem(id: string, qt: QualifierTournamentReg, now: number, 
     // holds it 'open': true = it was still open when he opened it (held open / extended), false =
     // it had closed first (any close reason: a real reopen); null otherwise (and for a record that
     // does not say). poker-3d qualifierLateReopenedText reads it; an older client ignores it.
-    lateRegExtended: lateOverride && lateOverride.mode === 'open' && typeof lateOverride.afterClose === 'boolean' ? !lateOverride.afterClose : null,
+    // Review fix S2 (2026-12-08): held open while still open but with an end EARLIER than the
+    // normal close (only a raw API `until`; the admin panel sends one only after the normal close)
+    // is not an extension: null here, lateRegShortened true below.
+    lateRegExtended: lateOverride && lateOverride.mode === 'open' && typeof lateOverride.afterClose === 'boolean'
+      ? (lateOverride.afterClose ? false : (lateUntil < w.lateRegUntil ? null : true))
+      : null,
+    // Review fix S2 (2026-12-08) — additive, always a boolean: true = the switch holds a late entry
+    // that had NOT closed open with an end EARLIER than the normal close (2:00 PM MT for the Sunday
+    // weekly), i.e. it shortened the window — neither "extended" nor "reopened" (.online: "Late
+    // entry open until H:MM PM MT"). false otherwise. An older client ignores it.
+    lateRegShortened: !!(lateOverride && lateOverride.mode === 'open' && lateOverride.afterClose === false && lateUntil < w.lateRegUntil),
     // 2026-12-06 (owner) — additive: late entry / re-entry can close early no sooner than
     // lateRegCloseNotBefore (ISO; 1:00 PM MT for an 11:00 AM start) and only once
     // lateRegCloseAtPlayersLeft (= seatsForTop) or fewer are left (both null = no early
@@ -4641,6 +4651,8 @@ function broadcastQualifierUpdate(qualId: string, qt: QualifierTournamentReg, ex
     // 2026-12-08 — additive: while the switch holds it open, true = held open / extended before
     // any close, false = reopened after a close (null otherwise; the list item's lateRegExtended).
     lateRegExtended: item.lateRegExtended ?? null,
+    // Review fix S2 — additive: held open (never closed) to an end EARLIER than the normal close.
+    lateRegShortened: item.lateRegShortened === true,
     // 2026-10-23 (S4) — additive: tablesOpen + dealsAt while the early rooms hold the
     // first deal (qualifierTablesOpenFields), or what the caller says (the deal: false / null).
     ...((!!qt.tournamentId && tournamentManager.getTournament(qt.tournamentId)?.pauseReason === 'prestart') ? qualifierTablesOpenFields(qt) : {}),
@@ -4668,6 +4680,8 @@ function qualifierUpdateCloseRuleFields(qualId: string, qt: QualifierTournamentR
       lateRegOverride: item.lateRegOverride ?? null,
       // 2026-12-08 — additive, as every broadcastQualifierUpdate ("extended" vs "reopened"; null = not held open).
       lateRegExtended: item.lateRegExtended ?? null,
+      // Review fix S2 — additive, as every broadcastQualifierUpdate (true = held open to an earlier end).
+      lateRegShortened: item.lateRegShortened === true,
     };
   } catch {
     return {};
@@ -5271,7 +5285,10 @@ app.post('/api/qualifiers/pause', (req, res) => {
  * nobody. 2026-12-08 (owner's pick): an 'open' of a late entry the players last saw OPEN is
  * an EXTENSION, never a reopen — the toast says "extended until H:MM PM MT" (`extended: true`)
  * and the lobby item / push carry lateRegExtended true ("Late entry extended - open until ..."
- * on the .online card); "open again" / "reopened" only after a real close (any reason). FAILS CLOSED as /api/qualifiers/pause: no INTERNAL_NOTIFY_TOKEN, a missing or
+ * on the .online card); "open again" / "reopened" only after a real close (any reason). Review
+ * fix S2: an API `until` EARLIER than the normal close on a late entry that never closed is a
+ * shortened window, not an extension — toast "now close at", lobby lateRegExtended null +
+ * lateRegShortened true (.online "Late entry open until H:MM PM MT"). FAILS CLOSED as /api/qualifiers/pause: no INTERNAL_NOTIFY_TOKEN, a missing or
  * wrong X-Internal-Token → 403 'forbidden' (not counted). Never touches chips or credits.
  */
 const qualifierLateRegSwitchStats = {

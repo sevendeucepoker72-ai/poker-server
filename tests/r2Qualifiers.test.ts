@@ -453,6 +453,8 @@ describe('registerQualifierTournament — only listed events, the master account
         // 2026-12-08 (owner's pick) — additive: "extended" (true) vs "reopened" (false) while the
         // director holds late entry open; null = no open switch.
         lateRegExtended: null,
+        // Review fix S2 — additive: held open (never closed) to an end before the normal close; false otherwise.
+        lateRegShortened: false,
       },
     ]);
     expect(w.fetches.filter((f) => f.method === 'POST').map((f) => [f.url, f.body])).toEqual([[`https://master.test/qualifiers/${WEEKLY}/register/internal`, { userId: 'm-alice' }]]);
