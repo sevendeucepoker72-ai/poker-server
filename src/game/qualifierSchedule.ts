@@ -633,6 +633,36 @@ export const QUALIFIER_HAND_FOR_HAND_TEXT = 'Hand-for-hand: waiting for the othe
 export const QUALIFIER_HAND_FOR_HAND_OFF_TEXT = 'Hand-for-hand is over: normal play resumes.';
 
 /**
+ * 2026-12-08 (owner's pick, verbatim: "Show 'hand-for-hand on' the first time only. Later on/off
+ * flips update the table banner without a pop-up message.") — the end reasons that are a FLIP,
+ * never a pop-up: 'not_bubble' (a late entry / re-entry lifted the field back above the bubble,
+ * between 1:00 PM and the early close; it re-engages at the next bubble) and 'late_reg_open' (the
+ * director's switch held late entry open). The table's state still flips on every one of them:
+ * the gameState's tournamentClock.handForHand / handForHandText (the table banner) and the
+ * /broadcast program's handForHand are built from the engaged state, never from a notice.
+ */
+export const QUALIFIER_HAND_FOR_HAND_QUIET_END_REASONS: readonly string[] = Object.freeze(['not_bubble', 'late_reg_open']);
+
+/**
+ * 2026-12-08 (owner's pick above) — does this hand-for-hand change POP UP (the rooms'
+ * 'serverAnnouncement' toast, kind 'hand_for_hand')? `told` = what this tournament's rooms were
+ * already shown (index.ts keeps it per tournament, dropped with the tournament).
+ *  - ON: only the FIRST time per tournament; every later engage is quiet (the banner says it).
+ *  - OFF for a flip reason (QUALIFIER_HAND_FOR_HAND_QUIET_END_REASONS): never.
+ *  - OFF for a real end ('bubble_burst' = the seats are decided, or 'one_table', or an operator /
+ *    fail-open end: 'switch_off', 'watchdog', 'error'): the first such end per tournament pops;
+ *    a later one (only after the director reopened late entry past the burst) is quiet.
+ * The OFF message is ONE text for every reason (QUALIFIER_HAND_FOR_HAND_OFF_TEXT), so no client
+ * could tell a flip from the real end: the server decides here, by reason. Pure, never throws.
+ */
+export function handForHandNoticePops(told: { on?: boolean; off?: boolean } | null | undefined, on: boolean, reason?: string | null): boolean {
+  const t = told && typeof told === 'object' ? told : null;
+  if (on === true) return !(t && t.on === true);
+  if (typeof reason === 'string' && QUALIFIER_HAND_FOR_HAND_QUIET_END_REASONS.includes(reason)) return false;
+  return !(t && t.off === true);
+}
+
+/**
  * 2026-12-06 (owner, verbatim: "Late entry shouldn't close until atleast 1pm and after
  * that when it reach 10 players") — THE EARLY LATE-ENTRY CLOSE. Late entry AND re-entry
  * close at 2:00 PM MT (QUALIFIER_LATE_REG_MS) or EARLIER, but never before `notBefore`
@@ -716,6 +746,23 @@ export function denverClockText(ms: number): string {
 /** Every table room of the event, when the director's switch REOPENS late entry ('serverAnnouncement' kind 'late_reg_reopened'); `untilMs` = the effective end. */
 export function qualifierLateRegReopenedText(untilMs: number): string {
   return `Late entry and re-entry are open again until ${denverClockText(untilMs)} MT.`;
+}
+/**
+ * 2026-12-08 (owner's pick: a late entry the director holds open or extends before it ever
+ * closed reads "extended", never "reopened") — every table room of the event, when the switch
+ * moves the END of a late entry the rooms last heard was OPEN ('serverAnnouncement' kind
+ * 'late_reg_reopened' with `extended: true`): "Late entry and re-entry are extended until
+ * 3:00 PM MT." An end moved EARLIER than `previousUntilMs` (only an API call with an earlier
+ * `until` does that; the admin panel sends an `until` only after the normal close) is not an
+ * extension: "Late entry and re-entry now close at 1:20 PM MT." "Open again"
+ * (qualifierLateRegReopenedText) stays for a real reopen after a close (any close reason).
+ */
+export function qualifierLateRegExtendedText(untilMs: number, previousUntilMs?: number | null): string {
+  const at = denverClockText(untilMs);
+  if (typeof previousUntilMs === 'number' && Number.isFinite(previousUntilMs) && untilMs < previousUntilMs) {
+    return `Late entry and re-entry now close at ${at} MT.`;
+  }
+  return `Late entry and re-entry are extended until ${at} MT.`;
 }
 /** Every table room of the event, when the director's switch CLOSES late entry (the existing kind 'late_reg_closed'). */
 export const QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT = 'Late entry and re-entry are now closed by the tournament director.';

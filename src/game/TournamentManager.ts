@@ -324,6 +324,14 @@ export interface LateEntryOverride {
   at: number;
   by: string | null;
   until: number | null;
+  /**
+   * 2026-12-08 (owner's pick: "extended" vs "reopened") — 'open' only: true = this open streak
+   * REOPENED a late entry the players had seen closed (any close reason); false = late entry was
+   * still open (the director holds it open / extends it). Kept while the switch stays 'open'
+   * (a new `until` keeps it; a true — a close inside the streak — always wins). Absent = not
+   * told (index.ts then sends lateRegExtended null).
+   */
+  afterClose?: boolean;
 }
 
 /**
@@ -1760,7 +1768,10 @@ export class TournamentManager {
    *    held open the automatic early close never fires (the elimination test, the 1:00 PM
    *    tick, the lazy reads, the top of addLateEntrant / reinstateForReentry) and
    *    lateEntryCloseArmed answers false. lateEntryPeakAlive keeps being recorded. The same
-   *    'open' again (same `until`) keeps the first record.
+   *    'open' again (same `until`) keeps the first record. 2026-12-08: `afterClose` (index.ts:
+   *    did the players last see late entry closed?) is stored with it and kept for the whole
+   *    open streak (LateEntryOverride.afterClose: "reopened" vs "extended"); a true (a real
+   *    close inside the streak, e.g. its `until` ran out) always wins.
    *  - 'closed': late entry and re-entry CLOSED now (lateEntryClosed, trigger 'director',
    *    playerId null) — every later late entry / re-entry is refused at the same two locks
    *    as the early close — until 'open' or 'auto'. Already closed by the director: kept.
@@ -1775,7 +1786,7 @@ export class TournamentManager {
    *    durable audit (before 'director' → after 'seat_bubble') and its lobby push carry it.
    * The switch's own changes emit nothing (index.ts logs, audits and tells). Never throws.
    */
-  setLateEntryOverride(tournamentId: string, mode: 'open' | 'closed' | 'auto', opts: { by?: string | null; until?: number | null } = {}): boolean {
+  setLateEntryOverride(tournamentId: string, mode: 'open' | 'closed' | 'auto', opts: { by?: string | null; until?: number | null; afterClose?: boolean } = {}): boolean {
     const t = this.tournaments.get(tournamentId);
     if (!t || t.status !== 'running') return false;
     const now = Date.now();
@@ -1784,7 +1795,18 @@ export class TournamentManager {
       const until = typeof opts.until === 'number' && Number.isFinite(opts.until) ? opts.until : null;
       t.lateEntryClosed = null;
       const cur = t.lateEntryOverride;
-      if (!(cur && cur.mode === 'open' && cur.until === until)) t.lateEntryOverride = { mode: 'open', at: now, by, until };
+      // 2026-12-08 — "reopened" vs "extended" belongs to the open STREAK: an 'open' while already
+      // held open keeps the first answer (a new `until` only moves the end) — except that a real
+      // close inside the streak (its own `until` ran out: closed by the clock) makes the next
+      // 'open' a reopen (afterClose true wins).
+      const afterClose = opts.afterClose === true
+        ? true
+        : (cur && cur.mode === 'open' && typeof cur.afterClose === 'boolean'
+          ? cur.afterClose
+          : (typeof opts.afterClose === 'boolean' ? opts.afterClose : undefined));
+      if (!(cur && cur.mode === 'open' && cur.until === until)) {
+        t.lateEntryOverride = { mode: 'open', at: now, by, until, ...(typeof afterClose === 'boolean' ? { afterClose } : {}) };
+      }
       return true;
     }
     if (mode === 'closed') {

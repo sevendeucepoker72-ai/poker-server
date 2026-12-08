@@ -2863,3 +2863,19 @@ guestRetiredAt
 GUEST_ROWS_RETIRED
 RETIRE_UNCLAIMED_GUESTS
 [retire-guests]
+# 2026-12-08 (owner's pick: "Show 'hand-for-hand on' the first time only. Later on/off flips update
+# the table banner without a pop-up message.") - hand-for-hand pop-ups (serverAnnouncement kind
+# hand_for_hand): the first ON per tournament and the first real end (bubble burst, one table,
+# switch off, watchdog, error) pop; flips (end reason not_bubble / late_reg_open) and every later
+# engage are quiet, while the state (gameState handForHand clock fields) still flips every time.
+# Per tournament, dropped with it by the sweep. Health handForHand noticesQuiet / noticesTold.
+noticesQuiet
+noticesTold
+# 2026-12-08 (owner's pick) - the director opening a late entry that is STILL OPEN is an extension,
+# never a reopen: toast "extended until H:MM PM MT" (kind late_reg_reopened + extended:true; moved
+# earlier by an API until: "now close at"); "open again" only after a real close (any reason).
+# Lobby item + every lobby push carry lateRegExtended (true = extended, false = reopened after a
+# close, null = no open switch). Additive: old .online clients ignore it ("reopened" as before).
+lateRegExtended
+Late entry and re-entry are extended until
+Late entry and re-entry now close at

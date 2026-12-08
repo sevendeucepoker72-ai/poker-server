@@ -16,7 +16,7 @@ import {
   PokerTableSnapshot,
 } from './game/PokerTable';
 import { quickGameOutcome, QuickFormat, spinGoMultiplierFor } from './game/quickGames';
-import { parseMasterSchedule, MasterScheduleEntry, qualifierEventConfig, leagueFinishFrameFields, qualifierWindows, qualifierStatusOf, seatsForTopWith, seatsWonAt, qualifierStructure, qualifierBlindLevels, QUALIFIER_BASE_STACK, QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, QUALIFIER_OVERFLOW_TABLES_MAX, qualifierOverflowTablesCap, parseQualifierOverflowCapUpdate, qualifierOverflowCapLabel, qualifierTestTimeScale, qualifierBreakConfig, QUALIFIER_BREAK_EVERY_LEVELS, QUALIFIER_BREAK_MINUTES, qualifierTablesOpenBeforeMin, parseQualifierTablesOpenUpdate, handForHandApplies, qualifierHandForHandOnAtBoot, qualifierHandForHandWatchdogMs, qualifierHandForHandHardCapMs, QUALIFIER_HAND_FOR_HAND_STALL_MS, qualifierHandForHandOnText, QUALIFIER_HAND_FOR_HAND_TEXT, QUALIFIER_HAND_FOR_HAND_OFF_TEXT, QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT, qualifierLateRegClosedText, qualifierLateRegCloseRule, QUALIFIER_HELP_TOOLS_OFF_TEXT, notQualifiedText, onlineLeagueGivesWeeklyCredits, QUALIFIER_LATE_REG_SWITCH_MAX_MS, denverClockText, qualifierLateRegReopenedText, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT, parseQualifierLateRegUntil, cleanQualifierLateRegBy, qualifierLateRegClosedTimeText } from './game/qualifierSchedule';
+import { parseMasterSchedule, MasterScheduleEntry, qualifierEventConfig, leagueFinishFrameFields, qualifierWindows, qualifierStatusOf, seatsForTopWith, seatsWonAt, qualifierStructure, qualifierBlindLevels, QUALIFIER_BASE_STACK, QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, QUALIFIER_OVERFLOW_TABLES_MAX, qualifierOverflowTablesCap, parseQualifierOverflowCapUpdate, qualifierOverflowCapLabel, qualifierTestTimeScale, qualifierBreakConfig, QUALIFIER_BREAK_EVERY_LEVELS, QUALIFIER_BREAK_MINUTES, qualifierTablesOpenBeforeMin, parseQualifierTablesOpenUpdate, handForHandApplies, qualifierHandForHandOnAtBoot, qualifierHandForHandWatchdogMs, qualifierHandForHandHardCapMs, QUALIFIER_HAND_FOR_HAND_STALL_MS, qualifierHandForHandOnText, QUALIFIER_HAND_FOR_HAND_TEXT, QUALIFIER_HAND_FOR_HAND_OFF_TEXT, handForHandNoticePops, QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT, qualifierLateRegClosedText, qualifierLateRegCloseRule, QUALIFIER_HELP_TOOLS_OFF_TEXT, notQualifiedText, onlineLeagueGivesWeeklyCredits, QUALIFIER_LATE_REG_SWITCH_MAX_MS, denverClockText, qualifierLateRegReopenedText, qualifierLateRegExtendedText, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT, parseQualifierLateRegUntil, cleanQualifierLateRegBy, qualifierLateRegClosedTimeText } from './game/qualifierSchedule';
 import { samplePresence, partitionByPresence, QUALIFIER_PRESENCE_LEAD_MS, noShowsSeatedAbsent, presentNeededToStart } from './game/qualifierNoShow';
 import { registrantNamesOf, qualifierResultsPointer, serializeFinishedStandings, parseFinishedStandings, FinishedStandingsPersistence } from './game/lobbyLists';
 import { clubTournamentBlindLevels } from './game/clubTournaments';
@@ -4462,6 +4462,12 @@ function qualifierListItem(id: string, qt: QualifierTournamentReg, now: number, 
     // additive: the director's late-entry switch in force while running ('open' = held open, the
     // automatic early close off, maybe to a later lateRegUntil; 'closed' = closed by him), else null.
     lateRegOverride: lateOverride ? lateOverride.mode : null,
+    // 2026-12-08 (owner's pick: "Late entry extended - open until H:MM PM MT", not "reopened", when
+    // the director held open a late entry that had NOT closed) — additive, only while the switch
+    // holds it 'open': true = it was still open when he opened it (held open / extended), false =
+    // it had closed first (any close reason: a real reopen); null otherwise (and for a record that
+    // does not say). poker-3d qualifierLateReopenedText reads it; an older client ignores it.
+    lateRegExtended: lateOverride && lateOverride.mode === 'open' && typeof lateOverride.afterClose === 'boolean' ? !lateOverride.afterClose : null,
     // 2026-12-06 (owner) — additive: late entry / re-entry can close early no sooner than
     // lateRegCloseNotBefore (ISO; 1:00 PM MT for an 11:00 AM start) and only once
     // lateRegCloseAtPlayersLeft (= seatsForTop) or fewer are left (both null = no early
@@ -4632,6 +4638,9 @@ function broadcastQualifierUpdate(qualId: string, qt: QualifierTournamentReg, ex
     // 2026-12-06 (owner: "Also need a switch to open registration without restarting the server") —
     // additive: the director's late-entry switch in force ('open' | 'closed'; null = automatic).
     lateRegOverride: item.lateRegOverride ?? null,
+    // 2026-12-08 — additive: while the switch holds it open, true = held open / extended before
+    // any close, false = reopened after a close (null otherwise; the list item's lateRegExtended).
+    lateRegExtended: item.lateRegExtended ?? null,
     // 2026-10-23 (S4) — additive: tablesOpen + dealsAt while the early rooms hold the
     // first deal (qualifierTablesOpenFields), or what the caller says (the deal: false / null).
     ...((!!qt.tournamentId && tournamentManager.getTournament(qt.tournamentId)?.pauseReason === 'prestart') ? qualifierTablesOpenFields(qt) : {}),
@@ -4657,6 +4666,8 @@ function qualifierUpdateCloseRuleFields(qualId: string, qt: QualifierTournamentR
       playersLeft: item.playersLeft ?? null,
       // 2026-12-06 — additive, as every broadcastQualifierUpdate: the director's switch in force (null = automatic).
       lateRegOverride: item.lateRegOverride ?? null,
+      // 2026-12-08 — additive, as every broadcastQualifierUpdate ("extended" vs "reopened"; null = not held open).
+      lateRegExtended: item.lateRegExtended ?? null,
     };
   } catch {
     return {};
@@ -5257,7 +5268,10 @@ app.post('/api/qualifiers/pause', (req, res) => {
  * QUALIFIER_LATE_REG_SWITCH, health r2Play.qualifiers.lateRegSwitch. When something
  * changed: the table rooms are told ('serverAnnouncement' kind 'late_reg_reopened' /
  * 'late_reg_closed') and every lobby gets a qualifierTournamentUpdate. changed:false tells
- * nobody. FAILS CLOSED as /api/qualifiers/pause: no INTERNAL_NOTIFY_TOKEN, a missing or
+ * nobody. 2026-12-08 (owner's pick): an 'open' of a late entry the players last saw OPEN is
+ * an EXTENSION, never a reopen — the toast says "extended until H:MM PM MT" (`extended: true`)
+ * and the lobby item / push carry lateRegExtended true ("Late entry extended - open until ..."
+ * on the .online card); "open again" / "reopened" only after a real close (any reason). FAILS CLOSED as /api/qualifiers/pause: no INTERNAL_NOTIFY_TOKEN, a missing or
  * wrong X-Internal-Token → 403 'forbidden' (not counted). Never touches chips or credits.
  */
 const qualifierLateRegSwitchStats = {
@@ -5408,7 +5422,16 @@ function applyQualifierLateRegSwitch(input: any, actor = 'internal:late-reg'): {
     const before = qualifierLateRegStatus(qualId, qt, now, false);
     // A close recorded earlier in this event-loop turn whose notice has not gone out yet.
     const pendingCloseNotice = qualifierLateRegCloseNoticesPending.get(tid) ?? null;
-    if (!tournamentManager.setLateEntryOverride(tid, mode, { by, until: mode === 'open' ? until : null })) {
+    // 2026-12-08 (owner's pick: "Late entry extended - open until H:MM PM MT" when the director
+    // opens a late entry that had NOT closed; "reopened" only after a real close, any reason) —
+    // what the players last saw before this 'open': OPEN (late entry as recorded was open, or a
+    // close's notice is still queued: an 'open' skips it, so nobody heard it — the toast's
+    // `roomsHeardOpen` below reads the same) or CLOSED. Kept for the open streak
+    // (TournamentManager LateEntryOverride.afterClose → the lobby's lateRegExtended).
+    const heardOpenBeforeSwitch = before.lateRegOpen || !!pendingCloseNotice;
+    if (!tournamentManager.setLateEntryOverride(tid, mode, {
+      by, until: mode === 'open' ? until : null, ...(mode === 'open' ? { afterClose: !heardOpenBeforeSwitch } : {}),
+    })) {
       return refuse(404, 'qualifier_not_running');
     }
     // Hand-for-hand: held open → ended at once (every held table dealt; the round's busts placed
@@ -5449,10 +5472,17 @@ function applyQualifierLateRegSwitch(input: any, actor = 'internal:late-reg'): {
       const pendingNoticeSkipped = !!pendingCloseNotice
         && !sameAutomaticLateRegClose(tournamentManager.lateEntryClosedRecord?.(tid) ?? null, pendingCloseNotice);
       const roomsHeardOpen = before.lateRegOpen || pendingNoticeSkipped;
-      let toast: { message: string; kind: string; reason?: 'director' | 'time' } | null = null;
+      let toast: { message: string; kind: string; reason?: 'director' | 'time'; extended?: boolean } | null = null;
       const afterUntil = after.lateRegUntil ? Date.parse(after.lateRegUntil) : NaN;
       if (after.lateRegOpen && (!roomsHeardOpen || before.lateRegUntil !== after.lateRegUntil) && Number.isFinite(afterUntil)) {
-        toast = { message: qualifierLateRegReopenedText(afterUntil), kind: 'late_reg_reopened' };
+        // 2026-12-08 (owner's pick) — "open again" only after a close the rooms heard; a late entry
+        // they last heard was OPEN whose end moved is "extended until" (or, moved earlier by an API
+        // `until`, "now close at"). The kind stays 'late_reg_reopened' (the contract's code; every
+        // client shows any kind's message); `extended` (additive) says which.
+        const beforeUntil = before.lateRegUntil ? Date.parse(before.lateRegUntil) : NaN;
+        toast = roomsHeardOpen
+          ? { message: qualifierLateRegExtendedText(afterUntil, beforeUntil), kind: 'late_reg_reopened', extended: true }
+          : { message: qualifierLateRegReopenedText(afterUntil), kind: 'late_reg_reopened', extended: false };
       } else if (roomsHeardOpen && !after.lateRegOpen && after.lateRegClosedReason === 'director') {
         toast = { message: QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT, kind: 'late_reg_closed', reason: 'director' };
       } else if (roomsHeardOpen && !after.lateRegOpen && after.lateRegClosedReason === 'time' && Number.isFinite(afterUntil)) {
@@ -5463,7 +5493,7 @@ function applyQualifierLateRegSwitch(input: any, actor = 'internal:late-reg'): {
           try {
             io.to(`table:${tableId}`).emit('serverAnnouncement', {
               message: toast.message, kind: toast.kind, tournamentId: tid, qualifierId: qualId, at: Date.now(),
-              ...(toast.kind === 'late_reg_closed' ? { reason: toast.reason } : { lateRegUntil: after.lateRegUntil }),
+              ...(toast.kind === 'late_reg_closed' ? { reason: toast.reason } : { lateRegUntil: after.lateRegUntil, extended: toast.extended === true }),
             });
           } catch (e) {
             try { console.error(`[Qualifier] ${JSON.stringify({ event: 'qualifier_late_reg_switch_notice_failed', tournamentId: tid, tableId, error: String((e as any)?.message || e) })}`); } catch (_) { /* never */ }
@@ -32879,6 +32909,18 @@ function serviceShortTournamentTables(): void {
  * /api/qualifiers/hand-for-hand {on} (X-Internal-Token, fails closed). Every
  * piece of state is in memory (a restart already cancels a running qualifier).
  *
+ * NOTICES (2026-12-08, owner's pick: "Show 'hand-for-hand on' the first time
+ * only. Later on/off flips update the table banner without a pop-up message.").
+ * Every engage / end re-broadcasts every table's state (tournamentClock
+ * handForHand / handForHandText: the table banner; the /broadcast program reads
+ * the engaged state itself), but the rooms' POP-UP ('serverAnnouncement' kind
+ * 'hand_for_hand') goes out only per handForHandNoticePops: the first ON per
+ * tournament, and the first real END (bubble_burst — the seats are decided —
+ * one_table, switch_off, watchdog, error); a flip end (not_bubble: a late entry
+ * back above the bubble; late_reg_open: the director held late entry open) and
+ * every later engage are quiet (health noticesQuiet). Per tournament
+ * (handForHandNoticesTold), dropped by the sweep with the tournament.
+ *
  * Declared HERE (the rebalance helpers block) so every harness that slices this
  * block gets the real code; everything autoStartNextHand / the bust check / the
  * bootstrap listener read from it is a FUNCTION CALL (a harness that does not
@@ -32974,7 +33016,18 @@ const handForHandStats = {
   // 2026-12-06 — round busts who re-entered before the settle (late entry open after 1:00 PM): never told.
   bustsReentered: 0,
   drainsClosed: { settled: 0, cap: 0, tournament_over: 0, replaced: 0 } as Record<HandForHandDrainClose, number>,
+  // 2026-12-08 (owner's pick: the pop-up the first time only) — engages / ends whose rooms got
+  // the state (the banner) but NO pop-up (handForHandNoticePops). Never an error.
+  noticesQuiet: { on: 0, off: 0 },
 };
+/**
+ * 2026-12-08 (owner's pick, verbatim: "Show 'hand-for-hand on' the first time only. Later on/off
+ * flips update the table banner without a pop-up message.") — what each tournament's rooms were
+ * already shown as a POP-UP (tournament id → {on, off}); handForHandNoticePops decides from it.
+ * Per tournament (every table of it shares one entry); dropped by the 5 s sweep once the
+ * tournament is no longer running (serviceAllHandForHand), so nothing outlives its event.
+ */
+const handForHandNoticesTold = new Map<string, { on: boolean; off: boolean }>();
 /** Events whose service is queued (setImmediate, one per event). */
 const handForHandServiceQueued = new Set<string>();
 /** While runTournamentBustCheck eliminates a round-hand bust: his playerId (the listener's room notice waits). */
@@ -33055,11 +33108,20 @@ function handForHandEndReason(tournamentId: string): HandForHandEndReason | null
   return handForHandApplies(inputs) ? null : 'not_bubble';
 }
 
-/** Every table room of the event: the existing admin-broadcast toast ('serverAnnouncement'), then its state (the clock fields). */
-function tellHandForHandRooms(tournamentId: string, message: string, on: boolean): void {
+/**
+ * Every table room of the event: the existing admin-broadcast toast ('serverAnnouncement') — 2026-12-08
+ * (owner's pick) ONLY when handForHandNoticePops says this change pops up: the first ON per tournament,
+ * and the first real end (never a flip: `reason` 'not_bubble' / 'late_reg_open') — then, on EVERY
+ * change, its state (the clock fields: the table's hand-for-hand banner flips every time).
+ */
+function tellHandForHandRooms(tournamentId: string, message: string, on: boolean, reason: HandForHandEndReason | null = null): void {
+  const told = handForHandNoticesTold.get(tournamentId);
+  const pops = handForHandNoticePops(told, on, reason) === true;
+  if (pops) handForHandNoticesTold.set(tournamentId, { on: on || !!told?.on, off: !on || !!told?.off });
+  else handForHandStats.noticesQuiet[on ? 'on' : 'off']++;
   for (const tid of tournamentManager.getTournament(tournamentId)?.tableIds || []) {
     try {
-      io.to(`table:${tid}`).emit('serverAnnouncement', { message, kind: 'hand_for_hand', tournamentId, on, at: Date.now() });
+      if (pops) io.to(`table:${tid}`).emit('serverAnnouncement', { message, kind: 'hand_for_hand', tournamentId, on, at: Date.now() });
       broadcastGameState(tid);
     } catch (e) {
       handForHandFailed(tournamentId, 'notice', e, tid);
@@ -33285,6 +33347,10 @@ function serviceAllHandForHand(): void {
   }
   for (const tournamentId of [...handForHandTripped]) {
     if (tournamentManager.getTournament(tournamentId)?.status !== 'running') handForHandTripped.delete(tournamentId);
+  }
+  // 2026-12-08 — the per-tournament pop-up record leaves with its tournament (bounded memory).
+  for (const tournamentId of [...handForHandNoticesTold.keys()]) {
+    if (tournamentManager.getTournament(tournamentId)?.status !== 'running') handForHandNoticesTold.delete(tournamentId);
   }
 }
 
@@ -33585,7 +33651,8 @@ function releaseHandForHand(tournamentId: string, reason: HandForHandEndReason, 
       const t = tournamentManager.getTournament(tournamentId);
       console.log(`[Qualifier] ${JSON.stringify({ event: 'qualifier_hand_for_hand_ended', tournamentId, reason, rounds: st.rounds, alive: tournamentManager.getAliveCount(tournamentId) })}`);
       if (!t || t.status !== 'running') return;
-      tellHandForHandRooms(tournamentId, QUALIFIER_HAND_FOR_HAND_OFF_TEXT, false);
+      // 2026-12-08 — the reason decides the pop-up (a flip is quiet); the state is told always.
+      tellHandForHandRooms(tournamentId, QUALIFIER_HAND_FOR_HAND_OFF_TEXT, false, reason);
       try {
         restartWaitingTournamentTables(tournamentId, { startWaiting: true });
       } catch (e) {
@@ -33740,6 +33807,9 @@ function handForHandHealth(): Record<string, unknown> {
     errors: handForHandStats.errors,
     switchChanges: handForHandStats.switchChanges,
     bustsReentered: handForHandStats.bustsReentered,   // 2026-12-06 — a round bust re-entered before the settle (never told)
+    // 2026-12-08 (owner's pick) — engages / ends told by the banner only (no pop-up), and the events with a pop-up record.
+    noticesQuiet: { ...handForHandStats.noticesQuiet },
+    noticesTold: handForHandNoticesTold.size,
   };
 }
 // ===== end hand-for-hand =====

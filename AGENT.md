@@ -122,7 +122,7 @@ Railway (not in this repo).
 | 49 | **Incoming friend requests are COUNTED and PUSHED (2026-11-26, players/profiles build ON-4; contract online C4 + R-9; `src/social/friendManager.ts`).** `pendingFriendRequestCount(userId)` = the account's `pending` friendship rows the OTHER party sent, counted only when that party passes `FRIEND_VISIBLE_USER_SQL` (the same rows `listFriends` shows as `pending_in`; read-only). `friendRequestsPending {count}` goes (background, never blocking or throwing; an unreadable count is simply not sent) to: the signing-in socket at the start of `hydrateAndPushProgress` (oauthLogin, tokenLogin, authWithTicket, resumeSession, claimGuestProgress) and after the waitlist link's `loginResult` (it does not call hydrateAndPushProgress); every live socket of the recipient after `sendFriendRequest` (whose `friendRequestReceived` gains the additive `pendingCount`); the actor after `acceptFriendRequest`, after a `sendFriendRequest` that ACCEPTED his own pending one, and both accounts after `removeFriend` (= the lobby's Decline / a cancel; the existing DELETE path, no new deletes). The live lobby never showed incoming requests (0 friendships ever completed); poker-3d shows them with a count badge from this event, falling back to the `pending_in` rows of `friendsList` on an older server. A new friend path that changes a pending row must push the count too. Pinned by tests/friendRequestsPending.test.ts (PGlite with PGLITE_PATH). | 2026-11-26 (players/profiles audit ONLINE-4) |
 | 50 | **Staff can see and fix a player's .online name; staff renames use the PLAYER's rules and are audited (2026-11-26, players/profiles build NAME-2 ".online"; contract names C-17 + R-7; owner DEC-3 (a), DEC-21 (a); `src/auth/onlineNames.ts` staffSetDisplayName).** Socket `adminSetDisplayName {userId, name}`, gated by the per-action .online admin decision (website site admins only; refusal `error {message:'Access denied', code}`), answers `adminSetDisplayNameResult {success:true, userId, displayName}` or `{success:false, error, code}` (`name_length` / `name_chars` / `name_no_alnum` / `name_phone_like` / `name_reserved` / `name_taken` / `user_not_found` / `server_error`). A name = the player's set-time rule (`displayNameRefusal`) + the ONE active-row uniqueness rule (`isDisplayNameTakenByOther`, also what setDisplayName calls), NOT rate-limited, stamped `displayNameSource:'staff'` (the website follow leaves it; overrides the player's choice). `name` null / blank = follow the website again: `websiteNameFromMe` of the shared cached /me, else "First L." of the row's own OIDC full name (`publicNameFromClaim(stats.masterDisplayName)`, never a slug), stamped `'website'` + `websiteName`; no valid name -> NULL (never 'Player'; the player is asked at his next OIDC sign-in); master unreachable AND no local name -> `server_error`, nothing written. Locked compare-and-set (applyDisplayNameIfUnchanged), re-read + one retry on a race. The target's live sessions take the name (never `auth.username`) + `profileNameUpdated {displayName, source}`; his seats via `queueAccountSeatRename`. Durable `ADMIN_SET_DISPLAY_NAME {targetUserId, from, to, source}`; the stdout [AUDIT] line prints only ids (`auditLog(..., {printed})`, D-9). Pinned by tests/staffRename.test.ts. | 2026-11-26 (players/profiles audit NAME-2 / STAFF) |
 | 51 | **The guest carry-over closes at a FIXED date; unclaimed guests are retired by a dated, dry-run-first step, never deleted (2026-11-26, players/profiles build ON-12; owner DEC-22 (a); contract online C12; `src/auth/guestClaim.ts`, `src/auth/guestRetire.ts`).** (a) `peekGuestProgress` and `claimGuestProgress` answer `{success:false, code:'carry_over_closed', error:'Guest progress could be brought over until March 31, 2027.'}` from `GUEST_CARRY_OVER_CLOSES_AT_ISO` = `2027-04-01T06:00:00Z` (the end of 2027-03-31 in Denver; a code constant, never derived from a boot), before any read (poker-3d forgets the key on it). (b) The peek's `displayName` (the prompt says whose guest it is) = the guest row's display name when it is shown as itself (`isPublicDisplayName`), else its GuestNNNN username (`guestPeekDisplayName`): never null on success, never a phone, never 'Player'. (c) The retire step: every row `isClaimableGuestRow` accepts gets, in its own locked + re-checked transaction, `stats.guestRetiredAt` (ISO) and `token_version + 1` - never a DELETE, never a chip / star moved; one durable `GUEST_ROWS_RETIRED` audit row (counts + local ids). Dry run by default; `apply` REFUSED before the closing date and above the cap (default 250; ~202 measured). It runs ONLY as the env-gated boot op `RETIRE_UNCLAIMED_GUESTS=dry-run|apply` (90 s after boot; `RETIRE_UNCLAIMED_GUESTS_MAX`; the Railway DB is not reachable from the dev box) or the CLI `scripts/retire-unclaimed-guests.ts` against a reachable DB; owner OK first; unset after. (d) A retired row: `guestRowState` = not_a_guest (not claimable), and `LISTABLE_USER_SQL` (so FRIEND_VISIBLE and RANKABLE too) gains `position('"guestRetiredAt"' in COALESCE(stats::text, '')) = 0` - inert until the step runs. Health `guestClaims.closesAt` / `closed` / `retire`. Pinned by tests/guestCarryOverWindow.test.ts (+ the LISTABLE text in tests/listedLookups.test.ts). | 2026-11-26 (players/profiles audit ONLINE-12 / ONLINEDB) |
-| 52 | **A running qualifier's late entry is the DIRECTOR's to reopen or close, at runtime (owner 2026-12-06 ~11:40 AM MT: "Also need a switch to open registration without restarting the server"; contract part A; section "Online qualifier LATE CLOSE …" sub-section (A3)).** `GET / POST /api/qualifiers/late-reg` (X-Internal-Token, fails closed 403; the GET is registered BEFORE `/api/qualifiers/:tier`) drive `TournamentManager.setLateEntryOverride`: 'open' clears any close and suppresses EVERY automatic close (elimination, tick, lazy read, entry tap; `lateEntryCloseArmed` false) until `until` or 2:00 PM (past 2:00 PM an `until` is required; at most start + 6 h) and ends hand-for-hand at once (`late_reg_open`); 'closed' = trigger / reason `'director'`, refused before any credit; 'auto' = the rules again at once. The late window has ONE effective end: **any new code that reads "is late entry open / when does it end" must read `tournamentManager.lateEntryOpenUntil?.(tid) ?? qualifierWindows(...).lateRegUntil` and `lateEntryClosedAtBubble(tid)` (its `trigger` 'director' = reason 'director'), never `qualifierWindows(...).lateRegUntil` alone** — the entry handler (`lateRegUntilNow()`), `qualifierListItem`, `qualifierLateRegStatus`, `tellQualifierNoShowReleases`, `handForHandInputs` and the broadcast world already do. Every accepted POST: log `qualifier_late_reg_switch`, durable audit `QUALIFIER_LATE_REG_SWITCH`, health `r2Play.qualifiers.lateRegSwitch`; a change tells the rooms (`late_reg_reopened` / `late_reg_closed`) and every lobby (`lateRegOverride` on every `broadcastQualifierUpdate`); changed:false tells nobody. In memory only. An Online League night is not the switch's (GET skips it, POST 409). Pinned by tests/qualifierLateRegSwitch.test.ts + rebalanceSafety H23. | 2026-12-06 (owner, the running Sunday weekly) |
+| 52 | **A running qualifier's late entry is the DIRECTOR's to reopen or close, at runtime (owner 2026-12-06 ~11:40 AM MT: "Also need a switch to open registration without restarting the server"; contract part A; section "Online qualifier LATE CLOSE …" sub-section (A3)).** `GET / POST /api/qualifiers/late-reg` (X-Internal-Token, fails closed 403; the GET is registered BEFORE `/api/qualifiers/:tier`) drive `TournamentManager.setLateEntryOverride`: 'open' clears any close and suppresses EVERY automatic close (elimination, tick, lazy read, entry tap; `lateEntryCloseArmed` false) until `until` or 2:00 PM (past 2:00 PM an `until` is required; at most start + 6 h) and ends hand-for-hand at once (`late_reg_open`); 'closed' = trigger / reason `'director'`, refused before any credit; 'auto' = the rules again at once. The late window has ONE effective end: **any new code that reads "is late entry open / when does it end" must read `tournamentManager.lateEntryOpenUntil?.(tid) ?? qualifierWindows(...).lateRegUntil` and `lateEntryClosedAtBubble(tid)` (its `trigger` 'director' = reason 'director'), never `qualifierWindows(...).lateRegUntil` alone** — the entry handler (`lateRegUntilNow()`), `qualifierListItem`, `qualifierLateRegStatus`, `tellQualifierNoShowReleases`, `handForHandInputs` and the broadcast world already do. Every accepted POST: log `qualifier_late_reg_switch`, durable audit `QUALIFIER_LATE_REG_SWITCH`, health `r2Play.qualifiers.lateRegSwitch`; a change tells the rooms (`late_reg_reopened` / `late_reg_closed`) and every lobby (`lateRegOverride` on every `broadcastQualifierUpdate`); changed:false tells nobody. 2026-12-08 (owner's pick): an 'open' of a late entry the rooms last heard OPEN is an extension — "extended until H:MM PM MT" (`extended:true`) and lobby `lateRegExtended` true; "open again" / `lateRegExtended` false only after a real close (any reason). In memory only. An Online League night is not the switch's (GET skips it, POST 409). Pinned by tests/qualifierLateRegSwitch.test.ts + rebalanceSafety H23. | 2026-12-06 (owner, the running Sunday weekly) |
 
 **Ship order for rules 37 / 38 (and anything else that adds a field poker-3d reads), 2026-11-26:** ship poker-3d first, then poker-server. Every new poker-3d line is gated on a server field, so a new client against the old server shows today's text; the reverse (new server, old bundle) loses the sit-out warning toast, the removal reason and the short-table hold line. On league days (Mon-Sat), poker-server restarts only before 3:00 PM MT or after 11:30 PM MT: a restart from 3:00 PM releases that night's registrants (rule 36). The Sunday weekly freeze (no Railway deploys Sun 8 AM until its results) still applies.
 
@@ -1412,10 +1412,27 @@ hand-for-hand =====`) plus the pure `qualifierSchedule.ts` helpers and
   path is a late entry / re-entry between 1:00 PM and the early close that lifts
   the field from 11 to 12 while hand-for-hand is engaged with the close ARMED;
   before that, a late entry that committed just after the close; it re-engages
-  at 11, so each such entry costs every room one OFF and one ON toast),
+  at 11 — since 2026-12-08 QUIETLY: see "Pop-ups" below),
   `late_reg_open` (2026-12-06: the director's late-entry switch held late entry
   open — POST /api/qualifiers/late-reg 'open', section "Online qualifier LATE
   CLOSE …" (A3); released at once, and it never engages while held open).
+- **Pop-ups (2026-12-08, owner's pick, verbatim: "Show 'hand-for-hand on' the
+  first time only. Later on/off flips update the table banner without a pop-up
+  message.").** `tellHandForHandRooms` asks the pure
+  `handForHandNoticePops(told, on, reason)` (qualifierSchedule.ts) before the
+  'serverAnnouncement' {kind:'hand_for_hand'}: the FIRST ON per tournament pops;
+  every later engage is quiet; an OFF with reason `not_bubble` or
+  `late_reg_open` (`QUALIFIER_HAND_FOR_HAND_QUIET_END_REASONS`: a flip) never
+  pops; the FIRST other OFF (the bubble bursting, one table, switch off, watchdog,
+  error) pops once — the off text is one sentence for every reason, so the server
+  decides by reason, and with flips quiet the only "over" a player sees is the real
+  end (seats decided). `broadcastGameState` still runs for every table on EVERY
+  change, so the clock fields (`handForHand` / `handForHandRound` /
+  `handForHandText`, `handForHandClockFields`) and the .online table banner flip
+  every time. Per tournament (`handForHandNoticesTold` {on, off}), dropped by the
+  5 s sweep once the tournament is no longer running; health
+  `handForHand.noticesQuiet` {on, off} + `noticesTold`. Pinned by
+  tests/qualifierHandForHand.test.ts HP6 + rebalanceSafety H23 / H25.
 - **Watchdog — fail OPEN, but never on a hand that is still moving (review
   fix-up).** A round not settled `watchdogMs` (240 000 ms;
   `qualifierHandForHandWatchdogMs(qualifierTestTimeScale)` — the rig scale divides
@@ -1902,7 +1919,13 @@ restart cancels a running qualifier anyway). "Once closed it never reopens" in (
   (`qualifierLateRegReopenedText`, Denver clock; + `lateRegUntil`) when it is open
   after and was closed before or its end moved; kind `late_reg_closed` "Late entry
   and re-entry are now closed by the tournament director." (+ `reason:'director'`)
-  when an open window was closed by the director; (review fix S-SRV-3) kind
+  when an open window was closed by the director; 2026-12-08 (owner's pick:
+  "extended" while open, "reopened" only after a real close) — when the rooms last
+  heard OPEN and only the end moved, the same kind says "Late entry and re-entry are
+  extended until H:MM PM MT." (`qualifierLateRegExtendedText`; an API `until`
+  EARLIER than the old end: "... now close at H:MM PM MT.") with `extended:true`
+  (`extended:false` on a real reopen) — additive, every client shows any kind's
+  message; (review fix S-SRV-3) kind
   `late_reg_closed` "Late entry and re-entry are now closed: it is past the normal
   2:00 PM MT close." (`qualifierLateRegClosedTimeText`, + `reason:'time'`) when an
   'auto' ENDED an extension after the normal close (closed by the clock at once: the
@@ -1917,7 +1940,13 @@ restart cancels a running qualifier anyway). "Once closed it never reopens" in (
   changed:false → no toast, no lobby update.
 - **Lobby fields:** the list item and EVERY `broadcastQualifierUpdate` (and the two
   'running' emits through `qualifierUpdateCloseRuleFields`) gain `lateRegOverride`
-  ('open' | 'closed' | null = automatic; null unless running). `lateRegUntil` /
+  ('open' | 'closed' | null = automatic; null unless running) and (2026-12-08)
+  `lateRegExtended` (true = the director opened a late entry the players last saw
+  OPEN: .online "Late entry extended - open until ..."; false = reopened after a real
+  close, any reason; null = no 'open' switch, or not told). It comes from
+  `LateEntryOverride.afterClose` (the POST: `heardOpenBeforeSwitch = before.lateRegOpen
+  || !!pendingCloseNotice`), kept for the open streak (a new `until` keeps it; a
+  true — its own `until` ran out first — always wins). `lateRegUntil` /
   `signupClosesAt` carry the effective end; `lateRegClosedReason` gains 'director'.
   Broadcast `ProgramEvent.lateReg.closedReason` gains 'director' (contract.ts).
 - **Race fixed on the way (and its review fix S-SRV-1):** a POST whose own status
@@ -1959,7 +1988,9 @@ restart cancels a running qualifier anyway). "Once closed it never reopens" in (
   `finishedInSeatPlaces`, `lateRegSwitch`, `late_reg_open`, `lateEntryOpenUntil`, the
   two director sentences, `Late entry and re-entry are open again until`,
   `qualifier_late_reg_closed_notice_skipped`; review fixes: `lateEntryClosedRecord`,
-  `noticesSkipped`, `Late entry and re-entry are now closed: it is past the normal`.
+  `noticesSkipped`, `Late entry and re-entry are now closed: it is past the normal`;
+  2026-12-08: `lateRegExtended`, `Late entry and re-entry are extended until`,
+  `Late entry and re-entry now close at`, `noticesQuiet`, `noticesTold`.
 
 **(B) A running qualifier's fairness seeds are held until it ends.** The finding:
 `GET /api/fairness/:tableId` and `/:tableId/:handNumber` are unauthenticated and

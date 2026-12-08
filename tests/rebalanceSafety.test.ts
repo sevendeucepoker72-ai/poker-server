@@ -5582,6 +5582,7 @@ describe('2026-10-24 (owner 2026-10-23: "Build it for Sunday") — H: HAND-FOR-H
 hx.states = handForHandStates; hx.stats = handForHandStats; hx.tripped = handForHandTripped;
 hx.holdReason = tournamentDealHoldReason; hx.restartWaiting = restartWaitingTournamentTables;
 hx.serviceAll = serviceAllHandForHand; hx.clock = handForHandClockFields; hx.health = handForHandHealth;
+hx.noticesTold = handForHandNoticesTold;
 hx.isOn = () => qualifierHandForHandOn;
 hx.drains = handForHandDrains; hx.pending = handForHandBustPending;
 hx.outcome = tournamentEntryOutcomeOfAccount; hx.tellDead = tellDeadTournamentSeat;
@@ -5634,6 +5635,8 @@ hx.short = tournamentShortTableHolds;
         qualifierHandForHandWatchdogMs: QS.qualifierHandForHandWatchdogMs, qualifierHandForHandOnText: QS.qualifierHandForHandOnText,
         qualifierHandForHandHardCapMs: QS.qualifierHandForHandHardCapMs, QUALIFIER_HAND_FOR_HAND_STALL_MS: QS.QUALIFIER_HAND_FOR_HAND_STALL_MS,
         QUALIFIER_HAND_FOR_HAND_TEXT: QS.QUALIFIER_HAND_FOR_HAND_TEXT, QUALIFIER_HAND_FOR_HAND_OFF_TEXT: QS.QUALIFIER_HAND_FOR_HAND_OFF_TEXT,
+        // 2026-12-08 (owner's pick: the pop-up the first time only) — the REAL notice rule (H25 / H23).
+        handForHandNoticePops: QS.handForHandNoticePops,
         ...qotScope,
         ...(o.scope || {}),
       },
@@ -6642,7 +6645,7 @@ hx.short = tournamentShortTableHolds;
       helpersOver: (h) => `${h}\n${SW}\nhx.lateReg = applyQualifierLateRegSwitch;\n`,
       scope: {
         QUALIFIER_LATE_REG_SWITCH_MAX_MS: QS.QUALIFIER_LATE_REG_SWITCH_MAX_MS, denverClockText: QS.denverClockText,
-        qualifierLateRegReopenedText: QS.qualifierLateRegReopenedText,
+        qualifierLateRegReopenedText: QS.qualifierLateRegReopenedText, qualifierLateRegExtendedText: QS.qualifierLateRegExtendedText,
         QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT: QS.QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT,
         QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT: QS.QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT,
         parseQualifierLateRegUntil: QS.parseQualifierLateRegUntil, cleanQualifierLateRegBy: QS.cleanQualifierLateRegBy,
@@ -6662,7 +6665,15 @@ hx.short = tournamentShortTableHolds;
     expect(x.hx.stats.released).toMatchObject({ late_reg_open: 1 });
     expect(x.lines('qualifier_hand_for_hand_ended')).toEqual([expect.objectContaining({ reason: 'late_reg_open' })]);
     expect(x.lines('qualifier_late_reg_switch')).toEqual([expect.objectContaining({ mode: 'open', changed: true, handForHandEnded: 'late_reg_open' })]);
-    expect(announcements(x)).toEqual(expect.arrayContaining([['table:TA', 'hand_for_hand', false], ['table:TA', 'late_reg_reopened', undefined], ['table:TB', 'late_reg_reopened', undefined]]));
+    // 2026-12-08 (owner's pick: later on / off flips update the banner without a pop-up) — the
+    // director's 'open' ends hand-for-hand QUIETLY: the rooms get "late entry open again" (a real
+    // reopen: closed by the clock at 2:00 PM) and the table state, never "Hand-for-hand is over".
+    expect(announcements(x)).toEqual([
+      ['table:TA', 'hand_for_hand', true], ['table:TB', 'hand_for_hand', true],
+      ['table:TA', 'late_reg_reopened', undefined], ['table:TB', 'late_reg_reopened', undefined],
+    ]);
+    expect(x.hx.clock(x.w.tid)).toEqual({});                                 // the banner is gone
+    expect(x.hx.health()).toMatchObject({ noticesQuiet: { on: 0, off: 1 } });
     expect(runScheduled(x)).toEqual(['TA']);
     expect(x.t('TA').handNumber).toBe(2);                                    // dealt at once
     await endHand(x, 'TB');                                                  // TB's round hand ends
@@ -6676,6 +6687,79 @@ hx.short = tournamentShortTableHolds;
     expect(x.hx.states.has(x.w.tid)).toBe(true);
     expect(x.t('TA').handNumber).toBe(2);                                    // held
     expect(x.lines('qualifier_hand_for_hand_engaged')).toHaveLength(2);
+    // 2026-12-08 — the SECOND engage is quiet: no new pop-up, but the banner (clock fields) is back.
+    expect(announcements(x).filter(([, kind]) => kind === 'hand_for_hand')).toEqual([['table:TA', 'hand_for_hand', true], ['table:TB', 'hand_for_hand', true]]);
+    expect(x.hx.clock(x.w.tid)).toMatchObject({ handForHand: true, handForHandText: QS.QUALIFIER_HAND_FOR_HAND_TEXT });
+    expect(x.hx.health()).toMatchObject({ noticesQuiet: { on: 1, off: 1 } });
+    expect(x.hx.stats).toMatchObject({ errors: 0 });
+  });
+
+  // 2026-12-08 (owner's pick, verbatim: "Show 'hand-for-hand on' the first time only. Later on/off
+  // flips update the table banner without a pop-up message.") — between 1:00 and 2:00 PM a late
+  // entry lifts the field 11 → 12 and a bust drops it back: hand-for-hand flips off and on. Only
+  // the FIRST engage and the real end (the bubble bursts: the seats are decided) pop up; every
+  // flip still re-broadcasts the tables' state (the banner), and the record leaves with the event.
+  it('H25 — flips are quiet: ON pops once; a late entry back to 12 ends it (not_bubble) with NO pop-up; the next bust re-engages with NO pop-up (banner back); the bubble burst pops "Hand-for-hand is over" ONCE; the per-event record is dropped when the tournament ends', async () => {
+    const states: string[] = [];
+    const x = hfh({
+      scheduledAt: ONE_TEN_PM(), earlier: { TA: [7] },
+      helpersOver: (h) => `${h}\n${LATE_SEAT()}\nhx.seatLate = seatQualifierLateEntrant;\n`,
+      scope: { broadcastGameState: (tid: string) => { states.push(tid); } },
+    });
+    const hfhNotices = () => announcements(x).filter(([, kind]) => kind === 'hand_for_hand');
+    await engagedAt11WithLateEntryOpen(x);
+    const TA = x.t('TA');
+    const TB = x.t('TB');
+    // The first engage: popped to every room, once.
+    expect(hfhNotices()).toEqual([['table:TA', 'hand_for_hand', true], ['table:TB', 'hand_for_hand', true]]);
+    expect(x.hx.noticesTold.get(x.w.tid)).toEqual({ on: true, off: false });
+    // A late entry lifts the field to 12; the round settles: ended (not_bubble) — QUIET.
+    await endHand(x, 'TB');
+    x.w.m.autoStartNextHand('TB');
+    x.hx.seatLate(x.w.mkSocket('S-late'), x.qualifierTournaments.get('Q-weekly'), { playerId: 'late-1', playerName: 'late-1', masterPlayerId: 'm-late-1' });
+    expect(x.w.tm.getAliveCount(x.w.tid)).toBe(12);
+    states.length = 0;
+    await endHand(x, 'TA');
+    x.w.m.autoStartNextHand('TA');
+    await flush();
+    expect(x.lines('qualifier_hand_for_hand_ended')).toEqual([expect.objectContaining({ reason: 'not_bubble', alive: 12 })]);
+    expect(hfhNotices()).toHaveLength(2);                                    // no "Hand-for-hand is over" for a flip
+    expect(x.hx.clock(x.w.tid)).toEqual({});                                 // the banner's fields are gone ...
+    expect(states).toEqual(expect.arrayContaining(['TA', 'TB']));            // ... and every table's state was re-sent
+    runScheduled(x);
+    // The next bust (12 → 11): re-engaged at the next boundary — QUIET, the banner back.
+    await endHand(x, 'TA', ['a2']);
+    states.length = 0;
+    x.w.m.autoStartNextHand('TA');
+    expect(x.lines('qualifier_hand_for_hand_engaged')).toHaveLength(2);
+    expect(hfhNotices()).toHaveLength(2);                                    // no second "Hand-for-hand: 11 players left"
+    expect(x.hx.clock(x.w.tid)).toMatchObject({ handForHand: true, handForHandText: QS.QUALIFIER_HAND_FOR_HAND_TEXT });
+    expect(states).toEqual(expect.arrayContaining(['TA', 'TB']));
+    expect(x.hx.health()).toMatchObject({ noticesQuiet: { on: 1, off: 1 }, noticesTold: 1 });
+    // The bubble bursts (11 → 10 in the round): the real end POPS, once.
+    await endHand(x, 'TB');                                                  // TB was mid-hand: its hand ends, held
+    x.w.m.autoStartNextHand('TB');
+    await flush();
+    expect(runScheduled(x).sort()).toEqual(['TA', 'TB']);                    // the round: both together
+    expect([TA.handNumber, TB.handNumber]).toEqual([4, 4]);
+    await endHand(x, 'TA', ['a3']);
+    x.w.m.autoStartNextHand('TA');
+    await endHand(x, 'TB');
+    x.w.m.autoStartNextHand('TB');
+    await flush();
+    expect(x.lines('qualifier_hand_for_hand_ended').map((l) => l.reason)).toEqual(['not_bubble', 'bubble_burst']);
+    expect(hfhNotices()).toEqual([
+      ['table:TA', 'hand_for_hand', true], ['table:TB', 'hand_for_hand', true],
+      ['table:TA', 'hand_for_hand', false], ['table:TB', 'hand_for_hand', false],
+    ]);
+    expect(x.roomEmits.filter((e) => e.ev === 'serverAnnouncement' && e.d.kind === 'hand_for_hand').pop()!.d.message).toBe(QS.QUALIFIER_HAND_FOR_HAND_OFF_TEXT);
+    expect(x.hx.noticesTold.get(x.w.tid)).toEqual({ on: true, off: true });
+    // Bounded memory: kept while the event runs, dropped by the sweep once it no longer does.
+    x.hx.serviceAll();
+    expect(x.hx.noticesTold.has(x.w.tid)).toBe(true);
+    (x.w.tm.getTournament(x.w.tid) as any).status = 'finished';
+    x.hx.serviceAll();
+    expect(x.hx.noticesTold.has(x.w.tid)).toBe(false);
     expect(x.hx.stats).toMatchObject({ errors: 0 });
   });
 });

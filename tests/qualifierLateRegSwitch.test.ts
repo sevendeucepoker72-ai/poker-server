@@ -30,7 +30,7 @@ import {
   parseQualifierOverflowCapUpdate, qualifierOverflowCapLabel,
   QUALIFIER_LATE_REG_SWITCH_MAX_MS, denverClockText, qualifierLateRegReopenedText, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT,
   QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT, parseQualifierLateRegUntil, cleanQualifierLateRegBy, handForHandApplies,
-  qualifierLateRegClosedTimeText,
+  qualifierLateRegClosedTimeText, qualifierLateRegExtendedText,
 } from '../src/game/qualifierSchedule';
 import { samplePresence, partitionByPresence, QUALIFIER_PRESENCE_LEAD_MS, noShowsSeatedAbsent, presentNeededToStart } from '../src/game/qualifierNoShow';
 import { SRC, slice, fnSrc, handlerSrc, load, flush } from './helpers/indexSource';
@@ -71,6 +71,13 @@ describe('qualifierSchedule — the switch\'s pure pieces', () => {
     expect(denverClockText(Date.parse('2026-12-07T07:00:00.000Z'))).toBe('12:00 AM');
     expect(denverClockText(Date.parse('2026-07-05T18:30:00.000Z'))).toBe('12:30 PM');
     expect(qualifierLateRegReopenedText(Date.parse('2026-12-06T22:00:00.000Z'))).toBe('Late entry and re-entry are open again until 3:00 PM MT.');
+    // 2026-12-08 — the director moved the end of a late entry that was still open: "extended" (or,
+    // moved EARLIER by an API until, "now close at"); never "open again".
+    expect(qualifierLateRegExtendedText(Date.parse('2026-12-06T22:00:00.000Z'))).toBe('Late entry and re-entry are extended until 3:00 PM MT.');
+    expect(qualifierLateRegExtendedText(Date.parse('2026-12-06T22:00:00.000Z'), Date.parse('2026-12-06T21:00:00.000Z'))).toBe('Late entry and re-entry are extended until 3:00 PM MT.');
+    expect(qualifierLateRegExtendedText(Date.parse('2026-12-06T20:30:00.000Z'), Date.parse('2026-12-06T21:00:00.000Z'))).toBe('Late entry and re-entry now close at 1:30 PM MT.');
+    expect(qualifierLateRegExtendedText(Date.parse('2026-12-06T22:00:00.000Z'), NaN)).toBe('Late entry and re-entry are extended until 3:00 PM MT.');
+    expect(qualifierLateRegExtendedText(Date.parse('2026-12-06T22:00:00.000Z'), null)).toBe('Late entry and re-entry are extended until 3:00 PM MT.');
     expect(QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT).toBe('Late entry and re-entry are now closed by the tournament director.');
     expect(QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT).toBe('Late entry and re-entry were closed by the tournament director.');
     expect(qualifierLateRegClosedTimeText(Date.parse('2026-12-06T21:00:00.000Z'))).toBe('Late entry and re-entry are now closed: it is past the normal 2:00 PM MT close.');
@@ -210,6 +217,33 @@ describe('TournamentManager.setLateEntryOverride — the state the switch moves 
     expect(f.tm.lateEntryClosedRecord(f.tid)).not.toBe(rec);                  // a copy
     expect(f.tm.lateEntryClosedRecord('no-such')).toBeNull();
   });
+
+  it('2026-12-08 afterClose ("reopened" vs "extended"): stored with "open", kept for the open streak (a new until keeps it), a true always wins, cleared by "closed" / "auto"; absent when not told', () => {
+    const f = tmField(12);
+    at(13, 10);
+    // Not told: no key at all (the record stays exactly as before).
+    f.tm.setLateEntryOverride(f.tid, 'open', { by: BY });
+    expect(f.tm.lateEntryOverrideOf(f.tid)).toEqual({ mode: 'open', at: Date.now(), by: BY, until: null });
+    f.tm.setLateEntryOverride(f.tid, 'auto');
+    // Held open while it was still open: false, kept across a new until; a later true (a close inside the streak) wins.
+    f.tm.setLateEntryOverride(f.tid, 'open', { afterClose: false });
+    expect(f.tm.lateEntryOverrideOf(f.tid)).toMatchObject({ mode: 'open', afterClose: false });
+    f.tm.setLateEntryOverride(f.tid, 'open', { until: START + 4 * H, afterClose: false });
+    expect(f.tm.lateEntryOverrideOf(f.tid)).toMatchObject({ until: START + 4 * H, afterClose: false });
+    f.tm.setLateEntryOverride(f.tid, 'open', { until: START + 5 * H });                       // not told: kept
+    expect(f.tm.lateEntryOverrideOf(f.tid)).toMatchObject({ until: START + 5 * H, afterClose: false });
+    f.tm.setLateEntryOverride(f.tid, 'open', { until: START + 4.5 * H, afterClose: true });   // a close in the streak
+    expect(f.tm.lateEntryOverrideOf(f.tid)).toMatchObject({ until: START + 4.5 * H, afterClose: true });
+    // Reopened after a close: true, kept across a new until told false (the rooms heard "open again").
+    f.tm.setLateEntryOverride(f.tid, 'closed');
+    expect(f.tm.lateEntryOverrideOf(f.tid)).toEqual({ mode: 'closed', at: Date.now(), by: null, until: null });
+    f.tm.setLateEntryOverride(f.tid, 'open', { afterClose: true });
+    expect(f.tm.lateEntryOverrideOf(f.tid)).toMatchObject({ mode: 'open', afterClose: true });
+    f.tm.setLateEntryOverride(f.tid, 'open', { until: START + 4 * H, afterClose: false });
+    expect(f.tm.lateEntryOverrideOf(f.tid)).toMatchObject({ until: START + 4 * H, afterClose: true });
+    f.tm.setLateEntryOverride(f.tid, 'auto');
+    expect(f.tm.lateEntryOverrideOf(f.tid)).toBeNull();
+  });
 });
 
 // ─────────────────────────── the real index.ts paths ───────────────────────────
@@ -343,6 +377,7 @@ function world() {
     QUALIFIER_LATE_REG_SWITCH_MAX_MS, denverClockText, qualifierLateRegReopenedText, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT,
     QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT, parseQualifierLateRegUntil, cleanQualifierLateRegBy,
     qualifierLateRegClosedTimeText: QS.qualifierLateRegClosedTimeText,
+    qualifierLateRegExtendedText: QS.qualifierLateRegExtendedText,
     handForHandStates,
     handForHandEndReason: () => hfh.endReason,
     releaseHandForHand: (tid: string, why: string) => { released.push([tid, why]); handForHandStates.delete(tid); },
@@ -598,7 +633,7 @@ describe('mode "open" — reopens late entry and re-entry; every automatic close
     expect(reopened.map(([room]) => room).sort()).toEqual(['table:Q1', 'table:Q2']);
     expect(reopened[0][2]).toEqual({
       message: qualifierLateRegReopenedText(x.start + LATE), kind: 'late_reg_reopened', tournamentId: x.tid, qualifierId: WEEKLY,
-      at: expect.any(Number), lateRegUntil: iso(x.start + LATE),
+      at: expect.any(Number), lateRegUntil: iso(x.start + LATE), extended: false,                  // 2026-12-08: a real reopen
     });
     expect(x.toasts().length).toBe(toastsBefore + 2);
     // Every lobby: one update with the live state.
@@ -606,6 +641,7 @@ describe('mode "open" — reopens late entry and re-entry; every automatic close
     expect(ups).toEqual([expect.objectContaining({
       qualifierId: WEEKLY, status: 'running', tournamentId: x.tid, lateRegOpen: true, lateRegClosedAt: null, lateRegClosedReason: null,
       lateRegUntil: iso(x.start + LATE), lateRegOverride: 'open', lateRegCloseNotBefore: iso(x.start + 2 * H), lateRegCloseAtPlayersLeft: 10, playersLeft: 10,
+      lateRegExtended: false,                                                 // 2026-12-08: reopened after a real close
     })]);
     // Log + durable audit + health.
     const rec = {
@@ -629,7 +665,7 @@ describe('mode "open" — reopens late entry and re-entry; every automatic close
     expect(x.w.creditRefunds).toEqual([]);
     expect(x.alive()).toBe(12);
     // The lobby item: open, the switch named, signup open again.
-    expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegClosedReason: null, lateRegOverride: 'open', signupOpen: true, playersLeft: 12 });
+    expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegClosedReason: null, lateRegOverride: 'open', lateRegExtended: false, signupOpen: true, playersLeft: 12 });
     // The close's notice that raced the reopen (none here) — and the bubble close stays recorded once.
     expect(x.closeAudits()).toHaveLength(1);
   });
@@ -710,7 +746,7 @@ describe('mode "open" — reopens late entry and re-entry; every automatic close
     expect(b.w.logEvents('qualifier_late_reg_closed_notice_skipped')).toEqual([{ event: 'qualifier_late_reg_closed_notice_skipped', tournamentId: b.tid, why: 'reopened' }]);
     expect(b.toasts()).toEqual([]);                                           // never told "closed", still open until 2:00 PM
     expect(b.updates().filter((d) => d.lateRegClosedReason === 'seat_bubble')).toEqual([]);
-    expect(b.item()).toMatchObject({ lateRegOpen: true, lateRegOverride: 'open' });
+    expect(b.item()).toMatchObject({ lateRegOpen: true, lateRegOverride: 'open', lateRegExtended: true });   // 2026-12-08: nobody heard "closed"
     // A close whose notice DID go out first: "open" → "open again" (the rooms heard "closed").
     const c = field(14, 3);
     c.bust('user-304');
@@ -718,6 +754,10 @@ describe('mode "open" — reopens late entry and re-entry; every automatic close
     expect(c.toasts('late_reg_closed')).toHaveLength(2);
     c.w.post({ mode: 'open' });
     expect(c.toasts('late_reg_reopened')).toHaveLength(2);
+    expect(c.toasts('late_reg_reopened').map(([, , d]) => [d.message, d.extended])).toEqual([
+      [qualifierLateRegReopenedText(c.start + LATE), false], [qualifierLateRegReopenedText(c.start + LATE), false],
+    ]);
+    expect(c.item()).toMatchObject({ lateRegOpen: true, lateRegExtended: false });
   });
 
   it('hand-for-hand engaged: ended at once (late_reg_open), recorded in the log / audit; with nothing engaged nothing is released', () => {
@@ -858,6 +898,8 @@ describe('an "open" with an until — the ONE effective late-window end every ga
       override: { mode: 'open', by: BY, until: iso(until) },
     } });
     expect(x.toasts('late_reg_reopened')[0][2].message).toBe(qualifierLateRegReopenedText(until));
+    expect(x.toasts('late_reg_reopened')[0][2].extended).toBe(false);           // 2026-12-08: closed by the clock first = reopened
+    expect(x.item().lateRegExtended).toBe(false);
     expect(x.switchAudits()[0].d).toMatchObject({ until: iso(until), before: { reason: 'time', lateRegOpen: false }, after: { lateRegOpen: true, until: iso(until) } });
     expect(x.updates().slice(-1)[0]).toMatchObject({ lateRegOpen: true, lateRegUntil: iso(until), lateRegOverride: 'open' });
     expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegUntil: iso(until), signupClosesAt: iso(until), signupOpen: true, lateRegOverride: 'open' });
@@ -925,11 +967,21 @@ describe('an "open" with an until — the ONE effective late-window end every ga
     const soon = Date.now() + 10 * M;
     expect(x.w.post({ mode: 'open', until: iso(soon) }).body).toMatchObject({ changed: true, lateReg: { lateRegOpen: true, lateRegUntil: iso(soon) } });
     expect(x.toasts('late_reg_reopened')).toHaveLength(2);                    // it was open, but its END moved
+    // 2026-12-08: it was open — never "open again"; moved EARLIER than 2:00 PM: "now close at".
+    expect(x.toasts('late_reg_reopened').map(([, , d]) => [d.message, d.extended])).toEqual([
+      [qualifierLateRegExtendedText(soon, x.start + LATE), true], [qualifierLateRegExtendedText(soon, x.start + LATE), true],
+    ]);
+    expect(x.toasts('late_reg_reopened')[0][2].message).toMatch(/^Late entry and re-entry now close at /);
+    expect(x.item().lateRegExtended).toBe(true);
     expect(x.w.post({ mode: 'open', until: iso(soon) }).body.changed).toBe(false);
     expect(x.toasts('late_reg_reopened')).toHaveLength(2);
     const later = Date.now() + 20 * M;
     expect(x.w.post({ mode: 'open', until: iso(later) }).body.changed).toBe(true);
     expect(x.toasts('late_reg_reopened')).toHaveLength(4);
+    expect(x.toasts('late_reg_reopened').slice(2).map(([, , d]) => [d.message, d.extended])).toEqual([
+      [qualifierLateRegExtendedText(later, soon), true], [qualifierLateRegExtendedText(later, soon), true],
+    ]);
+    expect(x.toasts('late_reg_reopened')[2][2].message).toMatch(/^Late entry and re-entry are extended until /);
     const spy = jest.spyOn(Date, 'now').mockReturnValue(later + 1);
     try {
       expect(x.item()).toMatchObject({ lateRegOpen: false, lateRegClosedReason: 'time', lateRegClosedAt: iso(later) });
@@ -937,6 +989,90 @@ describe('an "open" with an until — the ONE effective late-window end every ga
       await enter(alice);
       expect(last(x.w, 'SA')).toMatchObject({ success: false, code: 'registration_closed' });
       expect(x.w.consumed).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+// 2026-12-08 (owner's pick) — the director opening a late entry that is STILL OPEN is an
+// extension: the toast says "extended until H:MM PM MT" (`extended: true`) and the lobby item /
+// push carry lateRegExtended true (.online: "Late entry extended - open until H:MM PM MT");
+// "open again" / "reopened" only after a real close (any reason). The kind stays
+// 'late_reg_reopened' (the contract's code; old clients show any kind's message).
+describe('2026-12-08 — "extended" while open, "reopened" only after a real close', () => {
+  it('open while still open (1:10 PM, 12 left): no toast (same end), lateRegExtended true on the push + item; then until 3:00 PM: "extended until" to every room; closed / auto / registering: null', () => {
+    const x = field(14, 2);                                                   // 1:10 PM, 12 alive, open until 2:00 PM
+    expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegOverride: null, lateRegExtended: null });
+    expect(x.w.post({ mode: 'open', by: BY }).body).toMatchObject({ changed: true, lateReg: { lateRegOpen: true } });
+    expect(x.toasts()).toEqual([]);
+    expect(x.updates()).toEqual([expect.objectContaining({ lateRegOpen: true, lateRegOverride: 'open', lateRegExtended: true })]);
+    expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegOverride: 'open', lateRegExtended: true });
+    const until = x.start + 4 * H;                                            // 3:00 PM
+    expect(x.w.post({ mode: 'open', until: iso(until), by: BY }).body).toMatchObject({ changed: true, lateReg: { lateRegUntil: iso(until) } });
+    const told = x.toasts('late_reg_reopened');
+    expect(told.map(([room]) => room).sort()).toEqual(['table:Q1', 'table:Q2']);
+    expect(told[0][2]).toEqual({
+      message: qualifierLateRegExtendedText(until, x.start + LATE), kind: 'late_reg_reopened', tournamentId: x.tid, qualifierId: WEEKLY,
+      at: expect.any(Number), lateRegUntil: iso(until), extended: true,
+    });
+    expect(told[0][2].message).toMatch(/^Late entry and re-entry are extended until \d{1,2}:\d{2} [AP]M MT\.$/);
+    expect(told[0][2].message).not.toMatch(/again/);
+    expect(x.updates().slice(-1)[0]).toMatchObject({ lateRegUntil: iso(until), lateRegOverride: 'open', lateRegExtended: true });
+    expect(x.item()).toMatchObject({ lateRegUntil: iso(until), lateRegExtended: true });
+    // The GET status is unchanged (exactly its old fields).
+    expect(Object.keys(x.w.get().body.qualifiers[0])).not.toContain('lateRegExtended');
+    // closed / auto: no open streak → null.
+    x.w.post({ mode: 'closed' });
+    expect(x.item()).toMatchObject({ lateRegOpen: false, lateRegOverride: 'closed', lateRegExtended: null });
+    expect(x.updates().slice(-1)[0]).toMatchObject({ lateRegOverride: 'closed', lateRegExtended: null });
+    x.w.post({ mode: 'auto' });
+    expect(x.item()).toMatchObject({ lateRegOverride: null, lateRegExtended: null });
+    // Then 'open' after the director's own close: a reopen.
+    const before = x.toasts('late_reg_reopened').length;
+    x.w.post({ mode: 'closed' });
+    x.w.post({ mode: 'open' });
+    expect(x.toasts('late_reg_reopened').slice(before).slice(-2).map(([, , d]) => [d.message, d.extended])).toEqual([
+      [qualifierLateRegReopenedText(x.start + LATE), false], [qualifierLateRegReopenedText(x.start + LATE), false],
+    ]);
+    expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegExtended: false });
+    // A registering event: null.
+    const w = world();
+    w.sync(Date.now() + H);
+    expect(w.m.qualifierList(null)[0]).toMatchObject({ status: 'registering', lateRegExtended: null });
+  });
+
+  it('reopened after a close, then its end moved: the toast says "extended" (the rooms last heard "open again"), the card stays "reopened" for the open streak', async () => {
+    const x = field(14, 3);                                                   // 1:10 PM, 11 alive
+    x.bust('user-304');                                                       // 10: closed (seat_bubble)
+    await flush();
+    expect(x.toasts('late_reg_closed')).toHaveLength(2);
+    x.w.post({ mode: 'open' });
+    expect(x.toasts('late_reg_reopened').map(([, , d]) => d.extended)).toEqual([false, false]);
+    expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegExtended: false });
+    const until = x.start + 4 * H;
+    x.w.post({ mode: 'open', until: iso(until) });
+    expect(x.toasts('late_reg_reopened').slice(2).map(([, , d]) => [d.message, d.extended])).toEqual([
+      [qualifierLateRegExtendedText(until, x.start + LATE), true], [qualifierLateRegExtendedText(until, x.start + LATE), true],
+    ]);
+    expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegUntil: iso(until), lateRegExtended: false });
+    expect(x.updates().slice(-1)[0]).toMatchObject({ lateRegUntil: iso(until), lateRegExtended: false });
+  });
+
+  it('an extension that ran out at its own until (closed by the clock), then "open" again: a REOPEN ("open again", lateRegExtended false)', () => {
+    const x = field(14, 2);                                                   // 1:10 PM, open
+    const soon = Date.now() + 10 * M;
+    x.w.post({ mode: 'open', until: iso(soon) });
+    expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegExtended: true });
+    const spy = jest.spyOn(Date, 'now').mockReturnValue(soon + 1_000);
+    try {
+      expect(x.item()).toMatchObject({ lateRegOpen: false, lateRegClosedReason: 'time', lateRegExtended: true });
+      const again = soon + 30 * M;
+      expect(x.w.post({ mode: 'open', until: iso(again) }).body).toMatchObject({ changed: true, lateReg: { lateRegOpen: true, lateRegUntil: iso(again) } });
+      expect(x.toasts('late_reg_reopened').slice(2).map(([, , d]) => [d.message, d.extended])).toEqual([
+        [qualifierLateRegReopenedText(again), false], [qualifierLateRegReopenedText(again), false],
+      ]);
+      expect(x.item()).toMatchObject({ lateRegOpen: true, lateRegExtended: false });
     } finally {
       spy.mockRestore();
     }
@@ -1048,6 +1184,11 @@ describe('wiring + locks', () => {
     // Every lobby push carries lateRegOverride.
     expect(fnSrc('function broadcastQualifierUpdate(')).toContain('lateRegOverride: item.lateRegOverride ?? null,');
     expect(fnSrc('function qualifierUpdateCloseRuleFields(')).toContain('lateRegOverride: item.lateRegOverride ?? null,');
+    // 2026-12-08 — and lateRegExtended ("extended" vs "reopened"), from the switch's afterClose.
+    expect(fnSrc('function broadcastQualifierUpdate(')).toContain('lateRegExtended: item.lateRegExtended ?? null,');
+    expect(fnSrc('function qualifierUpdateCloseRuleFields(')).toContain('lateRegExtended: item.lateRegExtended ?? null,');
+    expect(SWITCH).toContain('const heardOpenBeforeSwitch = before.lateRegOpen || !!pendingCloseNotice;');
+    expect(SWITCH).toContain("{ afterClose: !heardOpenBeforeSwitch }");
     const manifest = require('fs').readFileSync(require('path').join(__dirname, '..', 'canonical-features.txt'), 'utf8');
     for (const tok of [
       '/api/qualifiers/late-reg', 'qualifier_late_reg_switch', 'QUALIFIER_LATE_REG_SWITCH', 'late_reg_reopened', 'lateRegOverride',
@@ -1056,6 +1197,8 @@ describe('wiring + locks', () => {
       'qualifier_late_reg_closed_notice_skipped', 'lateEntryOpenUntil',
       // Review fixes S-SRV-1 / S-SRV-3.
       'lateEntryClosedRecord', 'noticesSkipped', 'Late entry and re-entry are now closed: it is past the normal',
+      // 2026-12-08 — "extended" vs "reopened".
+      'Late entry and re-entry are extended until', 'Late entry and re-entry now close at', 'lateRegExtended',
     ]) expect({ tok, inManifest: manifest.split(/\r?\n/).includes(tok) }).toEqual({ tok, inManifest: true });
     // S-SRV-1: the POST's "before" read is the non-applying one; the queued close notice re-checks the close it noted.
     expect(SWITCH).toContain('const before = qualifierLateRegStatus(qualId, qt, now, false);');

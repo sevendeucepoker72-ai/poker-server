@@ -450,6 +450,9 @@ describe('registerQualifierTournament — only listed events, the master account
         // 2026-12-06 (owner: "Also need a switch to open registration without restarting the server") —
         // additive: the director's late-entry switch in force (null = automatic; never set before the start).
         lateRegOverride: null,
+        // 2026-12-08 (owner's pick) — additive: "extended" (true) vs "reopened" (false) while the
+        // director holds late entry open; null = no open switch.
+        lateRegExtended: null,
       },
     ]);
     expect(w.fetches.filter((f) => f.method === 'POST').map((f) => [f.url, f.body])).toEqual([[`https://master.test/qualifiers/${WEEKLY}/register/internal`, { userId: 'm-alice' }]]);

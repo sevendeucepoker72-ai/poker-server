@@ -17,6 +17,8 @@
 import {
   handForHandApplies, qualifierHandForHandWatchdogMs, qualifierHandForHandOnAtBoot, qualifierTestTimeScale,
   qualifierHandForHandOnText, QUALIFIER_HAND_FOR_HAND_TEXT, QUALIFIER_HAND_FOR_HAND_OFF_TEXT,
+  // 2026-12-08 — the pop-up rule (the first time only).
+  handForHandNoticePops, QUALIFIER_HAND_FOR_HAND_QUIET_END_REASONS,
   QUALIFIER_HAND_FOR_HAND_WATCHDOG_MS, QUALIFIER_HAND_FOR_HAND_MIN_WATCHDOG_MS, QUALIFIER_TABLE_SEATS,
   seatsForTopWith, qualifierWindows,
   // Review fix-up — the watchdog's hard cap and stall window.
@@ -124,6 +126,57 @@ describe('HP2 — the watchdog length and the boot switch', () => {
       expect(s.length).toBeLessThanOrEqual(200);
       expect(/^[\x20-\x7e]+$/.test(s)).toBe(true);                     // plain ASCII
     }
+  });
+});
+
+// 2026-12-08 (owner's pick, verbatim: "Show 'hand-for-hand on' the first time only. Later on/off
+// flips update the table banner without a pop-up message.") — the pure notice rule index.ts's
+// tellHandForHandRooms asks (the real flips on real tables: rebalanceSafety H23 / H25).
+describe('HP6 — handForHandNoticePops: the first ON pops, flips never pop, the first real end pops', () => {
+  it('ON: pops only when this tournament never got one', () => {
+    expect(handForHandNoticePops(undefined, true)).toBe(true);
+    expect(handForHandNoticePops(null, true)).toBe(true);
+    expect(handForHandNoticePops({ on: false, off: false }, true)).toBe(true);
+    expect(handForHandNoticePops({ on: true, off: false }, true)).toBe(false);
+    expect(handForHandNoticePops({ on: true, off: true }, true)).toBe(false);
+  });
+
+  it('OFF by a flip (a late entry back above the bubble; the director held late entry open): never pops', () => {
+    expect(QUALIFIER_HAND_FOR_HAND_QUIET_END_REASONS).toEqual(['not_bubble', 'late_reg_open']);
+    expect(Object.isFrozen(QUALIFIER_HAND_FOR_HAND_QUIET_END_REASONS)).toBe(true);
+    for (const reason of ['not_bubble', 'late_reg_open']) {
+      expect(handForHandNoticePops({ on: true, off: false }, false, reason)).toBe(false);
+      expect(handForHandNoticePops(undefined, false, reason)).toBe(false);
+    }
+  });
+
+  it('OFF for a real end (the bubble bursts: seats decided; one table; operator / fail-open ends): the first pops, a later one is quiet', () => {
+    for (const reason of ['bubble_burst', 'one_table', 'switch_off', 'watchdog', 'error', 'tournament_over', null, undefined]) {
+      expect(handForHandNoticePops({ on: true, off: false }, false, reason)).toBe(true);
+      expect(handForHandNoticePops({ on: true, off: true }, false, reason)).toBe(false);
+    }
+    // The ON record never silences the first real end, and the OFF record never silences ON.
+    expect(handForHandNoticePops({ on: false, off: true }, true)).toBe(true);
+    // Junk records read as "nothing told yet".
+    expect(handForHandNoticePops('x' as any, true)).toBe(true);
+    expect(handForHandNoticePops({ on: 'yes' } as any, true)).toBe(true);
+  });
+
+  it('a 1:00-2:00 PM run: ON pops, then off/on/off/on flips are quiet, then the burst pops once (2 pop-ups in all)', () => {
+    const told = { on: false, off: false };
+    const pops: string[] = [];
+    const step = (on: boolean, reason?: string) => {
+      if (handForHandNoticePops(told, on, reason)) {
+        pops.push(on ? 'on' : `off:${reason}`);
+        if (on) told.on = true; else told.off = true;
+      }
+    };
+    step(true);
+    step(false, 'not_bubble'); step(true);
+    step(false, 'not_bubble'); step(true);
+    step(false, 'bubble_burst');
+    step(true); step(false, 'bubble_burst');                            // re-engaged after the director reopened: quiet
+    expect(pops).toEqual(['on', 'off:bubble_burst']);
   });
 });
 
