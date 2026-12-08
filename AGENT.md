@@ -1423,16 +1423,22 @@ hand-for-hand =====`) plus the pure `qualifierSchedule.ts` helpers and
   'serverAnnouncement' {kind:'hand_for_hand'}: the FIRST ON per tournament pops;
   every later engage is quiet; an OFF with reason `not_bubble` or
   `late_reg_open` (`QUALIFIER_HAND_FOR_HAND_QUIET_END_REASONS`: a flip) never
-  pops; the FIRST other OFF (the bubble bursting, one table, switch off, watchdog,
-  error) pops once — the off text is one sentence for every reason, so the server
-  decides by reason, and with flips quiet the only "over" a player sees is the real
-  end (seats decided). `broadcastGameState` still runs for every table on EVERY
+  pops; EVERY `bubble_burst` pops (review fix S1, 2026-12-08: an earlier "over" —
+  a burst the director's reopen undid, a watchdog / switch_off end the operator
+  re-armed — used to make the burst that really decides the seats silent; it
+  cannot flicker, since hand-for-hand engages again after a burst only after a
+  director reopen or an operator re-arm); the FIRST other OFF (one table, switch
+  off, watchdog, error) pops once — the off text is one sentence for every reason,
+  so the server decides by reason, and with flips quiet the only "over" a player
+  sees is a real end (seats decided). `broadcastGameState` still runs for every table on EVERY
   change, so the clock fields (`handForHand` / `handForHandRound` /
   `handForHandText`, `handForHandClockFields`) and the .online table banner flip
   every time. Per tournament (`handForHandNoticesTold` {on, off}), dropped by the
   5 s sweep once the tournament is no longer running; health
   `handForHand.noticesQuiet` {on, off} + `noticesTold`. Pinned by
-  tests/qualifierHandForHand.test.ts HP6 + rebalanceSafety H23 / H25.
+  tests/qualifierHandForHand.test.ts HP6 + rebalanceSafety H23 / H25 / H26
+  (H26: switch OFF while engaged pops "over", {on:1} re-engages quietly, the
+  real burst pops again).
 - **Watchdog — fail OPEN, but never on a hand that is still moving (review
   fix-up).** A round not settled `watchdogMs` (240 000 ms;
   `qualifierHandForHandWatchdogMs(qualifierTestTimeScale)` — the rig scale divides

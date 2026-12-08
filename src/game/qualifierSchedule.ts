@@ -649,9 +649,14 @@ export const QUALIFIER_HAND_FOR_HAND_QUIET_END_REASONS: readonly string[] = Obje
  * already shown (index.ts keeps it per tournament, dropped with the tournament).
  *  - ON: only the FIRST time per tournament; every later engage is quiet (the banner says it).
  *  - OFF for a flip reason (QUALIFIER_HAND_FOR_HAND_QUIET_END_REASONS): never.
- *  - OFF for a real end ('bubble_burst' = the seats are decided, or 'one_table', or an operator /
- *    fail-open end: 'switch_off', 'watchdog', 'error'): the first such end per tournament pops;
- *    a later one (only after the director reopened late entry past the burst) is quiet.
+ *  - OFF because the bubble BURST ('bubble_burst' = the seats are decided): ALWAYS (review fix S1,
+ *    2026-12-08). An earlier real end that already popped "over" (a burst the director's reopen
+ *    undid, a watchdog / switch_off end the operator re-armed) never silences the burst that
+ *    really decides the seats. It cannot flicker: hand-for-hand engages again after a burst only
+ *    once someone acts (the director reopens late entry: it never engages while he holds it
+ *    open; or the operator re-arms a tripped event), and each burst is a real "seats decided".
+ *  - OFF for any other real end ('one_table', or an operator / fail-open end: 'switch_off',
+ *    'watchdog', 'error'): the first OFF per tournament pops; a later one is quiet.
  * The OFF message is ONE text for every reason (QUALIFIER_HAND_FOR_HAND_OFF_TEXT), so no client
  * could tell a flip from the real end: the server decides here, by reason. Pure, never throws.
  */
@@ -659,6 +664,8 @@ export function handForHandNoticePops(told: { on?: boolean; off?: boolean } | nu
   const t = told && typeof told === 'object' ? told : null;
   if (on === true) return !(t && t.on === true);
   if (typeof reason === 'string' && QUALIFIER_HAND_FOR_HAND_QUIET_END_REASONS.includes(reason)) return false;
+  // Review fix S1 (2026-12-08) — the burst that decides the seats always says so.
+  if (reason === 'bubble_burst') return true;
   return !(t && t.off === true);
 }
 

@@ -150,8 +150,8 @@ describe('HP6 — handForHandNoticePops: the first ON pops, flips never pop, the
     }
   });
 
-  it('OFF for a real end (the bubble bursts: seats decided; one table; operator / fail-open ends): the first pops, a later one is quiet', () => {
-    for (const reason of ['bubble_burst', 'one_table', 'switch_off', 'watchdog', 'error', 'tournament_over', null, undefined]) {
+  it('OFF for a real end other than the burst (one table; operator / fail-open ends): the first pops, a later one is quiet', () => {
+    for (const reason of ['one_table', 'switch_off', 'watchdog', 'error', 'tournament_over', null, undefined]) {
       expect(handForHandNoticePops({ on: true, off: false }, false, reason)).toBe(true);
       expect(handForHandNoticePops({ on: true, off: true }, false, reason)).toBe(false);
     }
@@ -160,6 +160,16 @@ describe('HP6 — handForHandNoticePops: the first ON pops, flips never pop, the
     // Junk records read as "nothing told yet".
     expect(handForHandNoticePops('x' as any, true)).toBe(true);
     expect(handForHandNoticePops({ on: 'yes' } as any, true)).toBe(true);
+  });
+
+  // Review fix S1 (2026-12-08) — the burst decides the seats: it ALWAYS pops, whatever "over" was
+  // already shown (a burst the director's reopen undid; a watchdog / switch_off end the operator
+  // re-armed). On 49370c4 the second burst was silent (told.off already true).
+  it('OFF because the bubble BURST (the seats are decided): always pops, even after an earlier "over"', () => {
+    expect(handForHandNoticePops(undefined, false, 'bubble_burst')).toBe(true);
+    expect(handForHandNoticePops({ on: true, off: false }, false, 'bubble_burst')).toBe(true);
+    expect(handForHandNoticePops({ on: true, off: true }, false, 'bubble_burst')).toBe(true);
+    expect(handForHandNoticePops({ on: false, off: true }, false, 'bubble_burst')).toBe(true);
   });
 
   it('a 1:00-2:00 PM run: ON pops, then off/on/off/on flips are quiet, then the burst pops once (2 pop-ups in all)', () => {
@@ -175,8 +185,21 @@ describe('HP6 — handForHandNoticePops: the first ON pops, flips never pop, the
     step(false, 'not_bubble'); step(true);
     step(false, 'not_bubble'); step(true);
     step(false, 'bubble_burst');
-    step(true); step(false, 'bubble_burst');                            // re-engaged after the director reopened: quiet
     expect(pops).toEqual(['on', 'off:bubble_burst']);
+    // Review fix S1 — the director reopened late entry past the burst, it closed again and the
+    // field came back to the bubble: the re-engage and its flips are quiet, the NEW burst (the
+    // seats decided again) pops. A watchdog "over" first never silences the burst either.
+    step(true); step(false, 'not_bubble'); step(true); step(false, 'bubble_burst');
+    expect(pops).toEqual(['on', 'off:bubble_burst', 'off:bubble_burst']);
+    const told2 = { on: false, off: false };
+    const pops2: string[] = [];
+    for (const [on, reason] of [[true], [false, 'watchdog'], [true], [false, 'watchdog'], [false, 'bubble_burst']] as Array<[boolean, string?]>) {
+      if (handForHandNoticePops(told2, on, reason)) {
+        pops2.push(on ? 'on' : `off:${reason}`);
+        if (on) told2.on = true; else told2.off = true;
+      }
+    }
+    expect(pops2).toEqual(['on', 'off:watchdog', 'off:bubble_burst']);
   });
 });
 

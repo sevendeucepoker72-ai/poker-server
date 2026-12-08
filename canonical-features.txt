@@ -2879,3 +2879,6 @@ noticesTold
 lateRegExtended
 Late entry and re-entry are extended until
 Late entry and re-entry now close at
+# Review fix S1 (2026-12-08): EVERY bubble burst pops "Hand-for-hand is over" (an earlier "over" - a
+# burst a director reopen undid, a watchdog / switch_off end re-armed - never silences the burst that
+# decides the seats); the first other real end still pops once. Same tokens (no new text).

@@ -6762,4 +6762,59 @@ hx.short = tournamentShortTableHolds;
     expect(x.hx.noticesTold.has(x.w.tid)).toBe(false);
     expect(x.hx.stats).toMatchObject({ errors: 0 });
   });
+
+  // Review fix S1 (2026-12-08) — the bubble burst that decides the seats ALWAYS pops. On 49370c4 an
+  // earlier real end that had already shown "over" (here the operator's {on:0}; in the field a burst
+  // a director reopen undid, or a watchdog release) made the later REAL burst silent: the seats were
+  // decided and the banner just vanished.
+  it('H26 — an earlier "over" (the switch turned OFF while engaged: pops once) never silences the REAL burst: {on:1} re-engages QUIETLY (banner back), the bust 11 → 10 (bubble_burst) pops "Hand-for-hand is over" again', async () => {
+    const x = hfh();
+    const hfhNotices = () => announcements(x).filter(([, kind]) => kind === 'hand_for_hand');
+    await toRound1(x);
+    expect(hfhNotices()).toEqual([['table:TA', 'hand_for_hand', true], ['table:TB', 'hand_for_hand', true]]);
+    // Round 1 settles with no bust (11 alive): round 2 is kicked; the operator turns it OFF first.
+    await endHand(x, 'TA');
+    x.w.m.autoStartNextHand('TA');
+    await endHand(x, 'TB');
+    x.w.m.autoStartNextHand('TB');
+    await flush();
+    expect(x.post({ on: 0 }, 'tok').body).toMatchObject({ success: true, previous: true, on: false, released: 1 });
+    expect(x.lines('qualifier_hand_for_hand_ended')).toEqual([expect.objectContaining({ reason: 'switch_off', alive: 11 })]);
+    expect(hfhNotices()).toEqual([
+      ['table:TA', 'hand_for_hand', true], ['table:TB', 'hand_for_hand', true],
+      ['table:TA', 'hand_for_hand', false], ['table:TB', 'hand_for_hand', false],
+    ]);
+    expect(x.hx.noticesTold.get(x.w.tid)).toEqual({ on: true, off: true });
+    runScheduled(x);
+    expect([x.t('TA').handNumber, x.t('TB').handNumber]).toEqual([2, 2]);
+    // Back ON: the next boundary re-engages (still 11 alive, late entry closed by the clock) — QUIET.
+    expect(x.post({ on: 1 }, 'tok').body).toMatchObject({ success: true, previous: false, on: true });
+    await endHand(x, 'TA');
+    x.w.m.autoStartNextHand('TA');
+    expect(x.hx.states.has(x.w.tid)).toBe(true);
+    expect(x.lines('qualifier_hand_for_hand_engaged')).toHaveLength(2);
+    expect(hfhNotices()).toHaveLength(4);                                    // no second "Hand-for-hand: 11 players left"
+    expect(x.hx.clock(x.w.tid)).toMatchObject({ handForHand: true, handForHandText: QS.QUALIFIER_HAND_FOR_HAND_TEXT });
+    await endHand(x, 'TB');
+    x.w.m.autoStartNextHand('TB');
+    await flush();
+    expect(runScheduled(x).sort()).toEqual(['TA', 'TB']);                    // the round: both together
+    // The round's bust takes the field 11 → 10: the bubble bursts — the seats are decided — and it POPS.
+    await endHand(x, 'TA', ['a1']);
+    x.w.m.autoStartNextHand('TA');
+    await endHand(x, 'TB');
+    x.w.m.autoStartNextHand('TB');
+    await flush();
+    expect(x.lines('qualifier_hand_for_hand_ended').map((l) => l.reason)).toEqual(['switch_off', 'bubble_burst']);
+    expect(x.w.tm.getAliveCount(x.w.tid)).toBe(10);
+    expect(hfhNotices()).toEqual([
+      ['table:TA', 'hand_for_hand', true], ['table:TB', 'hand_for_hand', true],
+      ['table:TA', 'hand_for_hand', false], ['table:TB', 'hand_for_hand', false],
+      ['table:TA', 'hand_for_hand', false], ['table:TB', 'hand_for_hand', false],
+    ]);
+    expect(x.roomEmits.filter((e) => e.ev === 'serverAnnouncement' && e.d.kind === 'hand_for_hand').pop()!.d.message).toBe(QS.QUALIFIER_HAND_FOR_HAND_OFF_TEXT);
+    expect(x.hx.clock(x.w.tid)).toEqual({});
+    expect(x.hx.health()).toMatchObject({ noticesQuiet: { on: 1, off: 0 } });
+    expect(x.hx.stats).toMatchObject({ errors: 0 });
+  });
 });

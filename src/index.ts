@@ -32915,10 +32915,11 @@ function serviceShortTournamentTables(): void {
  * handForHand / handForHandText: the table banner; the /broadcast program reads
  * the engaged state itself), but the rooms' POP-UP ('serverAnnouncement' kind
  * 'hand_for_hand') goes out only per handForHandNoticePops: the first ON per
- * tournament, and the first real END (bubble_burst — the seats are decided —
- * one_table, switch_off, watchdog, error); a flip end (not_bubble: a late entry
- * back above the bubble; late_reg_open: the director held late entry open) and
- * every later engage are quiet (health noticesQuiet). Per tournament
+ * tournament, EVERY bubble_burst (the seats are decided — review fix S1: an
+ * earlier "over" never silences it), and the first other real END (one_table,
+ * switch_off, watchdog, error); a flip end (not_bubble: a late entry back above
+ * the bubble; late_reg_open: the director held late entry open) and every later
+ * engage are quiet (health noticesQuiet). Per tournament
  * (handForHandNoticesTold), dropped by the sweep with the tournament.
  *
  * Declared HERE (the rebalance helpers block) so every harness that slices this
@@ -33111,7 +33112,8 @@ function handForHandEndReason(tournamentId: string): HandForHandEndReason | null
 /**
  * Every table room of the event: the existing admin-broadcast toast ('serverAnnouncement') — 2026-12-08
  * (owner's pick) ONLY when handForHandNoticePops says this change pops up: the first ON per tournament,
- * and the first real end (never a flip: `reason` 'not_bubble' / 'late_reg_open') — then, on EVERY
+ * every bubble burst (review fix S1), and the first other real end (never a flip: `reason` 'not_bubble' /
+ * 'late_reg_open') — then, on EVERY
  * change, its state (the clock fields: the table's hand-for-hand banner flips every time).
  */
 function tellHandForHandRooms(tournamentId: string, message: string, on: boolean, reason: HandForHandEndReason | null = null): void {
