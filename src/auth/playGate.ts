@@ -40,6 +40,28 @@
  *   code 'player_suspended' → PLAYER_SUSPENDED_MESSAGE
  *   code 'login_required'   → LOGIN_REQUIRED_MESSAGE   (no master id on the session)
  *   code 'guest_disabled'   → LOGIN_REQUIRED_MESSAGE   (guest `register` refused)
+ *
+ * 2026-12-11 — PLAYER DISCIPLINE STEP 5 (scopes; P5-SPEC.md item 10). The
+ * master's answer gains OPTIONAL fields; every one is copied only when it has
+ * the expected type (parsePlayStatusBody), so an old master — or a garbled
+ * field — leaves today's behaviour exactly:
+ *   message              the master's own sentence for `suspended` (a scoped /
+ *                        dated sentence; PLAYER_SUSPENDED_MESSAGE stays the
+ *                        fallback). `suspended` keeps its meaning: blocked from
+ *                        .online play (an all-games or .online-only row).
+ *   prizeEventsBlocked / prizeEventsMessage
+ *                        a bar-games suspension (owner Q8) also blocks the
+ *                        qualifiers and the free Online League (their prizes
+ *                        are bar championship seats); casual play stays open.
+ *   chatRestricted / chatMessage / chatRestrictedUntil
+ *                        club chat, table chat and coach whispers are refused
+ *                        (code 'chat_restricted'); play stays open.
+ *   detailsUrl           only 'https://americanpub.poker/standing'.
+ *   conductAcceptRequired / conductVersion
+ *                        read only under ONLINE_CONDUCT_ENFORCE=1 (qualifier and
+ *                        Online League ENTRY; code 'conduct_acceptance_required').
+ * The prize refusal keeps code 'player_suspended' (old clients show it as a
+ * refusal). Nothing here ever pushes anything to a player unprompted.
  */
 
 import { parseStatsColumn } from './loginIdentity';
@@ -56,6 +78,8 @@ export interface PlayRefusal {
   message: string;
   /** The master id that was found suspended (opaque id; safe to log). */
   masterId?: string;
+  /** P5 — the player's own standing page, only when the master sent it (STANDING_DETAILS_URL). */
+  detailsUrl?: string;
 }
 
 export interface PlayStatus {
@@ -64,6 +88,92 @@ export interface PlayStatus {
   failedOpen: boolean;
   /** Why it failed open (no_internal_token | timeout | http_404 | bad_shape | …). */
   reason?: string;
+  // ── P5 (2026-12-11), every field OPTIONAL: an old master sends none of them. ──
+  /** The master's sentence for `suspended` (scoped / dated). Fallback: PLAYER_SUSPENDED_MESSAGE. */
+  message?: string;
+  /** ISO end of the deciding row (P1 field; informational here). */
+  endsAt?: string;
+  /** A bar-games / all-games / .online row blocks the prize events (qualifiers, the Online League). */
+  prizeEventsBlocked?: boolean;
+  prizeEventsMessage?: string;
+  /** A chat restriction is in force (club chat, table chat, coach whispers). */
+  chatRestricted?: boolean;
+  chatMessage?: string;
+  /** ISO end of the chat restriction; absent = no end, or a linked-phone match. */
+  chatRestrictedUntil?: string;
+  /** Only ever STANDING_DETAILS_URL. */
+  detailsUrl?: string;
+  /** The player has not accepted the published Code of Conduct. */
+  conductAcceptRequired?: boolean;
+  conductVersion?: number;
+}
+
+/** P5 — the only details link a refusal may carry (the player's own standing page). */
+export const STANDING_DETAILS_URL = 'https://americanpub.poker/standing';
+/** P5 — every string copied from the master's answer is trimmed and capped at this length. */
+export const STATUS_TEXT_MAX = 300;
+/** P5 — the chat refusal's sentence when the master sent none (owner wording, P5-SPEC.md item 10). */
+export const CHAT_RESTRICTED_FALLBACK_MESSAGE = 'Your chat is turned off. You can still play.';
+/** P5 — the Code of Conduct entry refusal (ONLINE_CONDUCT_ENFORCE=1 only). */
+export const CONDUCT_ACCEPT_REQUIRED_MESSAGE = 'Please read and accept the American Pub Poker Code of Conduct first: americanpub.poker/conduct';
+/**
+ * P5 — how old a cached answer the chat gates may still act on. The chat never
+ * waits on the master: an answer past its normal TTL is used (and refreshed in
+ * the background) until it is this old; after that the message is allowed.
+ */
+export const CHAT_GATE_MAX_STATUS_AGE_MS = 10 * 60 * 1000;
+
+/** P5 — a chat line refused for a chat restriction (`error` frame, code 'chat_restricted'). */
+export interface ChatRefusal {
+  code: 'chat_restricted';
+  message: string;
+  detailsUrl?: string;
+}
+
+/** P5 — a qualifier / Online League entry refused for the Code of Conduct (ONLINE_CONDUCT_ENFORCE=1). */
+export interface ConductRefusal {
+  code: 'conduct_acceptance_required';
+  message: string;
+  conductVersion: number | null;
+}
+
+/** A master string field: trimmed, capped at STATUS_TEXT_MAX, or undefined (wrong type / empty). */
+function statusText(v: unknown): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  const t = v.trim();
+  return t ? t.slice(0, STATUS_TEXT_MAX) : undefined;
+}
+
+/**
+ * P5 — parse the master's play-status 200 body. null = not an answer we
+ * understand (a non-boolean `suspended`: the caller fails open `bad_shape`,
+ * exactly as before). Every OPTIONAL field is copied only when it has the
+ * expected type, otherwise dropped — an optional field never fails the answer.
+ */
+export function parsePlayStatusBody(body: unknown): PlayStatus | null {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const b = body as Record<string, unknown>;
+  if (typeof b.suspended !== 'boolean') return null;
+  const status: PlayStatus = { suspended: b.suspended, failedOpen: false };
+  const message = statusText(b.message);
+  // The fixed sentence itself is not stored: it IS the fallback, so every old
+  // master answer ({suspended, message: <that sentence> | null}) parses to
+  // exactly the PlayStatus it always did, and every refusal reads the same.
+  if (message !== undefined && message !== PLAYER_SUSPENDED_MESSAGE) status.message = message;
+  const endsAt = statusText(b.endsAt);
+  if (endsAt !== undefined) status.endsAt = endsAt;
+  if (typeof b.prizeEventsBlocked === 'boolean') status.prizeEventsBlocked = b.prizeEventsBlocked;
+  const prizeEventsMessage = statusText(b.prizeEventsMessage);
+  if (prizeEventsMessage !== undefined) status.prizeEventsMessage = prizeEventsMessage;
+  if (typeof b.chatRestricted === 'boolean') status.chatRestricted = b.chatRestricted;
+  const chatMessage = statusText(b.chatMessage);
+  if (chatMessage !== undefined) status.chatMessage = chatMessage;
+  const chatRestrictedUntil = statusText(b.chatRestrictedUntil);
+  if (chatRestrictedUntil !== undefined) status.chatRestrictedUntil = chatRestrictedUntil;
+  if (b.detailsUrl === STANDING_DETAILS_URL) status.detailsUrl = STANDING_DETAILS_URL;
+  if (typeof b.conductAcceptRequired === 'boolean') status.conductAcceptRequired = b.conductAcceptRequired;
+  if (typeof b.conductVersion === 'number' && Number.isInteger(b.conductVersion)) status.conductVersion = b.conductVersion;
+  return status;
 }
 
 /** Counters surfaced on /api/health (`playGate`). No ids, no PII. */
@@ -194,9 +304,12 @@ export function createPlayStatusClient(opts: PlayStatusClientOptions): PlayStatu
       let body: any;
       try { body = await res.json(); } catch { return failOpen(masterId, 'bad_json'); }
       if (!body || typeof body.suspended !== 'boolean') return failOpen(masterId, 'bad_shape');
-      if (body.suspended) c.suspendedAnswers++;
+      // P5 — the optional scoped fields ride along (each type-checked; never fails the answer).
+      const status = parsePlayStatusBody(body);
+      if (!status) return failOpen(masterId, 'bad_shape');
+      if (status.suspended) c.suspendedAnswers++;
       transportFailures = [];
-      return { suspended: body.suspended, failedOpen: false };
+      return status;
     } catch (e: any) {
       noteTransportFailure();
       return failOpen(masterId, e?.name === 'AbortError' ? 'timeout' : 'network_error');
@@ -326,8 +439,82 @@ export async function evaluatePlayable(
   }
   const statuses = await Promise.all(ids.map((id) => getPlayStatus(id)));
   const idx = statuses.findIndex((s) => s.suspended);
-  if (idx >= 0) return { code: 'player_suspended', message: PLAYER_SUSPENDED_MESSAGE, masterId: ids[idx] };
+  if (idx >= 0) {
+    // P5 — the master's own (scoped / dated) sentence; the constant is the fallback.
+    const refusal: PlayRefusal = { code: 'player_suspended', message: statuses[idx].message || PLAYER_SUSPENDED_MESSAGE, masterId: ids[idx] };
+    if (statuses[idx].detailsUrl) refusal.detailsUrl = statuses[idx].detailsUrl;
+    return refusal;
+  }
   return null;
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// 2026-12-11 — PLAYER DISCIPLINE STEP 5 (scopes): the refusals that read the
+// master's optional play-status fields. Pure; index.ts decides where they run.
+// ────────────────────────────────────────────────────────────────────────
+
+/**
+ * The prize events (the qualifiers and the free Online League: their prizes
+ * are live bar championship chairs) are closed to a player the master blocks
+ * from play (`suspended`) or from prize events (`prizeEventsBlocked`: a
+ * bar-games suspension, owner Q8). A fail-open answer has neither: allowed.
+ */
+export function prizeEventsBlockedBy(status: PlayStatus | null | undefined): boolean {
+  return !!status && (status.suspended === true || status.prizeEventsBlocked === true);
+}
+
+/**
+ * The refusal for a qualifier / Online League ENTRY, or null. Code stays
+ * 'player_suspended' (old .online clients render it as a refusal); the
+ * sentence is the master's: prizeEventsMessage, else message, else the constant.
+ */
+export function prizeEventRefusal(status: PlayStatus | null | undefined): PlayRefusal | null {
+  if (!status || !prizeEventsBlockedBy(status)) return null;
+  const refusal: PlayRefusal = {
+    code: 'player_suspended',
+    message: status.prizeEventsMessage || status.message || PLAYER_SUSPENDED_MESSAGE,
+  };
+  if (status.detailsUrl) refusal.detailsUrl = status.detailsUrl;
+  return refusal;
+}
+
+/**
+ * The chat refusal from a CACHED answer (PlayStatusClient.peek), or null. A
+ * restriction refuses while `chatRestrictedUntil` is absent (no end, or a
+ * linked-phone match) or still in the future; at / past its end (or an end we
+ * cannot read) the chat is allowed at once, before any refresh. No answer, a
+ * fail-open answer or no restriction: allowed.
+ */
+export function chatRefusal(peek: PlayStatusPeek | null | undefined, nowMs: number = Date.now()): ChatRefusal | null {
+  const status = peek?.status;
+  if (!status || status.failedOpen || status.chatRestricted !== true) return null;
+  if (status.chatRestrictedUntil !== undefined) {
+    const until = Date.parse(status.chatRestrictedUntil);
+    if (!(until > nowMs)) return null;
+  }
+  const refusal: ChatRefusal = { code: 'chat_restricted', message: status.chatMessage || CHAT_RESTRICTED_FALLBACK_MESSAGE };
+  if (status.detailsUrl) refusal.detailsUrl = status.detailsUrl;
+  return refusal;
+}
+
+/**
+ * The Code of Conduct refusal for a qualifier / Online League ENTRY, or null.
+ * Only when `enforce` (ONLINE_CONDUCT_ENFORCE=1, read by the caller), the
+ * master answered (not a fail-open answer) and says conductAcceptRequired.
+ */
+export function conductRefusal(status: PlayStatus | null | undefined, enforce: boolean): ConductRefusal | null {
+  if (!enforce || !status || status.failedOpen || status.conductAcceptRequired !== true) return null;
+  return {
+    code: 'conduct_acceptance_required',
+    message: CONDUCT_ACCEPT_REQUIRED_MESSAGE,
+    conductVersion: typeof status.conductVersion === 'number' ? status.conductVersion : null,
+  };
+}
+
+/** The `message` of a master error body (e.g. the consume route's 423): trimmed, capped, or undefined. */
+export function refusalMessageFromBody(body: unknown): string | undefined {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return undefined;
+  return statusText((body as Record<string, unknown>).message);
 }
 
 // ────────────────────────────────────────────────────────────────────────
@@ -571,17 +758,21 @@ export function guestRegisterRefusal(): { success: false; error: string; code: '
  * Split qualifier registrants into keep / suspended, for the pre-start screen
  * that removes anyone suspended AFTER they registered. Registrants without a
  * master id are kept (qualifier registration already required one).
+ * P5 — `isBlocked` (default: `suspended`, so existing callers are unchanged)
+ * lets the qualifier / Online League screen also remove a bar-games row
+ * (prizeEventsBlockedBy).
  */
 export async function partitionSuspendedRegistrants<T extends { masterPlayerId?: string }>(
   players: T[],
   getPlayStatus: (masterId: string) => Promise<PlayStatus>,
+  isBlocked: (s: PlayStatus) => boolean = (s) => s.suspended,
 ): Promise<{ keep: T[]; suspended: T[] }> {
   const statuses = await Promise.all(players.map((p) =>
     p.masterPlayerId ? getPlayStatus(p.masterPlayerId) : Promise.resolve<PlayStatus>({ suspended: false, failedOpen: false }),
   ));
   const keep: T[] = [];
   const suspended: T[] = [];
-  players.forEach((p, i) => (statuses[i].suspended ? suspended : keep).push(p));
+  players.forEach((p, i) => (isBlocked(statuses[i]) ? suspended : keep).push(p));
   return { keep, suspended };
 }
 
@@ -591,16 +782,18 @@ export async function partitionSuspendedRegistrants<T extends { masterPlayerId?:
  * registered would still be seated at start. Resolve every registrant's
  * master id (`masterIdOf` never needs to succeed: an error or null keeps the
  * player, like qualifiers) and return who is suspended now. Fail-open: an
- * unreachable master removes no one.
+ * unreachable master removes no one. P5 — optional `isBlocked`, passed to
+ * partitionSuspendedRegistrants (default `suspended`: casual tournaments).
  */
 export async function findSuspendedRegistrants<T>(
   players: T[],
   masterIdOf: (player: T) => Promise<string | null>,
   getPlayStatus: (masterId: string) => Promise<PlayStatus>,
+  isBlocked: (s: PlayStatus) => boolean = (s) => s.suspended,
 ): Promise<{ keep: T[]; suspended: Array<{ player: T; masterId: string }> }> {
   const ids = await Promise.all(players.map((p) => masterIdOf(p).catch(() => null)));
   const wrapped = players.map((player, i) => ({ player, masterPlayerId: ids[i] ? String(ids[i]).trim() || undefined : undefined }));
-  const { keep, suspended } = await partitionSuspendedRegistrants(wrapped, getPlayStatus);
+  const { keep, suspended } = await partitionSuspendedRegistrants(wrapped, getPlayStatus, isBlocked);
   return {
     keep: keep.map((w) => w.player),
     suspended: suspended.map((w) => ({ player: w.player, masterId: w.masterPlayerId as string })),

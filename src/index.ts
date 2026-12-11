@@ -121,7 +121,9 @@ import {
   resolveGuestPlayEnabled, guestRegisterRefusal, partitionSuspendedRegistrants,
   createLoginTracker, seatRestoreAction, PLAYER_SUSPENDED_MESSAGE, DEFAULT_LOGIN_WAIT_MS,
   findSuspendedRegistrants, removeSuspendedRegistrants, cancelIfTooFewEligibleAfterScreen, planHandStartGate, HAND_GATE_MAX_STATUS_AGE_MS,
-  type PlayRefusal, type AssertPlayableOptions, type HandGateSeat,
+  // 2026-12-11 (discipline step 5, scopes) — the prize-event / Code / chat gates.
+  prizeEventRefusal, chatRefusal, conductRefusal, refusalMessageFromBody, CHAT_GATE_MAX_STATUS_AGE_MS,
+  type PlayRefusal, type AssertPlayableOptions, type HandGateSeat, type ChatRefusal,
 } from './auth/playGate';
 import {
   RESUME_KEY_SCOPE, RESUME_INVALID_MESSAGE, issueResumeToken, verifyResumeToken, checkResumeRow,
@@ -2082,6 +2084,14 @@ const playStatusClient = createPlayStatusClient({
   token: () => process.env.INTERNAL_NOTIFY_TOKEN || '',
 });
 const playGateRefusals = { player_suspended: 0, login_required: 0, guest_disabled: 0 };
+// 2026-12-11 (discipline step 5) — refusals by the scoped gates (counts only, no ids;
+// /api/health playGate.playGatePrizeRefusals / playGateConductRefusals / chatRefusals / chatRefusalsByEvent).
+const playGateScopeRefusals = {
+  prize: 0,
+  conduct: 0,
+  chat: 0,
+  chatByEvent: { sendClubMessage: 0, chatMessage: 0, coachWhisper: 0 } as Record<string, number>,
+};
 
 // 2026-10-07 review fix — logins in flight per socket (auth/playGate.ts
 // LoginTracker). A play tap that lands while this socket's oauthLogin /
@@ -2469,7 +2479,102 @@ async function assertPlayable(
 
 /** Refuse on the generic `error` channel (lobby joins, quick modes, tournaments, clubs, rebuy). */
 function emitPlayRefusal(socket: Socket, refusal: PlayRefusal): void {
-  socket.emit('error', { message: refusal.message, code: refusal.code });
+  // 2026-12-11 (discipline step 5) — + the master's details link when it sent one.
+  socket.emit('error', { message: refusal.message, code: refusal.code, ...(refusal.detailsUrl ? { detailsUrl: refusal.detailsUrl } : {}) });
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// 2026-12-11 — PLAYER DISCIPLINE STEP 5 (scopes; P5-SPEC.md item 10). Two
+// gates read the master's OPTIONAL play-status fields (auth/playGate.ts); an
+// old master sends none, so both stay silent until the master is upgraded.
+//  - prizeEventGateFor: qualifier / Online League ENTRY (registerQualifierTournament,
+//    first entry AND re-entry; the free Online League never calls the consume
+//    route, so this is its only gate). A bar-games suspension (owner Q8) is
+//    refused here with the master's prize sentence; casual play stays open.
+//    Then, ONLY when ONLINE_CONDUCT_ENFORCE is exactly '1', a player who has
+//    not accepted the Code of Conduct (code 'conduct_acceptance_required').
+//  - chatGateFor: club chat, table chat, coach whispers. Synchronous: the chat
+//    never waits on the master (cached answer only; a missing / expired one
+//    is refreshed in the background).
+// Both fail open (no master id, a fail-open answer, any error: allowed).
+// ────────────────────────────────────────────────────────────────────────
+
+/** A qualifier / Online League entry refusal: the frame's code + sentence, and its extra fields. */
+interface PrizeEntryRefusal {
+  code: 'player_suspended' | 'conduct_acceptance_required';
+  message: string;
+  /** Spread into the qualifierRegistrationResult frame: detailsUrl and / or conductVersion. */
+  frameExtras: Record<string, unknown>;
+}
+
+/** An 8-character id prefix for log lines (never the whole id). */
+function idPrefix8(id: unknown): string | null {
+  const s = id == null ? '' : String(id).trim();
+  return s ? s.slice(0, 8) : null;
+}
+
+/**
+ * Runs right after the play gate of registerQualifierTournament (which has just
+ * filled the play-status cache for this master id). null = may enter.
+ */
+async function prizeEventGateFor(socket: Socket, where: string): Promise<PrizeEntryRefusal | null> {
+  try {
+    const id = await resolveMasterId(socket);
+    if (!id) return null; // the play gate already refused a socket with no account
+    const status = await playStatusClient.getPlayStatus(id);
+    const prize = prizeEventRefusal(status);
+    if (prize) {
+      playGateScopeRefusals.prize++;
+      console.warn(`[play-gate] ${JSON.stringify({ event: 'prize_event_refused', where, code: prize.code, masterId: idPrefix8(id) })}`);
+      return { code: 'player_suspended', message: prize.message, frameExtras: prize.detailsUrl ? { detailsUrl: prize.detailsUrl } : {} };
+    }
+    if (process.env.ONLINE_CONDUCT_ENFORCE === '1') {
+      const conduct = conductRefusal(status, true);
+      if (conduct) {
+        playGateScopeRefusals.conduct++;
+        console.warn(`[play-gate] ${JSON.stringify({ event: 'conduct_entry_refused', where, conductVersion: conduct.conductVersion, masterId: idPrefix8(id) })}`);
+        return { code: conduct.code, message: conduct.message, frameExtras: { conductVersion: conduct.conductVersion } };
+      }
+    }
+    return null;
+  } catch (e: any) {
+    // Not reachable in practice (every helper swallows its own failures): fail open.
+    try {
+      console.error(`[play-gate] ${JSON.stringify({ event: 'prize_gate_exception', where, error: String(e?.message || e).slice(0, 120) })}`);
+    } catch { /* never affect play */ }
+    return null;
+  }
+}
+
+/**
+ * The chat refusal for this socket's account, or null (allowed). The session's
+ * master id only (attested, else the local row's stats id already on the
+ * session — no DB read); none = allowed. Never awaits.
+ */
+function chatGateFor(socket: Socket): ChatRefusal | null {
+  try {
+    const auth = authSessions.get(socket.id);
+    const id = auth ? String(auth.masterUserId || auth.statsMasterUserId || '').trim() : '';
+    if (!id) return null;
+    const cached = playStatusClient.peek(id, CHAT_GATE_MAX_STATUS_AGE_MS);
+    if (!cached || cached.expired) void playStatusClient.getPlayStatus(id); // background refresh; never rejects
+    return chatRefusal(cached);
+  } catch {
+    return null; // fail open: a broken check never stops a chat line
+  }
+}
+
+/** Answer a refused chat line: `error {code:'chat_restricted', message, detailsUrl?, event}` (+ counters, log). */
+function emitChatRefusal(socket: Socket, refusal: ChatRefusal, event: 'sendClubMessage' | 'chatMessage' | 'coachWhisper'): void {
+  playGateScopeRefusals.chat++;
+  playGateScopeRefusals.chatByEvent[event] = (playGateScopeRefusals.chatByEvent[event] || 0) + 1;
+  try {
+    const auth = authSessions.get(socket.id);
+    console.warn(`[play-gate] ${JSON.stringify({
+      event: 'chat_refused', where: event, masterId: idPrefix8(auth?.masterUserId || auth?.statsMasterUserId),
+    })}`);
+  } catch { /* logging must never affect the answer */ }
+  socket.emit('error', { code: refusal.code, message: refusal.message, ...(refusal.detailsUrl ? { detailsUrl: refusal.detailsUrl } : {}), event });
 }
 
 // ────────────────────────────────────────────────────────────────────────
@@ -3403,6 +3508,15 @@ app.get('/api/health', async (_req, res) => {
         guestPlayEnabled: GUEST_PLAY_ENABLED,
         internalTokenConfigured: !!(process.env.INTERNAL_NOTIFY_TOKEN || '').trim(),
         refusals: { ...playGateRefusals },
+        // 2026-12-11 (discipline step 5) — the scoped gates: qualifier / Online League
+        // entries refused for a prize-event block (a bar-games row, owner Q8) or the
+        // Code of Conduct (only while onlineConductEnforce), and chat lines refused for
+        // a chat restriction (club chat, table chat, coach whispers).
+        playGatePrizeRefusals: playGateScopeRefusals.prize,
+        playGateConductRefusals: playGateScopeRefusals.conduct,
+        chatRefusals: playGateScopeRefusals.chat,
+        chatRefusalsByEvent: { ...playGateScopeRefusals.chatByEvent },
+        onlineConductEnforce: process.env.ONLINE_CONDUCT_ENFORCE === '1',
         // Play taps that raced a login on the same socket and waited for it
         // (reconnect race). `timeout` climbing = logins slower than the 6s bound.
         loginWaits: { ...playGateLoginWaits },
@@ -4063,7 +4177,7 @@ async function consumeQualifierCreditOnMaster(
   tier: string,
   qualifierSlug: string,
   label: 'entry' | 're-entry'
-): Promise<{ consumed: boolean; creditId?: string; error?: string }> {
+): Promise<{ consumed: boolean; creditId?: string; error?: string; message?: string }> {
   const base = process.env.MASTER_API_URL || 'https://poker-prod-api-azeg4kcklq-uc.a.run.app/poker-api';
   const tok = process.env.INTERNAL_NOTIFY_TOKEN || '';
   const ac = new AbortController();
@@ -4075,7 +4189,13 @@ async function consumeQualifierCreditOnMaster(
       body: JSON.stringify({ playerId: masterId, tier, qualifierId: qualifierSlug, label }),
       signal: ac.signal,
     });
-    if (!res.ok) return { consumed: false, error: `http_${res.status}` };
+    if (!res.ok) {
+      // 2026-12-11 (discipline step 5) — read the error body ONCE: the master's 423
+      // carries its own (scoped) sentence, which the two 423 answers show.
+      let errBody: unknown = null;
+      try { errBody = await res.json(); } catch { errBody = null; }
+      return { consumed: false, error: `http_${res.status}`, message: refusalMessageFromBody(errBody) };
+    }
     const data: any = await res.json().catch(() => ({}));
     const consumed = !!data.consumed;
     if (consumed) {
@@ -7407,7 +7527,11 @@ function qualifierScreenLeadMs(): number {
 const qualifierScreensInFlight = new Set<string>();
 async function screenQualifierRegistrants(qualId: string, qt: QualifierTournamentReg): Promise<void> {
   const screenStartedAt = Date.now();
-  const { suspended } = await partitionSuspendedRegistrants(qt.players.slice(), (id) => playStatusClient.getPlayStatus(id));
+  // 2026-12-11 (discipline step 5, owner Q8) — a bar-games row (prizeEventsBlocked) is
+  // removed too, silently, with the same refund (qualifiers AND the Online League).
+  const { suspended } = await partitionSuspendedRegistrants(
+    qt.players.slice(), (id) => playStatusClient.getPlayStatus(id), (s) => s.suspended || s.prizeEventsBlocked === true,
+  );
   // S4 — a screen COMPLETED: everyone registered before it began was screened
   // (the early rooms wait for one — openQualifierTablesEarly).
   qt.lastScreenAt = Math.max(qt.lastScreenAt || 0, screenStartedAt);
@@ -16744,7 +16868,17 @@ io.on('connection', (socket: Socket) => {
     // but with the wrong words; this answers with the owner's sentence.
     const qGate = await assertPlayable(socket, 'registerQualifierTournament');
     if (qGate) {
-      socket.emit('qualifierRegistrationResult', { success: false, error: qGate.message, code: qGate.code, qualifierId: data?.qualifierId });
+      socket.emit('qualifierRegistrationResult', { success: false, error: qGate.message, code: qGate.code, qualifierId: data?.qualifierId, ...(qGate.detailsUrl ? { detailsUrl: qGate.detailsUrl } : {}) });
+      return;
+    }
+    // 2026-12-11 (discipline step 5) — the PRIZE-EVENT gate, right after the play gate and
+    // before anything else: a bar-games suspension (owner Q8) may not enter a qualifier or
+    // the free Online League (their prizes are bar championship chairs); casual play stays
+    // open. Then, only under ONLINE_CONDUCT_ENFORCE=1, the Code of Conduct. Covers the first
+    // entry, the re-entry branch below and the Online League (which never consumes a credit).
+    const qPrizeGate = await prizeEventGateFor(socket, 'registerQualifierTournament');
+    if (qPrizeGate) {
+      socket.emit('qualifierRegistrationResult', { success: false, error: qPrizeGate.message, code: qPrizeGate.code, qualifierId: data?.qualifierId, ...qPrizeGate.frameExtras });
       return;
     }
     const auth = authSessions.get(socket.id);
@@ -17038,8 +17172,9 @@ io.on('connection', (socket: Socket) => {
             if (consumeRes.error === 'http_423') {
               // The master refused because the player is suspended ("86'd").
               // Our 60s play-status cache can lag a fresh suspension; the
-              // master consume is the fail-closed backstop. Say why (C5).
-              socket.emit('qualifierRegistrationResult', { success: false, error: PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended' });
+              // master consume is the fail-closed backstop. Say why (C5) — in the
+              // master's own (scoped) words when it sent them (discipline step 5).
+              socket.emit('qualifierRegistrationResult', { success: false, error: consumeRes.message || PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended' });
               return;
             }
             if (consumeRes.error) console.error('[QualifierReEntry] credit consume failed:', consumeRes.error);
@@ -17315,7 +17450,7 @@ io.on('connection', (socket: Socket) => {
       if (!consumeRes.consumed) {
         if (consumeRes.error === 'http_423') {
           // Master refused: player suspended ("86'd") — see the re-entry branch.
-          socket.emit('qualifierRegistrationResult', { success: false, error: PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended', qualifierId: qualId });
+          socket.emit('qualifierRegistrationResult', { success: false, error: consumeRes.message || PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended', qualifierId: qualId });
           return;
         }
         if (consumeRes.error) console.error('[QualifierEntry] credit consume failed:', consumeRes.error);
@@ -19984,6 +20119,10 @@ Give feedback in this JSON format:
     const auth = authSessions.get(socket.id);
     if (!auth) { socket.emit('error', { message: 'Not authenticated' }); return; }
     if (!(await isClubMember(data.clubId, auth.userId))) { socket.emit('error', { message: 'Not a club member' }); return; }
+    // 2026-12-11 (discipline step 5) — a chat restriction refuses every message type
+    // (error {code:'chat_restricted', message, detailsUrl?, event}); never waits on the master.
+    const clubChatGate = chatGateFor(socket);
+    if (clubChatGate) { emitChatRefusal(socket, clubChatGate, 'sendClubMessage'); return; }
 
     // Rate limit: min 800ms between messages per socket (reuses lastChatTime map)
     const now = Date.now();
@@ -23640,6 +23779,10 @@ Give feedback in this JSON format:
   socket.on('chatMessage', async (data: { message: string; tableId?: string }) => {
     const session = seatSessionFor(data?.tableId);
     if (!session) return;
+    // 2026-12-11 (discipline step 5) — a chat restriction refuses table chat too (the HUD
+    // hides it; a raw socket can still send). Never waits on the master.
+    const tableChatGate = chatGateFor(socket);
+    if (tableChatGate) { emitChatRefusal(socket, tableChatGate, 'chatMessage'); return; }
     if (!data.message || data.message.length > 200) return;
 
     // Rate limit: 1 message per 1.5 seconds
@@ -26596,6 +26739,9 @@ Give feedback in this JSON format:
     // Must be authenticated to send whispers
     const auth = authSessions.get(socket.id);
     if (!auth) return;
+    // 2026-12-11 (discipline step 5) — a chat restriction refuses coach messages too.
+    const whisperChatGate = chatGateFor(socket);
+    if (whisperChatGate) { emitChatRefusal(socket, whisperChatGate, 'coachWhisper'); return; }
     if (!data?.targetSocketId || !data.message) return;
     // Prevent whisper to self
     if (data.targetSocketId === socket.id) return;
