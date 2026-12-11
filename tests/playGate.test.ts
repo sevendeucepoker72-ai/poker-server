@@ -955,7 +955,9 @@ describe('index.ts — every play-entry handler is gated before its first side e
     // Extra-table seats are detached for the main-seat leave, then put back.
     expect(su).toContain('if (multi) multiTableSessions.delete(owner.socketId);');
     expect(su).toContain('if (multi) multiTableSessions.set(owner.socketId, multi);');
-    expect(su).toContain("sock?.emit('error', { message: PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended', tableId });");
+    // 2026-12-11 (discipline step 5 review fix PS-B3-2): the master's sentence from
+    // the same cached answer, the constant as the fallback (playGateScopes.test.ts).
+    expect(su).toContain("message: standUpStatus?.message || PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended', tableId,");
     // Spectating stays allowed: after the main-seat leave he is put back in
     // the room as a SPECTATOR (same steps as the `spectate` handler), so his
     // client flips to spectator chrome instead of freezing on a seated view.

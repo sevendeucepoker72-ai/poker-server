@@ -2529,7 +2529,15 @@ async function prizeEventGateFor(socket: Socket, where: string): Promise<PrizeEn
       return { code: 'player_suspended', message: prize.message, frameExtras: prize.detailsUrl ? { detailsUrl: prize.detailsUrl } : {} };
     }
     if (process.env.ONLINE_CONDUCT_ENFORCE === '1') {
-      const conduct = conductRefusal(status, true);
+      let conduct = conductRefusal(status, true);
+      if (conduct) {
+        // 2026-12-11 review fix (PS-B3-1): the cached answer (60 s) can predate an
+        // accept made straight on the master (the .online Code sheet's "I agree").
+        // Drop it and ask the master once more; refuse only if still required. A
+        // fail-open re-read allows (conductRefusal ignores a fail-open answer).
+        playStatusClient.invalidate(id);
+        conduct = conductRefusal(await playStatusClient.getPlayStatus(id), true);
+      }
       if (conduct) {
         playGateScopeRefusals.conduct++;
         console.warn(`[play-gate] ${JSON.stringify({ event: 'conduct_entry_refused', where, conductVersion: conduct.conductVersion, masterId: idPrefix8(id) })}`);
@@ -2564,15 +2572,30 @@ function chatGateFor(socket: Socket): ChatRefusal | null {
   }
 }
 
+/**
+ * 2026-12-11 review fix (PS-B3-3) — the chat_refused log line at most once per
+ * socket per CHAT_REFUSAL_LOG_WINDOW_MS (the refusal runs before the chat rate
+ * limits, so a raw-socket loop would otherwise write one line per emit). The
+ * counters and the frame are never throttled. Keyed on the socket object, so a
+ * closed socket's entry goes with it (no cleanup needed).
+ */
+const CHAT_REFUSAL_LOG_WINDOW_MS = 5_000;
+const chatRefusalLoggedAt = new WeakMap<object, number>();
+
 /** Answer a refused chat line: `error {code:'chat_restricted', message, detailsUrl?, event}` (+ counters, log). */
 function emitChatRefusal(socket: Socket, refusal: ChatRefusal, event: 'sendClubMessage' | 'chatMessage' | 'coachWhisper'): void {
   playGateScopeRefusals.chat++;
   playGateScopeRefusals.chatByEvent[event] = (playGateScopeRefusals.chatByEvent[event] || 0) + 1;
   try {
-    const auth = authSessions.get(socket.id);
-    console.warn(`[play-gate] ${JSON.stringify({
-      event: 'chat_refused', where: event, masterId: idPrefix8(auth?.masterUserId || auth?.statsMasterUserId),
-    })}`);
+    const nowMs = Date.now();
+    const lastAt = chatRefusalLoggedAt.get(socket);
+    if (lastAt === undefined || nowMs < lastAt || nowMs - lastAt >= CHAT_REFUSAL_LOG_WINDOW_MS) {
+      chatRefusalLoggedAt.set(socket, nowMs);
+      const auth = authSessions.get(socket.id);
+      console.warn(`[play-gate] ${JSON.stringify({
+        event: 'chat_refused', where: event, masterId: idPrefix8(auth?.masterUserId || auth?.statsMasterUserId),
+      })}`);
+    }
   } catch { /* logging must never affect the answer */ }
   socket.emit('error', { code: refusal.code, message: refusal.message, ...(refusal.detailsUrl ? { detailsUrl: refusal.detailsUrl } : {}), event });
 }
@@ -14291,6 +14314,11 @@ function standUpSuspendedSeat(
   const auth = authSessions.get(owner.socketId);
   const sock = io.sockets.sockets.get(owner.socketId);
   const tournamentId = tournamentTables.get(tableId);
+  // 2026-12-11 review fix (PS-B3-2): the decision is unchanged (the cached
+  // answer's `suspended`, read by planHandStartGate); only the sentence comes
+  // from that same answer — the master's scoped / dated one, as at every join
+  // (evaluatePlayable), with the constant as the fallback (an old master).
+  const standUpStatus = playStatusClient.peek(masterId, HAND_GATE_MAX_STATUS_AGE_MS)?.status;
   if (disqualified) playGateHandStart.disqualified++;
 
   if (owner.kind === 'main') {
@@ -14341,8 +14369,12 @@ function standUpSuspendedSeat(
   }
   playGateHandStart.standUps++;
   playGateRefusals.player_suspended++;
-  // C5 frame. He tried to play this hand; the answer is the owner's sentence.
-  sock?.emit('error', { message: PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended', tableId });
+  // C5 frame. He tried to play this hand; the answer is the master's sentence
+  // (the owner's constant when it sent none) + the details link when it sent one.
+  sock?.emit('error', {
+    message: standUpStatus?.message || PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended', tableId,
+    ...(standUpStatus?.detailsUrl ? { detailsUrl: standUpStatus.detailsUrl } : {}),
+  });
   console.warn(`[play-gate] ${JSON.stringify({
     event: 'seat_stood_up_suspended', tableId, seatIndex, masterId, localUserId: auth?.userId ?? null,
     kind: owner.kind, tournamentId: tournamentId || null, disqualified,

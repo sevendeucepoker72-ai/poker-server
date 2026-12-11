@@ -27,6 +27,7 @@ import {
   CHAT_RESTRICTED_FALLBACK_MESSAGE,
   CONDUCT_ACCEPT_REQUIRED_MESSAGE,
   CHAT_GATE_MAX_STATUS_AGE_MS,
+  HAND_GATE_MAX_STATUS_AGE_MS,
   createPlayStatusClient,
   parsePlayStatusBody,
   evaluatePlayable,
@@ -354,6 +355,11 @@ describe('index.ts — every P5 site calls its gate (structure)', () => {
     before(f, 'await resolveMasterId(socket)', 'await playStatusClient.getPlayStatus(');
     before(f, 'prizeEventRefusal(status)', "process.env.ONLINE_CONDUCT_ENFORCE === '1'");
     before(f, "process.env.ONLINE_CONDUCT_ENFORCE === '1'", 'conductRefusal(status, true)');
+    // Review fix PS-B3-1: a conduct refusal re-reads the master once (cache dropped) before it refuses.
+    before(f, 'conductRefusal(status, true)', 'playStatusClient.invalidate(id);');
+    before(f, 'playStatusClient.invalidate(id);', 'conduct = conductRefusal(await playStatusClient.getPlayStatus(id), true);');
+    before(f, 'conduct = conductRefusal(await playStatusClient.getPlayStatus(id), true);', 'playGateScopeRefusals.conduct++;');
+    expect(f.split('playStatusClient.invalidate(').length - 1).toBe(1);
   });
 
   it('the start screen removes bar-games registrants (qualifiers and the Online League); casual tournaments keep `suspended` only', () => {
@@ -371,9 +377,16 @@ describe('index.ts — every P5 site calls its gate (structure)', () => {
     expect(reg).not.toContain("error: PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended'");
   });
 
-  it('the hand-start stand-up is unchanged (keys on `suspended`, the bare constant)', () => {
-    expect(SRC).toContain("sock?.emit('error', { message: PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended', tableId });");
+  it('the hand-start stand-up still keys on `suspended`; its sentence (review fix PS-B3-2) is the same cached answer\'s message, the constant as the fallback', () => {
     expect(SRC).toContain('const plan = planHandStartGate(seats, (id) => playStatusClient.peek(id, HAND_GATE_MAX_STATUS_AGE_MS));');
+    const su = fnSrc('function standUpSuspendedSeat(');
+    expect(su).toContain('const standUpStatus = playStatusClient.peek(masterId, HAND_GATE_MAX_STATUS_AGE_MS)?.status;');
+    expect(su).toContain("message: standUpStatus?.message || PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended', tableId,");
+    expect(su).toContain('...(standUpStatus?.detailsUrl ? { detailsUrl: standUpStatus.detailsUrl } : {}),');
+    expect(SRC).not.toContain("sock?.emit('error', { message: PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended', tableId });");
+    // The decision itself never reads the new fields.
+    expect(su).not.toContain('prizeEventsBlocked');
+    expect(su).not.toContain('chatRestricted');
   });
 
   it('emitPlayRefusal adds detailsUrl when present', () => {
@@ -414,6 +427,8 @@ describe('index.ts — every P5 site calls its gate (structure)', () => {
 
 // ═══════════════════════════════════════════════════ index.ts: behaviour ══
 const COUNTERS_SRC = slice('const playGateScopeRefusals = {', '};\n') + fnSrc('function idPrefix8(');
+// Review fix PS-B3-3: the per-socket log window emitChatRefusal reads.
+const CHAT_REFUSAL_LOG_SRC = slice('const CHAT_REFUSAL_LOG_WINDOW_MS = ', 'new WeakMap<object, number>();\n');
 
 describe('index.ts chat gates (the REAL handlers and helpers)', () => {
   const NOW0 = Date.parse('2026-12-11T20:00:00.000Z');
@@ -452,15 +467,17 @@ describe('index.ts chat gates (the REAL handlers and helpers)', () => {
     const clubWrites: Array<[number, number, string]> = [];
     const recorded: string[] = [];
     const lastChatTime = new Map<string, number>();
+    const warns: string[] = [];
     const code = [
-      COUNTERS_SRC, fnSrc('function chatGateFor('), fnSrc('function emitChatRefusal('), fnSrc('function relayPeerSharingRoom('),
+      COUNTERS_SRC, CHAT_REFUSAL_LOG_SRC, fnSrc('function chatGateFor('), fnSrc('function emitChatRefusal('), fnSrc('function relayPeerSharingRoom('),
       'function wire(socket) {', SEAT_SESSION_FOR_SRC,
       handlerSrc('sendClubMessage', '\n  });\n'), handlerSrc('chatMessage', '\n  });\n'), handlerSrc('coachWhisper', '\n  });\n'),
       '}',
     ].join('\n');
     const { exports: m, stubbed } = load(code, {
       playStatusClient, chatRefusal, CHAT_GATE_MAX_STATUS_AGE_MS, authSessions, playerSessions, multiTableSessions: new Map(),
-      console: quiet, lastChatTime, seatNameForSocket: () => 'Pub Name', publicNameForUser: async () => 'Coach Pub',
+      console: { log() {}, error() {}, warn: (l: string) => warns.push(String(l)) }, lastChatTime,
+      seatNameForSocket: () => 'Pub Name', publicNameForUser: async () => 'Coach Pub',
       isClubMember: async () => true, addActivity: async () => undefined,
       sendClubMessage: async (clubId: number, userId: number, _n: string, text: string) => {
         clubWrites.push([clubId, userId, text]);
@@ -484,7 +501,7 @@ describe('index.ts chat gates (the REAL handlers and helpers)', () => {
       return s;
     };
     return {
-      m, sock, answers, playStatusClient, lookups, roomEmits, clubWrites, recorded, lastChatTime, hold,
+      m, sock, answers, playStatusClient, lookups, roomEmits, clubWrites, recorded, lastChatTime, hold, warns,
       advance: (ms: number) => { clock += ms; },
     };
   }
@@ -608,13 +625,46 @@ describe('index.ts chat gates (the REAL handlers and helpers)', () => {
     await a.handlers.sendClubMessage({ clubId: 7, message: 'x' });
     expect(w.clubWrites).toEqual([[7, 1, 'x']]);
   });
+
+  it('review fix PS-B3-3: a refused-line flood logs at most once per socket per 5 s; every line still gets its frame and is counted', async () => {
+    const w = world();
+    w.answers.set(ID_A, RESTRICTED);
+    await w.playStatusClient.getPlayStatus(ID_A);
+    const a = w.sock('SA', { master: ID_A, rooms: ['table:T1'], seatAt: 'T1' });
+    const refusedLogs = () => w.warns.filter((l) => l.includes('"event":"chat_refused"'));
+    for (let i = 0; i < 20; i++) await a.handlers.chatMessage({ message: `spam ${i}`, tableId: 'T1' });
+    for (let i = 0; i < 5; i++) await a.handlers.coachWhisper({ targetSocketId: 'nobody', message: 'x' });
+    await a.handlers.sendClubMessage({ clubId: 7, message: 'x' });
+    expect(of(a, 'error')).toHaveLength(26);                           // every refused line is answered
+    expect(w.m.playGateScopeRefusals.chat).toBe(26);                   // and counted
+    expect(w.m.playGateScopeRefusals.chatByEvent).toEqual({ sendClubMessage: 1, chatMessage: 20, coachWhisper: 5 });
+    expect(refusedLogs()).toHaveLength(1);                             // one log line in the window
+    expect(refusedLogs()[0]).toContain(ID_A.slice(0, 8));
+    expect(w.warns.join('\n')).not.toContain(ID_A);                    // 8-character prefix only
+    w.advance(4_999);
+    await a.handlers.chatMessage({ message: 'still inside', tableId: 'T1' });
+    expect(refusedLogs()).toHaveLength(1);
+    w.advance(1);                                                      // 5 s after the logged line
+    await a.handlers.chatMessage({ message: 'next window', tableId: 'T1' });
+    expect(refusedLogs()).toHaveLength(2);
+    // The window is per socket: another socket's first refusal is logged at once.
+    const b = w.sock('SB', { master: ID_A, uid: 1 });
+    await b.handlers.sendClubMessage({ clubId: 7, message: 'y' });
+    expect(refusedLogs()).toHaveLength(3);
+    expect(of(a, 'error')).toHaveLength(28);
+    expect(of(b, 'error')).toHaveLength(1);
+    expect(w.clubWrites).toEqual([]);
+    expect(w.roomEmits).toEqual([]);
+  });
 });
 
 describe('index.ts prize-event gate + qualifier registration (the REAL handler and helper)', () => {
-  function world(env: Record<string, string | undefined> = {}) {
+  function world(env: Record<string, string | undefined> = {}, gateSrc: (src: string) => string = (src) => src) {
     const answers = new Map<string, unknown>();
+    const fetched: string[] = [];                                       // every request that reached the master
     const fetchImpl = (async (url: any) => {
       const m = /\/users\/([^/]+)\/play-status\/internal$/.exec(String(url));
+      fetched.push(m ? decodeURIComponent(m[1]) : '');
       const a = answers.get(m ? decodeURIComponent(m[1]) : '');
       if (typeof a === 'number') return jsonResponse(a, { success: false });
       return jsonResponse(200, a === undefined ? { success: true, suspended: false, message: null } : a);
@@ -623,7 +673,7 @@ describe('index.ts prize-event gate + qualifier registration (the REAL handler a
     const authSessions = new Map<string, any>();
     const logs: string[] = [];
     const code = [
-      COUNTERS_SRC, fnSrc('async function prizeEventGateFor('),
+      COUNTERS_SRC, gateSrc(fnSrc('async function prizeEventGateFor(')),
       'function wire(socket) {', handlerSrc('registerQualifierTournament', '\n  });\n'), '}',
     ].join('\n');
     const { exports: m, stubbed } = load(code, {
@@ -645,7 +695,7 @@ describe('index.ts prize-event gate + qualifier registration (the REAL handler a
       return s;
     };
     const results = (s: { emitted: Array<[string, any]> }) => s.emitted.filter(([e]) => e === 'qualifierRegistrationResult').map(([, d]) => d);
-    return { m, sock, answers, results, logs, playStatusClient };
+    return { m, sock, answers, results, logs, playStatusClient, fetched };
   }
   const NOT_FOUND = expect.objectContaining({ success: false, code: 'qualifier_not_found' });
 
@@ -706,6 +756,82 @@ describe('index.ts prize-event gate + qualifier registration (the REAL handler a
     const w = world();
     expect(await w.m.prizeEventGateFor({ id: 'none' }, 'registerQualifierTournament')).toBeNull();
     expect(w.playStatusClient.counters().lookups).toBe(0);
+  });
+
+  // ── Review fix PS-B3-1 (+ missed-poker-3d): the .online Code sheet's "I agree" goes
+  // straight to the master, so poker-server's cached answer (60 s) still says
+  // conductAcceptRequired. A conduct refusal re-reads the master once first.
+  const REQUIRED = { success: true, suspended: false, message: null, conductAcceptRequired: true, conductVersion: 2 };
+  const ACCEPTED = { success: true, suspended: false, message: null, conductAcceptRequired: false, conductVersion: 2 };
+  const register = (s: { handlers: Record<string, (...a: any[]) => any> }) =>
+    s.handlers.registerQualifierTournament({ qualifierId: 'weekly-qualifier', playerName: 'x', phone: '' });
+  const CONDUCT_FRAME = {
+    success: false, error: CONDUCT_ACCEPT_REQUIRED_MESSAGE, code: 'conduct_acceptance_required', qualifierId: 'weekly-qualifier', conductVersion: 2,
+  };
+
+  it('PS-B3-1: refuse, accept on the master, register again within 60 s: allowed (one fresh read per refusal, none on an allowed entry)', async () => {
+    const w = world({ ONLINE_CONDUCT_ENFORCE: '1' });
+    w.answers.set(ID_A, REQUIRED);
+    await w.playStatusClient.getPlayStatus(ID_A);                       // the play gate filled the cache
+    const s = w.sock('SA', ID_A);
+    await register(s);
+    expect(w.results(s)).toStrictEqual([CONDUCT_FRAME]);                // still required on the fresh read
+    expect(w.fetched).toEqual([ID_A, ID_A]);                            // the cached answer + ONE re-read
+    expect(w.m.playGateScopeRefusals.conduct).toBe(1);
+    w.answers.set(ID_A, ACCEPTED);                                      // "I agree" on the sheet (master only)
+    await register(s);                                                  // seconds later: the cache still says required
+    expect(w.results(s)).toEqual([CONDUCT_FRAME, NOT_FOUND]);           // through the gate (the event lookup answers next)
+    expect(w.fetched).toEqual([ID_A, ID_A, ID_A]);
+    expect(w.m.playGateScopeRefusals.conduct).toBe(1);
+    expect(w.logs.filter((l) => l.includes('"event":"conduct_entry_refused"'))).toHaveLength(1);
+    await register(s);                                                  // the fresh answer is cached: no extra read
+    expect(w.results(s)).toEqual([CONDUCT_FRAME, NOT_FOUND, NOT_FOUND]);
+    expect(w.fetched).toHaveLength(3);
+    expect(w.logs.join('\n')).not.toContain(ID_A);                      // 8-character prefix only
+  });
+
+  it('PS-B3-1: a fail-open re-read allows; the switch off or an accepted account never re-reads', async () => {
+    const w = world({ ONLINE_CONDUCT_ENFORCE: '1' });
+    w.answers.set(ID_A, REQUIRED);
+    await w.playStatusClient.getPlayStatus(ID_A);
+    w.answers.set(ID_A, 503);                                           // the master is down at the re-read
+    const s = w.sock('SA', ID_A);
+    await register(s);
+    expect(w.results(s)).toEqual([NOT_FOUND]);
+    expect(w.fetched).toEqual([ID_A, ID_A]);
+    expect(w.m.playGateScopeRefusals.conduct).toBe(0);
+    // An accepted account with the switch on: the cached answer decides, no re-read.
+    w.answers.set(ID_B, ACCEPTED);
+    await w.playStatusClient.getPlayStatus(ID_B);
+    const b = w.sock('SB', ID_B);
+    await register(b);
+    expect(w.results(b)).toEqual([NOT_FOUND]);
+    expect(w.fetched.filter((x) => x === ID_B)).toHaveLength(1);
+    // The switch off: a required account is never refused and never re-read.
+    for (const v of [undefined, '0']) {
+      const off = world({ ONLINE_CONDUCT_ENFORCE: v });
+      off.answers.set(ID_A, REQUIRED);
+      await off.playStatusClient.getPlayStatus(ID_A);
+      const o = off.sock('SO', ID_A);
+      await register(o);
+      expect({ v, r: off.results(o), fetched: off.fetched.length }).toEqual({ v, r: [NOT_FOUND], fetched: 1 });
+    }
+  });
+
+  it('PS-B3-1 CONTROL: without the re-read (the step-5 gate as built) the accepted player was refused again for up to 60 s', async () => {
+    const FIX = ['playStatusClient.invalidate(id);', 'conduct = conductRefusal(await playStatusClient.getPlayStatus(id), true);'];
+    const w = world({ ONLINE_CONDUCT_ENFORCE: '1' }, (src) => {
+      for (const line of FIX) expect(src.split(line).length - 1).toBe(1);
+      return FIX.reduce((acc, line) => acc.split(line).join(''), src);
+    });
+    w.answers.set(ID_A, REQUIRED);
+    await w.playStatusClient.getPlayStatus(ID_A);
+    const s = w.sock('SA', ID_A);
+    await register(s);
+    w.answers.set(ID_A, ACCEPTED);
+    await register(s);
+    expect(w.results(s)).toStrictEqual([CONDUCT_FRAME, CONDUCT_FRAME]);
+    expect(w.fetched).toEqual([ID_A]);
   });
 });
 
@@ -772,5 +898,84 @@ describe('index.ts consumeQualifierCreditOnMaster — the 423 body is read once 
   });
   it('a 200 answer is unchanged', async () => {
     expect(await consume({ ok: true, status: 200, json: async () => ({ consumed: true, creditId: 'c-1' }) })).toEqual({ consumed: true, creditId: 'c-1' });
+  });
+});
+
+// ── Review fix PS-B3-2: the hand-start stand-up keeps its decision (`suspended`)
+// but says the master's sentence from the same cached answer, as every join does.
+describe('index.ts standUpSuspendedSeat — the master sentence (the REAL function)', () => {
+  function world() {
+    const answers = new Map<string, unknown>();
+    const fetchImpl = (async (url: any) => {
+      const m = /\/users\/([^/]+)\/play-status\/internal$/.exec(String(url));
+      const a = answers.get(m ? decodeURIComponent(m[1]) : '');
+      return jsonResponse(200, a === undefined ? { success: true, suspended: false, message: null } : a);
+    }) as unknown as typeof fetch;
+    const playStatusClient = createPlayStatusClient({ baseUrl: () => BASE, token: () => TOKEN, fetchImpl, logError: () => {} });
+    const live = new Map<string, any>();
+    const authSessions = new Map<string, any>();
+    const multiTableSessions = new Map<string, any[]>();
+    const left: string[] = [];
+    const credits: number[] = [];
+    const playGateHandStart = { disqualified: 0, standUps: 0 };
+    const playGateRefusals = { player_suspended: 0 };
+    const code = [fnSrc('function suspendedSeatCanStandUp('), fnSrc('function standUpSuspendedSeat(')].join('\n');
+    const { exports: m, stubbed } = load(code, {
+      playStatusClient, HAND_GATE_MAX_STATUS_AGE_MS, PLAYER_SUSPENDED_MESSAGE, authSessions, multiTableSessions,
+      io: { sockets: { sockets: live } }, tournamentTables: new Map(), playGateHandStart, playGateRefusals,
+      handlePlayerLeave: (s: { id: string }) => { left.push(s.id); },
+      tableManager: { getTable: () => undefined },                      // the leave tore the table down: no spectate step
+      creditSeatStackToWallet: (_u: number, _n: string, _t: string, seat: { chipCount: number }) => { credits.push(seat.chipCount); },
+      sitOutTracker: new Map(), syncSitOutToTable() {}, broadcastGameState() {},
+      console: quiet,
+    }, '{ standUpSuspendedSeat }');
+    expect([...stubbed].filter((n) => /playStatus|PLAYER_SUSPENDED|HAND_GATE|Sessions|playGate/.test(n))).toEqual([]);
+    const seatAt = (sid: string, master: string, kind: 'main' | 'additional') => {
+      const emitted: Array<[string, any]> = [];
+      const sock = { id: sid, emitted, emit: (ev: string, d: any) => { emitted.push([ev, d]); }, leave() {}, join() {} };
+      live.set(sid, sock);
+      authSessions.set(sid, { userId: 1, username: `u-${sid}`, masterUserId: master });
+      if (kind === 'additional') multiTableSessions.set(sid, [{ tableId: 'T1', seatIndex: 0 }]);
+      const table = {
+        seats: [{ state: 'occupied', isAI: false, chipCount: 500, playerId: `p-${sid}`, deadBlindOwedChips: 0, missedBlind: 'none' }],
+        standUp(i: number) { this.seats[i] = { state: 'empty' } as any; },
+      };
+      m.standUpSuspendedSeat(table, 'T1', 0, { socketId: sid, kind }, master, false);
+      return emitted.filter(([e]) => e === 'error').map(([, d]) => d);
+    };
+    return { answers, playStatusClient, seatAt, left, credits, playGateHandStart, playGateRefusals };
+  }
+
+  it('an .online-only row: the scoped, dated sentence and the details link (main and additional seats)', async () => {
+    const w = world();
+    w.answers.set(ID_A, { success: true, suspended: true, message: ONLINE_SENTENCE, detailsUrl: STANDING_DETAILS_URL });
+    await w.playStatusClient.getPlayStatus(ID_A);                       // the answer planHandStartGate stood him up on
+    for (const kind of ['main', 'additional'] as const) {
+      expect(w.seatAt(`S-${kind}`, ID_A, kind)).toStrictEqual([
+        { message: ONLINE_SENTENCE, code: 'player_suspended', tableId: 'T1', detailsUrl: STANDING_DETAILS_URL },
+      ]);
+    }
+    expect(w.left).toEqual(['S-main']);                                // the decision and the teardown are unchanged
+    expect(w.credits).toEqual([500]);
+    expect([w.playGateHandStart.standUps, w.playGateRefusals.player_suspended]).toEqual([2, 2]);
+  });
+
+  it('an old master answer (the fixed sentence or none) and a linked match: the frame is exactly as before / no detailsUrl key', async () => {
+    const w = world();
+    w.answers.set(ID_A, { success: true, suspended: true, message: PLAYER_SUSPENDED_MESSAGE });
+    w.answers.set(ID_B, { success: true, suspended: true, message: null });
+    const LINKED = '0e0e0e0e-0000-4000-8000-00000000000e';
+    // scopeText.js LINKED_PLAYER_MESSAGE (the P2 sentence).
+    const LINKED_SENTENCE = "This phone number is linked to an account that can't play right now. If that isn't you, message Support in the American Pub Poker app.";
+    w.answers.set(LINKED, { success: true, suspended: true, message: LINKED_SENTENCE });
+    for (const id of [ID_A, ID_B, LINKED]) await w.playStatusClient.getPlayStatus(id);
+    expect(w.seatAt('SA', ID_A, 'additional')).toStrictEqual([{ message: PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended', tableId: 'T1' }]);
+    expect(w.seatAt('SB', ID_B, 'main')).toStrictEqual([{ message: PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended', tableId: 'T1' }]);
+    expect(w.seatAt('SL', LINKED, 'additional')).toStrictEqual([{ message: LINKED_SENTENCE, code: 'player_suspended', tableId: 'T1' }]);
+  });
+
+  it('no cached answer any more (cannot happen between the plan and the stand-up, no await): the constant', () => {
+    const w = world();
+    expect(w.seatAt('SA', ID_A, 'additional')).toStrictEqual([{ message: PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended', tableId: 'T1' }]);
   });
 });
