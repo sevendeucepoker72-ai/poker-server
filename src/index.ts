@@ -65,6 +65,12 @@ import { createTicketReplayGuard, initUsedPlayTicketsTable, ticketReplayStats } 
 import { publicNameOf, PUBLIC_NAME_FALLBACK, isPublicDisplayName, LISTABLE_USER_SQL } from './social/publicIdentity';
 // 2026-11-26 (players/profiles build, PIC-4; contract avatars C7) - the per-seat website photo key.
 import { firstAvatarRef, avatarRefOf } from './social/avatarRef';
+// 2026-12-11 (discipline step 7, "Report a player") - the table chat evidence ring and the .online report relay.
+import { TableChatRing } from './social/tableChatRing';
+import {
+  createReportPlayer, createReportConfig, createConductSections, createMasterRelay, createStoredTogether,
+  createRollingCounter, onlineReportsEnabled, REPORT_RETRY, REPORT_TEXT_MAX, DEFAULT_MASTER_API_URL,
+} from './social/reportPlayer';
 import { createHash, randomInt, timingSafeEqual } from 'crypto';
 // F19 review fix-up (2026-10-24) — the room elimination copy's opaque entrant tokens (roomEntrantToken).
 import { createHmac, randomBytes } from 'crypto';
@@ -15963,6 +15969,33 @@ function chipsOnTablesOfUser(userId: number): number {
   return total;
 }
 
+// ===== Player reports: chat ring + limits (discipline step 7, 2026-12-11) =====
+// "Report a player" on .online (social/reportPlayer.ts; P7-SPEC section 6). Switch
+// ONLINE_REPORTS_ENABLED (only '1'; unset = off: getReportConfig answers enabled:false,
+// reportPlayer answers reports_off). The chat ring records either way, in memory only (the
+// REPORTED player's last lines are the evidence; never written to disk, never logged), and
+// forgets a table when it is removed (every removeTable call site, through the listener).
+// Nothing here ever messages the reported player; no texts of any kind.
+const tableChatRing = new TableChatRing();
+const reportBurstLimiter = createWindowRateLimiter(3, 60_000);
+const reportDailyCounter = createRollingCounter();
+tableManager.onTableRemoved((id) => tableChatRing.clearTable(id));
+setInterval(() => {
+  try { tableChatRing.prune(); } catch { /* the ring never affects play */ }
+}, 5 * 60_000).unref();
+const reportMasterBase = (): string => process.env.MASTER_API_URL || DEFAULT_MASTER_API_URL;
+/** The .online report sections: the master's published Code (GET /conduct/current), without section 6. */
+const reportSections = createConductSections({ fetchFn: (url, init) => fetch(url, init), baseUrl: reportMasterBase });
+const reportConfigFor = createReportConfig({ enabled: () => onlineReportsEnabled(), sections: () => reportSections.get() });
+/** POST /discipline/reports/internal with X-Internal-Token (no token = nothing sent, fail closed). */
+const relayReportToMaster = createMasterRelay({
+  fetchFn: (url, init) => fetch(url, init),
+  baseUrl: reportMasterBase,
+  token: () => process.env.INTERNAL_NOTIFY_TOKEN || '',
+});
+const reportStoredTogether = createStoredTogether((text, params) => getPool().query(text, params));
+// ===== end player reports (module) =====
+
 // ========== Public names (R1 2026-10-11 — ECON-3 / AUTH-7 / APPUI-1, P0 PII) ==========
 // users.username is a LOGIN handle (phone numbers, first.last slugs) and is
 // never sent to another player: they see the public display name
@@ -23840,8 +23873,80 @@ Give feedback in this JSON format:
       tableId: session.tableId,
     };
 
+    // 2026-12-11 (discipline step 7) — the line goes into the report evidence ring (memory only)
+    // AFTER every gate, so only lines actually broadcast are kept: an account's socket and a STRING
+    // message only (the length gate above lets an array / {length} object through). A ring error
+    // never stops the broadcast.
+    try {
+      const ringUserId = authSessions.get(socket.id)?.userId;
+      if (ringUserId && typeof chatMsg.message === 'string') tableChatRing.push(session.tableId, ringUserId, chatMsg.message);
+    } catch { /* the broadcast goes either way */ }
     io.to(`table:${session.tableId}`).emit('chatMessage', chatMsg);
   });
+
+  // ========== Player reports (discipline step 7, 2026-12-11) ==========
+  // getReportConfig {requestId?} -> reportConfigResult {enabled, sections:[{code, heading}], textMax, requestId?}
+  // reportPlayer {publicId, tableId, tournamentId?, handNumber?, ruleCode, text, requestId?}
+  //   -> reportPlayerResult {ok, code?, message, duplicate?, requestId?}
+  // Each answers the event AND the socket.io acknowledgement (the answerGuestClaim pattern);
+  // poker-3d reads the ack. Off (ONLINE_REPORTS_ENABLED unset) = enabled:false / reports_off.
+  // The report goes to the master only (social/reportPlayer.ts); the reported player is never told.
+  const reportPlayerFor = createReportPlayer({
+    enabled: () => onlineReportsEnabled(),
+    sections: () => reportSections.get(),
+    localUserIdOf: (sid) => authSessions.get(sid)?.userId ?? null,
+    masterIdOf: (s) => resolveMasterId(s as Socket),
+    userIdForPublicId: (publicId) => userIdForPublicId(publicId),
+    masterIdsFor: (ids) => masterIdsFor(ids),
+    // Live: this socket holds a seat at that table (seatSessionFor) AND the subject's account holds one there.
+    liveTogether: (tableId, _reporterLocal, subjectLocal) => {
+      const seated = seatSessionFor(tableId);
+      if (!seated || seated.tableId !== tableId) return null;
+      const table = tableManager.getTable(tableId);
+      if (!table) return null;
+      if (![...seatAccountsOfTable(table).values()].includes(subjectLocal)) return null;
+      const kind = handRecordKindOf(tableId);
+      return {
+        tableKind: kind.tableKind ?? null,
+        tournamentId: kind.tournamentId ?? null,
+        handNumber: Number.isInteger(table.handNumber) ? table.handNumber : null,
+      };
+    },
+    storedTogether: reportStoredTogether,
+    chatLines: (tableId, subjectLocal) => tableChatRing.linesOf(tableId, subjectLocal, 10),
+    relay: relayReportToMaster,
+    publicNameOf: (localId) => publicNameForUser(localId),
+    burstLimiter: reportBurstLimiter,
+    dailyCounter: reportDailyCounter,
+    now: () => Date.now(),
+    log: (line) => console.log(line),
+  });
+  const answerReportFrame = (event: string, payload: Record<string, unknown>, requestId: string | undefined, ack: unknown) => {
+    const frame = { ...payload, ...(requestId ? { requestId } : {}) };
+    socket.emit(event, frame);
+    if (typeof ack === 'function') { try { (ack as (r: unknown) => void)(frame); } catch { /* client gone */ } }
+  };
+  socket.on('getReportConfig', async (data: { requestId?: string } | undefined, ack?: unknown) => {
+    const rid = normalizeRequestId(data?.requestId);
+    let frame: Record<string, unknown>;
+    try {
+      frame = { ...(await reportConfigFor({ signedIn: !!authSessions.get(socket.id)?.userId })) };
+    } catch {
+      frame = { enabled: false, sections: [], textMax: REPORT_TEXT_MAX };
+    }
+    answerReportFrame('reportConfigResult', frame, rid, ack);
+  });
+  socket.on('reportPlayer', async (data: unknown, ack?: unknown) => {
+    const rid = normalizeRequestId((data as { requestId?: unknown } | null | undefined)?.requestId);
+    let result: Record<string, unknown>;
+    try {
+      result = { ...(await reportPlayerFor({ socketId: socket.id, socket }, data)) };
+    } catch {
+      result = { ok: false, code: 'server_error', message: REPORT_RETRY };
+    }
+    answerReportFrame('reportPlayerResult', result, rid, ack);
+  });
+  // ========== end player reports ==========
 
   // ========== Progression Events ==========
 

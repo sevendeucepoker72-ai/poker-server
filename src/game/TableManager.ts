@@ -23,6 +23,8 @@ export interface TableListItem {
 
 export class TableManager {
   private tables: Map<string, PokerTable> = new Map();
+  /** 2026-12-11 (discipline step 7) — see onTableRemoved. */
+  private tableRemovedListeners: Array<(tableId: string) => void> = [];
 
   constructor() {
     this.createDefaultTables();
@@ -228,8 +230,32 @@ export class TableManager {
     return this.tables.get(tableId);
   }
 
+  /**
+   * 2026-12-11 (discipline step 7) — `listener(tableId)` runs after a table is ACTUALLY
+   * removed (removeTable deleted it), from every removeTable call site. Each listener runs in
+   * its own try/catch: a throwing listener never stops the others or the delete. Returns an
+   * unsubscribe function.
+   */
+  onTableRemoved(listener: (tableId: string) => void): () => void {
+    this.tableRemovedListeners.push(listener);
+    return () => {
+      const at = this.tableRemovedListeners.indexOf(listener);
+      if (at >= 0) this.tableRemovedListeners.splice(at, 1);
+    };
+  }
+
   removeTable(tableId: string): boolean {
-    return this.tables.delete(tableId);
+    const removed = this.tables.delete(tableId);
+    if (removed) {
+      for (const listener of [...this.tableRemovedListeners]) {
+        try {
+          listener(tableId);
+        } catch (e: any) {
+          console.warn('[TableManager] a table-removed listener threw:', String(e?.message || e).slice(0, 120));
+        }
+      }
+    }
+    return removed;
   }
 
   getTableList(): TableListItem[] {
