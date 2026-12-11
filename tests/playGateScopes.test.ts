@@ -357,9 +357,17 @@ describe('index.ts — every P5 site calls its gate (structure)', () => {
     before(f, "process.env.ONLINE_CONDUCT_ENFORCE === '1'", 'conductRefusal(status, true)');
     // Review fix PS-B3-1: a conduct refusal re-reads the master once (cache dropped) before it refuses.
     before(f, 'conductRefusal(status, true)', 'playStatusClient.invalidate(id);');
-    before(f, 'playStatusClient.invalidate(id);', 'conduct = conductRefusal(await playStatusClient.getPlayStatus(id), true);');
-    before(f, 'conduct = conductRefusal(await playStatusClient.getPlayStatus(id), true);', 'playGateScopeRefusals.conduct++;');
+    // Round-2 fix R2-PS-REREAD: the fresh answer is kept and decides both checks, prize first.
+    before(f, 'playStatusClient.invalidate(id);', 'const fresh = await playStatusClient.getPlayStatus(id);');
+    before(f, 'const fresh = await playStatusClient.getPlayStatus(id);', 'const freshPrize = prizeEventRefusal(fresh);');
+    before(f, 'const freshPrize = prizeEventRefusal(fresh);', 'if (freshPrize) return refusePrize(freshPrize);');
+    before(f, 'if (freshPrize) return refusePrize(freshPrize);', 'conduct = conductRefusal(fresh, true);');
+    before(f, 'conduct = conductRefusal(fresh, true);', 'playGateScopeRefusals.conduct++;');
     expect(f.split('playStatusClient.invalidate(').length - 1).toBe(1);
+    expect(f.split('playStatusClient.getPlayStatus(').length - 1).toBe(2);   // the cached answer + ONE re-read
+    // Both prize refusals (cached and fresh) go through the one counter + log line.
+    expect(f.split('playGateScopeRefusals.prize++').length - 1).toBe(1);
+    expect(f.split("event: 'prize_event_refused'").length - 1).toBe(1);
   });
 
   it('the start screen removes bar-games registrants (qualifiers and the Online League); casual tournaments keep `suspended` only', () => {
@@ -819,7 +827,10 @@ describe('index.ts prize-event gate + qualifier registration (the REAL handler a
   });
 
   it('PS-B3-1 CONTROL: without the re-read (the step-5 gate as built) the accepted player was refused again for up to 60 s', async () => {
-    const FIX = ['playStatusClient.invalidate(id);', 'conduct = conductRefusal(await playStatusClient.getPlayStatus(id), true);'];
+    const FIX = [
+      'playStatusClient.invalidate(id);', 'const fresh = await playStatusClient.getPlayStatus(id);',
+      'const freshPrize = prizeEventRefusal(fresh);', 'if (freshPrize) return refusePrize(freshPrize);', 'conduct = conductRefusal(fresh, true);',
+    ];
     const w = world({ ONLINE_CONDUCT_ENFORCE: '1' }, (src) => {
       for (const line of FIX) expect(src.split(line).length - 1).toBe(1);
       return FIX.reduce((acc, line) => acc.split(line).join(''), src);
@@ -832,6 +843,65 @@ describe('index.ts prize-event gate + qualifier registration (the REAL handler a
     await register(s);
     expect(w.results(s)).toStrictEqual([CONDUCT_FRAME, CONDUCT_FRAME]);
     expect(w.fetched).toEqual([ID_A]);
+  });
+
+  // ── Round-2 fix R2-PS-REREAD: the re-read's FRESH answer decides the prize /
+  // suspension check too (a ban issued inside the 60 s cache window), prize first.
+  const BANNED_ACCEPTED = { success: true, suspended: true, message: ONLINE_SENTENCE, detailsUrl: STANDING_DETAILS_URL, conductAcceptRequired: false, conductVersion: 2 };
+  const BAR_ACCEPTED = { success: true, suspended: false, message: null, prizeEventsBlocked: true, prizeEventsMessage: PRIZE_SENTENCE, conductAcceptRequired: false, conductVersion: 2 };
+  const BAR_REQUIRED = { ...BAR_ACCEPTED, conductAcceptRequired: true };
+
+  it('R2-PS-REREAD: cached "Code required", then the Code is accepted AND a ban is issued within 60 s: the fresh answer refuses with the suspension sentence', async () => {
+    for (const [fresh, frame] of [
+      [BANNED_ACCEPTED, { success: false, error: ONLINE_SENTENCE, code: 'player_suspended', qualifierId: 'weekly-qualifier', detailsUrl: STANDING_DETAILS_URL }],
+      [BAR_ACCEPTED, { success: false, error: PRIZE_SENTENCE, code: 'player_suspended', qualifierId: 'weekly-qualifier' }],
+      [BAR_REQUIRED, { success: false, error: PRIZE_SENTENCE, code: 'player_suspended', qualifierId: 'weekly-qualifier' }],   // prize wins, as on the cached answer
+    ] as const) {
+      const w = world({ ONLINE_CONDUCT_ENFORCE: '1' });
+      w.answers.set(ID_A, REQUIRED);
+      await w.playStatusClient.getPlayStatus(ID_A);                     // the play gate filled the cache (not suspended then)
+      w.answers.set(ID_A, fresh);                                       // accepted on the master + banned, seconds later
+      const s = w.sock('SA', ID_A);
+      await register(s);
+      expect(w.results(s)).toStrictEqual([frame]);
+      expect(w.fetched).toEqual([ID_A, ID_A]);                          // the cached answer + ONE re-read
+      expect([w.m.playGateScopeRefusals.prize, w.m.playGateScopeRefusals.conduct]).toEqual([1, 0]);
+      expect(w.logs.filter((l) => l.includes('"event":"prize_event_refused"'))).toHaveLength(1);
+      expect(w.logs.join('\n')).not.toContain(ID_A);                    // 8-character prefix only
+      expect(w.logs.join('\n')).toContain(ID_A.slice(0, 8));
+    }
+  });
+
+  it('R2-PS-REREAD: a fresh answer that is fine (accepted, no ban) or fail-open still allows; a fresh "still required" still refuses with the Code frame', async () => {
+    for (const [fresh, expected, counters] of [
+      [ACCEPTED, NOT_FOUND, [0, 0]],
+      [503, NOT_FOUND, [0, 0]],
+      [REQUIRED, CONDUCT_FRAME, [0, 1]],
+    ] as const) {
+      const w = world({ ONLINE_CONDUCT_ENFORCE: '1' });
+      w.answers.set(ID_A, REQUIRED);
+      await w.playStatusClient.getPlayStatus(ID_A);
+      w.answers.set(ID_A, fresh);
+      const s = w.sock('SA', ID_A);
+      await register(s);
+      expect({ fresh, r: w.results(s) }).toEqual({ fresh, r: [expected] });
+      expect([w.m.playGateScopeRefusals.prize, w.m.playGateScopeRefusals.conduct]).toEqual(counters);
+    }
+  });
+
+  it('R2-PS-REREAD CONTROL: the round-1 gate (fresh answer checked for the Code only) let the newly banned player through', async () => {
+    const R2 = ['const freshPrize = prizeEventRefusal(fresh);', 'if (freshPrize) return refusePrize(freshPrize);'];
+    const w = world({ ONLINE_CONDUCT_ENFORCE: '1' }, (src) => {
+      for (const line of R2) expect(src.split(line).length - 1).toBe(1);
+      return R2.reduce((acc, line) => acc.split(line).join(''), src);
+    });
+    w.answers.set(ID_A, REQUIRED);
+    await w.playStatusClient.getPlayStatus(ID_A);
+    w.answers.set(ID_A, BANNED_ACCEPTED);
+    const s = w.sock('SA', ID_A);
+    await register(s);
+    expect(w.results(s)).toEqual([NOT_FOUND]);                          // through the gate: the defect
+    expect(w.m.playGateScopeRefusals.prize).toBe(0);
   });
 });
 
@@ -919,6 +989,7 @@ describe('index.ts standUpSuspendedSeat — the master sentence (the REAL functi
     const credits: number[] = [];
     const playGateHandStart = { disqualified: 0, standUps: 0 };
     const playGateRefusals = { player_suspended: 0 };
+    const logs: string[] = [];                                          // console.warn lines (R2-PS-LOG)
     const code = [fnSrc('function suspendedSeatCanStandUp('), fnSrc('function standUpSuspendedSeat(')].join('\n');
     const { exports: m, stubbed } = load(code, {
       playStatusClient, HAND_GATE_MAX_STATUS_AGE_MS, PLAYER_SUSPENDED_MESSAGE, authSessions, multiTableSessions,
@@ -927,7 +998,7 @@ describe('index.ts standUpSuspendedSeat — the master sentence (the REAL functi
       tableManager: { getTable: () => undefined },                      // the leave tore the table down: no spectate step
       creditSeatStackToWallet: (_u: number, _n: string, _t: string, seat: { chipCount: number }) => { credits.push(seat.chipCount); },
       sitOutTracker: new Map(), syncSitOutToTable() {}, broadcastGameState() {},
-      console: quiet,
+      console: { ...quiet, warn: (l: unknown) => logs.push(String(l)) },
     }, '{ standUpSuspendedSeat }');
     expect([...stubbed].filter((n) => /playStatus|PLAYER_SUSPENDED|HAND_GATE|Sessions|playGate/.test(n))).toEqual([]);
     const seatAt = (sid: string, master: string, kind: 'main' | 'additional') => {
@@ -943,7 +1014,7 @@ describe('index.ts standUpSuspendedSeat — the master sentence (the REAL functi
       m.standUpSuspendedSeat(table, 'T1', 0, { socketId: sid, kind }, master, false);
       return emitted.filter(([e]) => e === 'error').map(([, d]) => d);
     };
-    return { answers, playStatusClient, seatAt, left, credits, playGateHandStart, playGateRefusals };
+    return { answers, playStatusClient, seatAt, left, credits, playGateHandStart, playGateRefusals, logs };
   }
 
   it('an .online-only row: the scoped, dated sentence and the details link (main and additional seats)', async () => {
@@ -977,5 +1048,86 @@ describe('index.ts standUpSuspendedSeat — the master sentence (the REAL functi
   it('no cached answer any more (cannot happen between the plan and the stand-up, no await): the constant', () => {
     const w = world();
     expect(w.seatAt('SA', ID_A, 'additional')).toStrictEqual([{ message: PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended', tableId: 'T1' }]);
+  });
+
+  // ── Round-2 R2-PS-STANDUP-TEST: the STEP-5 master's body for an OWN legacy
+  // no-end all-games row (mono disciplineScopesSurfaces.test.js) carries the
+  // owner's constant sentence AND the standing link. The frame is the constant +
+  // a details link: the one documented delta from live for this case (every join
+  // refusal after step 5 carries the same link). An OLD master's body (no
+  // detailsUrl) still gives the exact old frame (the test above).
+  it('the step-5 master\'s legacy own all-games body: the constant sentence + the details link (main and additional seats)', async () => {
+    const w = world();
+    w.answers.set(ID_A, {
+      success: true, suspended: true, message: PLAYER_SUSPENDED_MESSAGE, endsAt: null,
+      prizeEventsBlocked: true, prizeEventsMessage: PLAYER_SUSPENDED_MESSAGE,
+      chatRestricted: false, chatMessage: null, chatRestrictedUntil: null,
+      detailsUrl: STANDING_DETAILS_URL, conductAcceptRequired: true, conductVersion: 1,
+    });
+    await w.playStatusClient.getPlayStatus(ID_A);
+    for (const kind of ['main', 'additional'] as const) {
+      expect(w.seatAt(`S-${kind}`, ID_A, kind)).toStrictEqual([
+        { message: PLAYER_SUSPENDED_MESSAGE, code: 'player_suspended', tableId: 'T1', detailsUrl: STANDING_DETAILS_URL },
+      ]);
+    }
+    // The key order of the frame is the old frame's, the link appended last.
+    expect(Object.keys(w.seatAt('S-again', ID_A, 'additional')[0])).toEqual(['message', 'code', 'tableId', 'detailsUrl']);
+  });
+
+  // ── Round-2 R2-PS-LOG: the stand-up log line carries an 8-character id prefix, never the whole master id.
+  it('R2-PS-LOG: seat_stood_up_suspended logs the 8-character master id prefix only', async () => {
+    const w = world();
+    w.answers.set(ID_A, { success: true, suspended: true, message: PLAYER_SUSPENDED_MESSAGE });
+    await w.playStatusClient.getPlayStatus(ID_A);
+    for (const kind of ['main', 'additional'] as const) w.seatAt(`S-${kind}`, ID_A, kind);
+    const lines = w.logs.filter((l) => l.includes('"event":"seat_stood_up_suspended"'));
+    expect(lines).toHaveLength(2);
+    for (const l of lines) {
+      expect(l).not.toContain(ID_A);
+      expect(JSON.parse(l.replace(/^\[play-gate\] /, '')).masterId).toBe(ID_A.slice(0, 8));
+    }
+  });
+});
+
+describe('index.ts standUpAbsentTournamentSeat — R2-PS-LOG: its log lines carry the 8-character master id prefix only (the REAL function)', () => {
+  function world() {
+    const logs: string[] = [];
+    const audits: Array<[string, string, any]> = [];
+    const reservedSeats = new Map<number, any>();
+    const playGateHandStart = { disqualified: 0, absentDisqualified: 0, standUps: 0 };
+    const { exports: m, stubbed } = load(fnSrc('function standUpAbsentTournamentSeat('), {
+      playGateHandStart, reservedSeats, playerSessions: new Map(), multiTableSessions: new Map(),
+      auditLog: (actor: string, action: string, details: any) => { audits.push([actor, action, details]); },
+      sitOutTracker: new Map(), syncSitOutToTable() {}, broadcastGameState() {}, tournamentTables: new Map([['T1', 'TOUR-1']]),
+      console: { ...quiet, warn: (l: unknown) => logs.push(String(l)) },
+    }, '{ standUpAbsentTournamentSeat }');
+    expect([...stubbed]).toEqual([]);
+    const table = () => ({
+      seats: [{ state: 'occupied', isAI: false, chipCount: 0, playerId: 'p-1', deadBlindOwedChips: 0, missedBlind: 'none' }],
+      standUp(i: number) { this.seats[i] = { state: 'empty' } as any; },
+    });
+    return { m, logs, audits, table, playGateHandStart };
+  }
+  const lineOf = (logs: string[], event: string) => logs.filter((l) => l.includes(`"event":"${event}"`)).map((l) => JSON.parse(l.replace(/^\[play-gate\] /, '')));
+
+  it('seat_stood_up_suspended (absent) and absent_tournament_seat_not_disqualified: masterId is the prefix; nothing else changes', () => {
+    const w = world();
+    const away = { localUserId: 7, staleOwner: null };
+    const t1 = w.table();
+    w.m.standUpAbsentTournamentSeat(t1, 'T1', 0, away, ID_A, true);
+    expect(t1.seats[0].state).toBe('empty');                            // stood up, as before
+    expect(lineOf(w.logs, 'seat_stood_up_suspended')).toStrictEqual([{
+      event: 'seat_stood_up_suspended', tableId: 'T1', seatIndex: 0, masterId: ID_A.slice(0, 8), localUserId: 7,
+      kind: 'absent', tournamentId: 'TOUR-1', disqualified: true,
+    }]);
+    const t2 = w.table();
+    w.m.standUpAbsentTournamentSeat(t2, 'T1', 0, away, ID_B, false);
+    expect(t2.seats[0].state).toBe('occupied');                         // not disqualified: left in play, as before
+    expect(lineOf(w.logs, 'absent_tournament_seat_not_disqualified')).toStrictEqual([{
+      event: 'absent_tournament_seat_not_disqualified', tableId: 'T1', seatIndex: 0, masterId: ID_B.slice(0, 8), localUserId: 7,
+    }]);
+    expect(w.logs.join('\n')).not.toContain(ID_A);
+    expect(w.logs.join('\n')).not.toContain(ID_B);
+    expect([w.playGateHandStart.standUps, w.playGateHandStart.absentDisqualified]).toEqual([1, 1]);
   });
 });

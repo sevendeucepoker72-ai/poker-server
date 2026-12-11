@@ -2522,12 +2522,13 @@ async function prizeEventGateFor(socket: Socket, where: string): Promise<PrizeEn
     const id = await resolveMasterId(socket);
     if (!id) return null; // the play gate already refused a socket with no account
     const status = await playStatusClient.getPlayStatus(id);
-    const prize = prizeEventRefusal(status);
-    if (prize) {
+    const refusePrize = (prize: PlayRefusal): PrizeEntryRefusal => {
       playGateScopeRefusals.prize++;
       console.warn(`[play-gate] ${JSON.stringify({ event: 'prize_event_refused', where, code: prize.code, masterId: idPrefix8(id) })}`);
       return { code: 'player_suspended', message: prize.message, frameExtras: prize.detailsUrl ? { detailsUrl: prize.detailsUrl } : {} };
-    }
+    };
+    const prize = prizeEventRefusal(status);
+    if (prize) return refusePrize(prize);
     if (process.env.ONLINE_CONDUCT_ENFORCE === '1') {
       let conduct = conductRefusal(status, true);
       if (conduct) {
@@ -2535,8 +2536,14 @@ async function prizeEventGateFor(socket: Socket, where: string): Promise<PrizeEn
         // accept made straight on the master (the .online Code sheet's "I agree").
         // Drop it and ask the master once more; refuse only if still required. A
         // fail-open re-read allows (conductRefusal ignores a fail-open answer).
+        // Round-2 review fix (R2-PS-REREAD): the fresh answer decides BOTH checks,
+        // in the same order — a prize / suspension refusal first (a ban issued in
+        // those 60 s), then the Code. prizeEventRefusal ignores a fail-open answer too.
         playStatusClient.invalidate(id);
-        conduct = conductRefusal(await playStatusClient.getPlayStatus(id), true);
+        const fresh = await playStatusClient.getPlayStatus(id);
+        const freshPrize = prizeEventRefusal(fresh);
+        if (freshPrize) return refusePrize(freshPrize);
+        conduct = conductRefusal(fresh, true);
       }
       if (conduct) {
         playGateScopeRefusals.conduct++;
@@ -14263,7 +14270,7 @@ function standUpAbsentTournamentSeat(
   if (!seat || seat.state !== 'occupied' || seat.isAI) return;
   if (!disqualified) {
     console.warn(`[play-gate] ${JSON.stringify({
-      event: 'absent_tournament_seat_not_disqualified', tableId, seatIndex, masterId, localUserId: away.localUserId,
+      event: 'absent_tournament_seat_not_disqualified', tableId, seatIndex, masterId: String(masterId).slice(0, 8), localUserId: away.localUserId,
     })}`);
     return;
   }
@@ -14298,7 +14305,7 @@ function standUpAbsentTournamentSeat(
   broadcastGameState(tableId);
   playGateHandStart.standUps++;
   console.warn(`[play-gate] ${JSON.stringify({
-    event: 'seat_stood_up_suspended', tableId, seatIndex, masterId, localUserId: away.localUserId,
+    event: 'seat_stood_up_suspended', tableId, seatIndex, masterId: String(masterId).slice(0, 8), localUserId: away.localUserId,
     kind: 'absent', tournamentId: tournamentTables.get(tableId) || null, disqualified,
   })}`);
 }
@@ -14376,7 +14383,7 @@ function standUpSuspendedSeat(
     ...(standUpStatus?.detailsUrl ? { detailsUrl: standUpStatus.detailsUrl } : {}),
   });
   console.warn(`[play-gate] ${JSON.stringify({
-    event: 'seat_stood_up_suspended', tableId, seatIndex, masterId, localUserId: auth?.userId ?? null,
+    event: 'seat_stood_up_suspended', tableId, seatIndex, masterId: String(masterId).slice(0, 8), localUserId: auth?.userId ?? null,
     kind: owner.kind, tournamentId: tournamentId || null, disqualified,
   })}`);
 }
