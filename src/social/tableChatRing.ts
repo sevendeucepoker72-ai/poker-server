@@ -42,6 +42,17 @@ export interface ChatRingLine {
 /** The longest line kept (the table chat gate refuses anything longer). */
 export const CHAT_RING_LINE_MAX = 200;
 
+/**
+ * 2026-12-11 review fix F01 (defence in depth; the master repairs it too): an UNPAIRED UTF-16
+ * surrogate becomes U+FFFD, so the ring only ever holds well-formed text. A modified socket client
+ * can send one, and a cut at CHAT_RING_LINE_MAX can split a pair. Postgres refuses a lone surrogate
+ * escape in jsonb, so one such line made every .online report about its speaker answer 500 for
+ * 30 minutes. One code unit becomes one code unit, so the 200 cap still holds. A regex, not
+ * String.prototype.toWellFormed: tsconfig lib is ES2020.
+ */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+export const wellFormedText = (s: string): string => s.replace(LONE_SURROGATE, '\uFFFD');
+
 const positiveInt = (v: unknown, fallback: number): number => {
   const n = Number(v);
   return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
@@ -61,7 +72,8 @@ export class TableChatRing {
 
   /**
    * Record one broadcast line. Anything but a non-empty table id, a positive integer account id
-   * and a STRING text is ignored (the ring never holds a non-string). Never throws.
+   * and a STRING text is ignored (the ring never holds a non-string). The text is cut to
+   * CHAT_RING_LINE_MAX, then an unpaired surrogate becomes U+FFFD (wellFormedText). Never throws.
    */
   push(tableId: string, localUserId: number | null | undefined, text: unknown, at: number = Date.now()): void {
     if (typeof tableId !== 'string' || !tableId) return;
@@ -75,7 +87,7 @@ export class TableChatRing {
       this.tables.set(tableId, lines);
     }
     const kept = lines.filter((l) => when - l.at <= this.maxAgeMs);
-    kept.push({ userId, text: text.slice(0, CHAT_RING_LINE_MAX), at: when });
+    kept.push({ userId, text: wellFormedText(text.slice(0, CHAT_RING_LINE_MAX)), at: when });
     if (kept.length > this.perTable) kept.splice(0, kept.length - this.perTable);
     this.tables.set(tableId, kept);
     if (this.tables.size > this.maxTables) this.dropOldestTables();

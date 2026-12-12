@@ -2887,3 +2887,21 @@ Late entry and re-entry now close at
 # every lobby push carry lateRegShortened true (and lateRegExtended null); .online says "Late entry
 # open until H:MM PM MT". Additive, always a boolean.
 lateRegShortened
+# 2026-12-11 (player discipline step 7, "Report a player" on .online; P7-SPEC section 6; review fix F21) -
+# the getReportConfig / reportPlayer socket handlers (src/index.ts) and their answer frames, the relay to the
+# master API (src/social/reportPlayer.ts, X-Internal-Token) and its one log tag, and the ONLINE_REPORTS_ENABLED
+# switch (only '1' is on; ships unset). poker-3d's reportPlayerClient reads a missing getReportConfig answer as
+# enabled:false, so a dropped handler would hide every report entry on .online with no error anywhere.
+# tableChatRing.push( / tableChatRing.linesOf( lock the chat evidence ring's wiring (the chat handler feeds it,
+# the report reads the subject's last 10 lines); wellFormedText (review fix F01) keeps an unpaired UTF-16
+# surrogate out of the ring, so the master's jsonb insert cannot refuse a relayed line.
+socket.on('getReportConfig'
+socket.on('reportPlayer'
+reportConfigResult
+reportPlayerResult
+/discipline/reports/internal
+[report-player]
+ONLINE_REPORTS_ENABLED
+tableChatRing.push(
+tableChatRing.linesOf(
+wellFormedText

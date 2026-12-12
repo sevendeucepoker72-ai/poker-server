@@ -4,7 +4,8 @@
  * account's lines, cleared when the table is removed (the REAL TableManager listener), at most
  * `maxTables` tables (the one whose last line is oldest goes), never a non-string, never logged.
  */
-import { TableChatRing, CHAT_RING_LINE_MAX } from '../src/social/tableChatRing';
+import vm from 'vm';
+import { TableChatRing, CHAT_RING_LINE_MAX, wellFormedText } from '../src/social/tableChatRing';
 import { TableManager } from '../src/game/TableManager';
 
 const T0 = Date.UTC(2026, 11, 11, 19, 0, 0);
@@ -90,6 +91,58 @@ describe('TableChatRing', () => {
     expect(ring.linesOf('T1', ALICE, 10, T0)[0].text).toHaveLength(CHAT_RING_LINE_MAX);
   });
 
+  // 2026-12-11 review fix F01 (ring half): Postgres refuses a lone surrogate escape in jsonb, so one
+  // such chat line made every .online report about its speaker answer 500 (relay_failed) for 30 min.
+  // Built with String.fromCharCode so the test file stays pure ASCII.
+  const HI = String.fromCharCode(0xd83d);   // high half of U+1F600
+  const LO = String.fromCharCode(0xde00);   // low half of U+1F600
+  const FFFD = String.fromCharCode(0xfffd);
+  // A lone surrogate does not survive a UTF-8 round trip (it becomes EF BF BD); well-formed text does.
+  const wellFormed = (s: string) => Buffer.from(s, 'utf8').toString('utf8') === s;
+
+  it('stores an unpaired UTF-16 surrogate as U+FFFD and keeps a real pair (review fix F01)', () => {
+    const ring = new TableChatRing();
+    ring.push('T1', ALICE, `abuse line ${HI}`, T0);              // lone high at the end
+    ring.push('T1', ALICE, `${LO} starts low`, T0 + 1);          // lone low at the start
+    ring.push('T1', ALICE, `two ${HI}${HI}${LO} highs`, T0 + 2); // a lone high, then a real pair
+    ring.push('T1', ALICE, `reversed ${LO}${HI}`, T0 + 3);       // a reversed pair = two lone halves
+    ring.push('T1', ALICE, `smile ${HI}${LO}`, T0 + 4);          // a real pair: unchanged
+    ring.push('T1', ALICE, 'plain words', T0 + 5);
+    const texts = ring.linesOf('T1', ALICE, 10, T0 + 10).map((l) => l.text);
+    expect(texts).toEqual([
+      `abuse line ${FFFD}`,
+      `${FFFD} starts low`,
+      `two ${FFFD}${HI}${LO} highs`,
+      `reversed ${FFFD}${FFFD}`,
+      `smile ${HI}${LO}`,
+      'plain words',
+    ]);
+    for (const t of texts) expect(wellFormed(t)).toBe(true);
+    // what the relay serialises carries no lone-surrogate escape (backslash-u-d8xx..dfxx) for Postgres to refuse
+    const json = JSON.stringify({ chat: texts });
+    expect(JSON.parse(json).chat).toEqual(texts);
+    const BS = String.fromCharCode(92);
+    for (const hex of ['d83d', 'de00']) expect(json.toLowerCase()).not.toContain(`${BS}u${hex}`);
+    // control: the raw line does carry that escape
+    expect(JSON.stringify(`abuse line ${HI}`).toLowerCase()).toContain(`${BS}ud83d`);
+  });
+
+  it('a 200-unit cut that splits a pair leaves U+FFFD, still exactly 200 units (review fix F01)', () => {
+    const ring = new TableChatRing();
+    ring.push('T1', ALICE, 'x'.repeat(CHAT_RING_LINE_MAX - 1) + HI + LO, T0);   // 201 units; the cut splits the pair
+    const [line] = ring.linesOf('T1', ALICE, 10, T0);
+    expect(line.text).toHaveLength(CHAT_RING_LINE_MAX);
+    expect(line.text).toBe('x'.repeat(CHAT_RING_LINE_MAX - 1) + FFFD);
+    expect(wellFormed(line.text)).toBe(true);
+  });
+
+  it('wellFormedText is the identity on well-formed text and repeatable (the /g regex keeps no state)', () => {
+    const ok = `gl ${HI}${LO} nh`;
+    expect(wellFormedText(ok)).toBe(ok);
+    expect(wellFormedText('')).toBe('');
+    for (let i = 0; i < 3; i++) expect(wellFormedText(`a${HI}b${LO}c`)).toBe(`a${FFFD}b${FFFD}c`);
+  });
+
   it('past maxTables the table whose LAST line is oldest is dropped', () => {
     const ring = new TableChatRing({ maxTables: 3 });
     ring.push('A', ALICE, 'a1', T0 + 1);
@@ -138,5 +191,32 @@ describe('TableChatRing', () => {
     } finally {
       for (const s of spies) s.mockRestore();
     }
+  });
+});
+
+// Real Postgres (PGlite; runs only with PGLITE_PATH + --experimental-vm-modules, the reportPlayer.test.ts
+// gate): the master stores the relayed chat with JSON.stringify(...) into $N::jsonb. Review fix F01.
+let PGlite: any = null;
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+try { PGlite = process.env.PGLITE_PATH ? require(process.env.PGLITE_PATH).PGlite : null; } catch { PGlite = null; }
+const VM_MODULES = typeof (vm as any).SourceTextModule === 'function';
+const describeDb = PGlite && VM_MODULES ? describe : describe.skip;
+
+describeDb('ring lines as jsonb on Postgres (PGlite; review fix F01)', () => {
+  jest.setTimeout(60_000);
+  let db: any;
+  beforeEach(async () => { db = new PGlite(); });
+  afterEach(async () => { await db.close(); });
+
+  it('a raw lone surrogate is refused as jsonb; the same line out of the ring is stored', async () => {
+    const raw = `abuse line ${String.fromCharCode(0xd83d)}`;
+    await expect(db.query('SELECT $1::jsonb AS v', [JSON.stringify({ chat: [{ text: raw }] })])).rejects.toThrow(/json/i);
+    const ring = new TableChatRing();
+    ring.push('T1', ALICE, raw, T0);
+    ring.push('T1', ALICE, `smile ${String.fromCharCode(0xd83d, 0xde00)}`, T0 + 1);
+    const chat = ring.linesOf('T1', ALICE, 10, T0 + 2).map((l) => ({ text: l.text }));
+    const res = await db.query('SELECT $1::jsonb AS v', [JSON.stringify({ chat })]);
+    expect(res.rows[0].v).toEqual({ chat });
+    expect(chat[0].text).toBe(`abuse line ${String.fromCharCode(0xfffd)}`);
   });
 });
