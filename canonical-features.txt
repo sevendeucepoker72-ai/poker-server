@@ -2893,8 +2893,11 @@ lateRegShortened
 # switch (only '1' is on; ships unset). poker-3d's reportPlayerClient reads a missing getReportConfig answer as
 # enabled:false, so a dropped handler would hide every report entry on .online with no error anywhere.
 # tableChatRing.push( / tableChatRing.linesOf( lock the chat evidence ring's wiring (the chat handler feeds it,
-# the report reads the subject's last 10 lines); wellFormedText (review fix F01) keeps an unpaired UTF-16
-# surrogate out of the ring, so the master's jsonb insert cannot refuse a relayed line.
+# the report reads the subject's last 10 lines). wellFormedText (review fix F01) locks only that the helper
+# EXISTS: tsc also emits the name in its export lines, so this token would still pass if push() stopped
+# calling it. The wiring (push() stores wellFormedText(...), so an unpaired UTF-16 surrogate never reaches the
+# master's jsonb insert) is guarded by tests/tableChatRing.test.ts, "stores an unpaired UTF-16 surrogate as
+# U+FFFD and keeps a real pair (review fix F01)", which runs in the same CI job (review R14, 2026-12-11).
 socket.on('getReportConfig'
 socket.on('reportPlayer'
 reportConfigResult
