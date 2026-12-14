@@ -316,7 +316,7 @@ describe('D1 sign-out revocation — which rows a sign-out (`revokeSignInTokens`
 
   it('src/index.ts (S4): adminKickPlayer revokes the kicked row\'s tokens (awaited) BEFORE dropping any socket', () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.ts'), 'utf8');
-    const at = src.indexOf("socket.on('adminKickPlayer', async (data: { userId: number }) => {");
+    const at = src.indexOf("socket.on('adminKickPlayer', async (data: { userId: number; reason?: string }) => {");
     expect(at).toBeGreaterThan(-1);
     const body = src.slice(at, src.indexOf('\n  });', at));
     // ON-2 (2026-11-26): the gate is the per-action .online admin decision.
@@ -326,7 +326,7 @@ describe('D1 sign-out revocation — which rows a sign-out (`revokeSignInTokens`
     expect(adminGateAt).toBeGreaterThan(-1);
     expect(revokeAt).toBeGreaterThan(adminGateAt);
     expect(disconnectAt).toBeGreaterThan(revokeAt);
-    expect(body).toContain("auditLog(auth.username, 'ADMIN_KICK', { targetUserId, tokenRevocation: revocation });");
+    expect(body).toContain("auditLog(auth.username, 'ADMIN_KICK', { targetUserId, tokenRevocation: revocation, reason }, { printed: { targetUserId, tokenRevocation: revocation, reasonGiven } });");
   });
 });
 

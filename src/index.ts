@@ -114,6 +114,12 @@ import {
   handleMasterMergeFold, ensureMasterMergeFoldTable, fetchMasterArchived, masterMergeFoldStats, logId,
   MASTER_MERGE_FOLD_ROUTE, MIN_FOLD_KEY_LENGTH, type FoldResult, type MasterMergeFoldDeps,
 } from './auth/masterMergeFold';
+// 2026-12-11 (player discipline step 9, P9-SPEC.md 5.2) - the .online local-ban mirror outbox
+// (local_ban_mirrors -> the master's POST /discipline/online-local-ban/internal).
+import {
+  ensureLocalBanMirrorTable, enqueueMirror, drainLocalBanMirrors, cleanReason, cleanRequiredReason,
+  readBanState, latestMirrorOf, latestMirrorByUser, mirrorCounters, type DrainDeps, type BanState,
+} from './auth/localBanMirror';
 // 2026-11-26 (players/profiles build, R-8 / ON-2) - the ONE cached fetch of the master's
 // /users/:id/me (service shape) and the per-action .online admin decision (DEC-21 (a)).
 import { fetchMasterMe, masterMe } from './auth/masterMe';
@@ -125,7 +131,7 @@ import { setListableMasterStatusFilter, listableMasterStatusFilterOn } from './s
 import {
   createPlayStatusClient, createAssertPlayable, resolveSessionMasterId, masterIdFromStats,
   resolveGuestPlayEnabled, guestRegisterRefusal, partitionSuspendedRegistrants,
-  createLoginTracker, seatRestoreAction, PLAYER_SUSPENDED_MESSAGE, DEFAULT_LOGIN_WAIT_MS,
+  createLoginTracker, seatRestoreAction, PLAYER_SUSPENDED_MESSAGE, LOCAL_BAN_MESSAGE, DEFAULT_LOGIN_WAIT_MS,
   findSuspendedRegistrants, removeSuspendedRegistrants, cancelIfTooFewEligibleAfterScreen, planHandStartGate, HAND_GATE_MAX_STATUS_AGE_MS,
   // 2026-12-11 (discipline step 5, scopes) — the prize-event / Code / chat gates.
   prizeEventRefusal, chatRefusal, conductRefusal, refusalMessageFromBody, CHAT_GATE_MAX_STATUS_AGE_MS,
@@ -1422,6 +1428,9 @@ const DURABLE_AUDIT_ACTIONS = new Set([
   // master's results carry no reason, so this row is the only durable "why"). The
   // 3-hand warning stays stdout-only (many per night).
   'TOURNAMENT_SIT_OUT_REMOVED',
+  // 2026-12-11 (player discipline step 9) — "Add to main record": a site admin mirrors an
+  // existing .online ban to the main record (rare; the durable row keeps reason + mirrorKey).
+  'LOCAL_BAN_MIRROR_BACKFILL',
 ]);
 let _auditTableReady = false;
 async function _ensureAuditTable(): Promise<void> {
@@ -2435,6 +2444,19 @@ const loadLocalStats = async (userId: number): Promise<unknown> => {
 async function resolveMasterId(socket: Socket): Promise<string | null> {
   return resolveSessionMasterId(authSessions.get(socket.id), loadLocalStats);
 }
+
+// 2026-12-11 (player discipline step 9, P9-SPEC.md 5.2) — the local-ban mirror outbox. Ready
+// once the boot DDL (ensureLocalBanMirrorTable) ran; until then a ban / unban still works and
+// answers mirror 'enqueue_failed' (the dashboard's "Add to main record" catches it up later).
+// The drain needs INTERNAL_NOTIFY_TOKEN (unset: rows stay pending; health playGate.internalTokenConfigured).
+let localBanMirrorReady = false;
+const localBanMirrorDeps = (): DrainDeps => ({
+  db: getPool(),
+  fetch: (url, init) => fetch(url, init),
+  baseUrl: () => process.env.MASTER_API_URL || 'https://poker-prod-api-azeg4kcklq-uc.a.run.app/poker-api',
+  token: () => process.env.INTERNAL_NOTIFY_TOKEN || '',
+  now: () => Date.now(),
+});
 
 const assertPlayableForSocket = createAssertPlayable({
   getSession: (socketId) => authSessions.get(socketId),
@@ -3533,6 +3555,15 @@ app.get('/api/health', async (_req, res) => {
         masterMe: masterMe.stats(),
         // The legacy admin seed retirement (RETIRE_LEGACY_ADMIN_SEED boot op; counts only).
         seedRetire: { ...seedRetireStats },
+      })),
+      // 2026-12-11 (player discipline step 9, P9-SPEC.md 5.4) — the .online local-ban mirror
+      // outbox (local_ban_mirrors -> the master's /discipline/online-local-ban/internal).
+      // Counters since boot + the last drain's pending count; no ids. tableReady:false = the
+      // boot DDL failed (bans still work; mirrors wait for the next boot). A climbing
+      // pendingSeen with internalTokenConfigured:false = no token (nothing is sent).
+      localBanMirror: healthSection('localBanMirror', () => ({
+        ...mirrorCounters(),
+        tableReady: localBanMirrorReady,
       })),
       // 2026-10-07 — play gate (game suspensions + no-account play). Counters
       // only, no ids. `guestPlayEnabled:true` = the emergency rollback switch
@@ -18338,7 +18369,7 @@ Give feedback in this JSON format:
       // nowhere: refused before any session, seat restore or progress push.
       if (localUser.banned) {
         failLogin(socket, {
-          code: 'player_suspended', message: PLAYER_SUSPENDED_MESSAGE, via: 'oauthLogin', requestId,
+          code: 'player_suspended', message: LOCAL_BAN_MESSAGE, via: 'oauthLogin', requestId,
           detail: { local_user_id: localUser.id, banned: true },
         });
         return;
@@ -18651,9 +18682,9 @@ Give feedback in this JSON format:
         // AUTH-12 (2026-10-11) — a BANNED row signs in nowhere (the legacy
         // HS256 branch below already refuses one in getUserFromToken).
         if (_tlLocalUser.banned) {
-          socket.emit('tokenLoginResult', { success: false, message: PLAYER_SUSPENDED_MESSAGE });
+          socket.emit('tokenLoginResult', { success: false, message: LOCAL_BAN_MESSAGE });
           failLogin(socket, {
-            code: 'player_suspended', message: PLAYER_SUSPENDED_MESSAGE, via: 'tokenLogin', requestId: tlRequestId,
+            code: 'player_suspended', message: LOCAL_BAN_MESSAGE, via: 'tokenLogin', requestId: tlRequestId,
             detail: { local_user_id: _tlLocalUser.id, banned: true }, onlyWhenAttributed: true,
           });
           return;
@@ -19097,6 +19128,16 @@ Give feedback in this JSON format:
     // working handler) was unreachable. `id` is what the force-close button
     // passes back as tableId.
     const adminTableList = tableManager.getTableList();
+    // 2026-12-11 (player discipline step 9, P9-SPEC.md 5.3) — every local account's newest
+    // mirror row (the drawer's "On their main record" line). Present only once the table is
+    // ready; {} on a read failure (logged), so the dashboard says "Not on their main record".
+    let localBanMirrors: Record<string, unknown> | undefined;
+    if (localBanMirrorReady) {
+      try { localBanMirrors = await latestMirrorByUser(getPool()); } catch (e: any) {
+        localBanMirrors = {};
+        console.warn(`[local-ban-mirror] ${JSON.stringify({ event: 'local_ban_mirror_list_failed', code: String(e?.code || 'error').slice(0, 40) })}`);
+      }
+    }
     socket.emit('adminStats', {
       totalUsers: await getTotalUsers(),
       activeConnections: io.engine.clientsCount,
@@ -19122,6 +19163,8 @@ Give feedback in this JSON format:
       economy: { ...economyStats, progressRecords: progressionManager.size },
       // 2026-10-12 — same-network seats at one table (newest first; public seat names).
       sameNetworkSeats: [...sameNetworkSeats].reverse(),
+      // 2026-12-11 (player discipline step 9) — users[] items carry masterUserId + banKind (getAllUsers).
+      ...(localBanMirrors ? { localBanMirrors } : {}),
     });
   });
 
@@ -19189,7 +19232,17 @@ Give feedback in this JSON format:
     }
   });
 
-  socket.on('banUser', async (data: { userId: number }) => {
+  // 2026-12-11 (player discipline step 9, P9-SPEC.md 5.3) — the four .online emergency tools
+  // (banUser, unbanUser, adminIPBan, adminKickPlayer) take an optional staff-only `reason`
+  // (cleanReason: none -> NO_REASON_TEXT, an older dashboard sends {userId} only; > 500 chars ->
+  // reason_too_long) and refuse a bad id (invalid_user) before any side effect. A ban / unban is
+  // written LOCALLY FIRST and never waits for the master; then ONE local_ban_mirrors row is
+  // queued (src/auth/localBanMirror.ts) and drained in the background to the master's main record
+  // (a note there; owner default 2026-12-14). The answers say what happened to the mirror:
+  // 'queued' | 'not_linked' | 'actor_not_linked' | 'enqueue_failed' ('not_needed' for an unban of
+  // a row that is not banned). The reason goes to the durable audit row only; the stdout line
+  // carries ids, counts, reasonGiven and the mirror status (never the reason, never an IP).
+  socket.on('banUser', async (data: { userId: number; reason?: string }) => {
     const auth = authSessions.get(socket.id);
     const adminGate = await onlineAdminGate(auth);
     if (!auth || !adminGate.allowed) {
@@ -19210,6 +19263,16 @@ Give feedback in this JSON format:
     // leaves that table the way the IP-ban's does (handlePlayerLeave — its
     // extra-table cash seats are cashed out to him too).
     const banTargetId = Number(data?.userId);
+    if (!Number.isInteger(banTargetId) || banTargetId <= 0) {
+      socket.emit('userBanned', { success: false, userId: data?.userId ?? null, code: 'invalid_user', error: 'Pick a player first.' });
+      return;
+    }
+    const banReason = cleanReason(data?.reason);
+    if (!banReason.ok) {
+      socket.emit('userBanned', { success: false, userId: banTargetId, code: 'reason_too_long', error: 'The reason is longer than 500 characters.' });
+      return;
+    }
+    const actorMasterId = await resolveMasterId(socket);
     const banAccount = Number.isInteger(banTargetId) && banTargetId > 0
       ? await adminRemovalTargetAccount(banTargetId, socketsForUser(banTargetId)) : null;
     let seatedDisqualified = 0;
@@ -19226,23 +19289,121 @@ Give feedback in this JSON format:
         console.error('[banUser] away tournament entries:', e?.message || e);
       }
     }
+    // The ban itself (AFTER the disqualifications, as before). Its result is checked now: a
+    // failed write used to answer "banned" anyway. Saved -> the mirror row (master id: the
+    // session's attested id, its stats stamp, else the row's stats.masterUserId).
+    const banSaved = await banUserDB(banTargetId);
+    let banMirror: string | null = null;
+    let banMirrorKey: string | null = null;
+    if (banSaved) {
+      try {
+        if (!localBanMirrorReady) throw new Error('table_not_ready');
+        const queued = await enqueueMirror(getPool(), {
+          op: 'ban', via: 'ban', localUserId: banTargetId, masterUserId: banAccount?.masterUserId ?? null,
+          actorLocalUserId: auth.userId, actorMasterId, reason: banReason.reason, localAt: new Date().toISOString(),
+        });
+        banMirrorKey = queued.mirrorKey;
+        banMirror = queued.status === 'pending' ? 'queued' : queued.status;
+        if (queued.status === 'pending') void drainLocalBanMirrors(localBanMirrorDeps());
+      } catch (e: any) {
+        banMirror = 'enqueue_failed';
+        console.error(`[local-ban-mirror] ${JSON.stringify({
+          event: 'local_ban_mirror_enqueue_failed', localUserId: banTargetId, op: 'ban',
+          code: e?.message === 'table_not_ready' ? 'table_not_ready' : String(e?.code || 'error').slice(0, 40),
+        })}`);
+      }
+    }
+    // ONE BAN_USER row (moved after the write so it carries the outcome); never a second one.
     auditLog(auth.username, 'BAN_USER', {
-      targetUserId: data.userId, seatedTournamentEntriesDisqualified: seatedDisqualified, awayTournamentEntriesDisqualified: awayDisqualified,
+      targetUserId: banTargetId, seatedTournamentEntriesDisqualified: seatedDisqualified, awayTournamentEntriesDisqualified: awayDisqualified,
+      banSaved: banSaved === true, reason: banReason.reason, mirrorKey: banMirrorKey, mirror: banMirror,
+    }, {
+      printed: {
+        targetUserId: banTargetId, seatedTournamentEntriesDisqualified: seatedDisqualified, awayTournamentEntriesDisqualified: awayDisqualified,
+        banSaved: banSaved === true, reasonGiven: banReason.given, mirror: banMirror,
+      },
     });
-    await banUserDB(data.userId);
-    socket.emit('userBanned', { userId: data.userId });
+    if (!banSaved) {
+      socket.emit('userBanned', { success: false, userId: banTargetId, code: 'ban_not_saved', error: 'The ban was not saved. Try again.' });
+      return;
+    }
+    socket.emit('userBanned', { success: true, userId: banTargetId, mirror: banMirror });
   });
 
-  socket.on('unbanUser', async (data: { userId: number }) => {
+  socket.on('unbanUser', async (data: { userId: number; reason?: string }) => {
     const auth = authSessions.get(socket.id);
     const adminGate = await onlineAdminGate(auth);
     if (!auth || !adminGate.allowed) {
       socket.emit('error', { message: 'Access denied', code: adminGate.reason });
       return;
     }
-    auditLog(auth.username, 'UNBAN_USER', { targetUserId: data.userId });
-    unbanUserDB(data.userId);
-    socket.emit('userUnbanned', { userId: data.userId });
+    // 2026-12-11 (player discipline step 9) — read the row FIRST: a merge tombstone and the
+    // retired admin seed are never unbanned (that would revive a merged-away / retired login);
+    // a row that is not banned needs nothing. The unban write is AWAITED and checked (it was
+    // fire-and-forget). Its mirror sends the row's own stats.masterUserId (a banned account
+    // has no live session left to read it from).
+    const targetUserId = Number(data?.userId);
+    if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
+      socket.emit('userUnbanned', { success: false, userId: data?.userId ?? null, code: 'invalid_user', error: 'Pick a player first.' });
+      return;
+    }
+    const unbanReason = cleanReason(data?.reason);
+    if (!unbanReason.ok) {
+      socket.emit('userUnbanned', { success: false, userId: targetUserId, code: 'reason_too_long', error: 'The reason is longer than 500 characters.' });
+      return;
+    }
+    const actorMasterId = await resolveMasterId(socket);
+    let banState: BanState;
+    try {
+      banState = await readBanState(getPool(), targetUserId);
+    } catch (e: any) {
+      console.error(`[local-ban-mirror] ${JSON.stringify({ event: 'local_ban_state_read_failed', localUserId: targetUserId, op: 'unban', code: String(e?.code || 'error').slice(0, 40) })}`);
+      socket.emit('userUnbanned', { success: false, userId: targetUserId, code: 'unban_not_saved', error: 'The unban was not saved. Try again.' });
+      return;
+    }
+    if (banState.kind === 'merged' || banState.kind === 'retired') {
+      auditLog(auth.username, 'UNBAN_REFUSED_SYSTEM_BAN', { targetUserId, banKind: banState.kind });
+      socket.emit('userUnbanned', {
+        success: false, userId: targetUserId, code: 'system_ban', error: 'This account was closed by an account merge or retired. It stays banned.',
+      });
+      return;
+    }
+    if (!banState.banned) {
+      auditLog(auth.username, 'UNBAN_USER', {
+        targetUserId, wasBanned: false, unbanSaved: false, reason: unbanReason.reason, mirrorKey: null, mirror: 'not_needed',
+      }, { printed: { targetUserId, wasBanned: false, unbanSaved: false, reasonGiven: unbanReason.given, mirror: 'not_needed' } });
+      socket.emit('userUnbanned', { success: true, userId: targetUserId, mirror: 'not_needed' });
+      return;
+    }
+    const unbanSaved = await unbanUserDB(targetUserId);
+    let unbanMirror: string | null = null;
+    let unbanMirrorKey: string | null = null;
+    if (unbanSaved) {
+      try {
+        if (!localBanMirrorReady) throw new Error('table_not_ready');
+        const queued = await enqueueMirror(getPool(), {
+          op: 'unban', via: 'unban', localUserId: targetUserId, masterUserId: banState.masterUserId,
+          actorLocalUserId: auth.userId, actorMasterId, reason: unbanReason.reason, localAt: new Date().toISOString(),
+        });
+        unbanMirrorKey = queued.mirrorKey;
+        unbanMirror = queued.status === 'pending' ? 'queued' : queued.status;
+        if (queued.status === 'pending') void drainLocalBanMirrors(localBanMirrorDeps());
+      } catch (e: any) {
+        unbanMirror = 'enqueue_failed';
+        console.error(`[local-ban-mirror] ${JSON.stringify({
+          event: 'local_ban_mirror_enqueue_failed', localUserId: targetUserId, op: 'unban',
+          code: e?.message === 'table_not_ready' ? 'table_not_ready' : String(e?.code || 'error').slice(0, 40),
+        })}`);
+      }
+    }
+    auditLog(auth.username, 'UNBAN_USER', {
+      targetUserId, wasBanned: true, unbanSaved: unbanSaved === true, reason: unbanReason.reason, mirrorKey: unbanMirrorKey, mirror: unbanMirror,
+    }, { printed: { targetUserId, wasBanned: true, unbanSaved: unbanSaved === true, reasonGiven: unbanReason.given, mirror: unbanMirror } });
+    if (!unbanSaved) {
+      socket.emit('userUnbanned', { success: false, userId: targetUserId, code: 'unban_not_saved', error: 'The unban was not saved. Try again.' });
+      return;
+    }
+    socket.emit('userUnbanned', { success: true, userId: targetUserId, mirror: unbanMirror });
   });
 
   // ── Batch 5 (2026-07-01): real backends for the .online AdminDashboard
@@ -19293,11 +19454,25 @@ Give feedback in this JSON format:
     }
   });
 
-  socket.on('adminKickPlayer', async (data: { userId: number }) => {
+  socket.on('adminKickPlayer', async (data: { userId: number; reason?: string }) => {
     const auth = authSessions.get(socket.id);
     const adminGate = await onlineAdminGate(auth);
     if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     const targetUserId = Number(data?.userId);
+    // 2026-12-11 (player discipline step 9) — the dashboard's confirm sheet sends an OPTIONAL
+    // staff-only reason. A kick is not a ban: no mirror; the reason stays in the durable
+    // ADMIN_KICK row (the stdout line says only whether one was given).
+    if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
+      socket.emit('adminKickResult', { success: false, userId: data?.userId ?? null, code: 'invalid_user', error: 'Pick a player first.' });
+      return;
+    }
+    const kickReason = cleanReason(data?.reason);
+    if (!kickReason.ok) {
+      socket.emit('adminKickResult', { success: false, userId: targetUserId, code: 'reason_too_long', error: 'The reason is longer than 500 characters.' });
+      return;
+    }
+    const reason = kickReason.reason;
+    const reasonGiven = kickReason.given;
     // 2026-10-09 (S4) — revoke the kicked row's resume + legacy tokens FIRST
     // (users.token_version bump, AWAITED, before any socket is dropped):
     // otherwise the kicked 'Play Online' client reconnects and its
@@ -19308,7 +19483,7 @@ Give feedback in this JSON format:
     const revocation: TokenRevocationOutcome | 'invalid_user' = Number.isInteger(targetUserId) && targetUserId > 0
       ? await revokeTokensOnSignOut(targetUserId, 'admin_kick')
       : 'invalid_user';
-    auditLog(auth.username, 'ADMIN_KICK', { targetUserId, tokenRevocation: revocation });
+    auditLog(auth.username, 'ADMIN_KICK', { targetUserId, tokenRevocation: revocation, reason }, { printed: { targetUserId, tokenRevocation: revocation, reasonGiven } });
     // P-k (S2 protocol, round 6) — a KICK acts only on the table it targets:
     // the request's optional `tournamentId` / `tableId` (a cash table → no
     // tournament), else (the admin dashboard sends only {userId}) each kicked
@@ -19345,11 +19520,24 @@ Give feedback in this JSON format:
     socket.emit('adminKickResult', { success: true, userId: targetUserId, kicked, tokensRevoked: revocation === 'revoked', awayTournamentEntriesDisqualified: awayDisqualified });
   });
 
-  socket.on('adminIPBan', async (data: { userId: number }) => {
+  socket.on('adminIPBan', async (data: { userId: number; reason?: string }) => {
     const auth = authSessions.get(socket.id);
     const adminGate = await onlineAdminGate(auth);
     if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
     const targetUserId = Number(data?.userId);
+    // 2026-12-11 (player discipline step 9) — bad id / too-long reason refused before any side
+    // effect; the account-ban write is checked (banSaved) and, saved, mirrored like banUser
+    // (via 'ip_ban'). The IPs stay in the durable ADMIN_IP_BAN row only (stdout: ipCount).
+    if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
+      socket.emit('adminIPBanResult', { success: false, userId: data?.userId ?? null, code: 'invalid_user', error: 'Pick a player first.' });
+      return;
+    }
+    const ipBanReason = cleanReason(data?.reason);
+    if (!ipBanReason.ok) {
+      socket.emit('adminIPBanResult', { success: false, userId: targetUserId, code: 'reason_too_long', error: 'The reason is longer than 500 characters.' });
+      return;
+    }
+    const actorMasterId = await resolveMasterId(socket);
     // Ban the account (persistent) AND block its current IP(s) for this process
     // lifetime, then kick every live socket. A durable IP ban belongs in the
     // master admin; this is the in-game incident-response tool.
@@ -19373,10 +19561,110 @@ Give feedback in this JSON format:
       }
     }
     // Account ban is the reliable effect; the IP block is best-effort (shared
-    // NAT / proxy IPs can over-match — noted for the admin).
-    try { await banUserDB(targetUserId); } catch {}
-    auditLog(auth.username, 'ADMIN_IP_BAN', { targetUserId, ips, awayTournamentEntriesDisqualified: awayDisqualified });
-    socket.emit('adminIPBanResult', { success: true, userId: targetUserId, ipsBanned: ips.length, awayTournamentEntriesDisqualified: awayDisqualified });
+    // NAT / proxy IPs can over-match — noted for the admin). banUserDB catches its
+    // own errors and answers false (authManager.ts), so its result is the outcome.
+    const banSaved = await banUserDB(targetUserId);
+    let ipBanMirror: string | null = null;
+    let ipBanMirrorKey: string | null = null;
+    if (banSaved) {
+      try {
+        if (!localBanMirrorReady) throw new Error('table_not_ready');
+        const queued = await enqueueMirror(getPool(), {
+          op: 'ban', via: 'ip_ban', localUserId: targetUserId, masterUserId: banAccount?.masterUserId ?? null,
+          actorLocalUserId: auth.userId, actorMasterId, reason: ipBanReason.reason, localAt: new Date().toISOString(),
+        });
+        ipBanMirrorKey = queued.mirrorKey;
+        ipBanMirror = queued.status === 'pending' ? 'queued' : queued.status;
+        if (queued.status === 'pending') void drainLocalBanMirrors(localBanMirrorDeps());
+      } catch (e: any) {
+        ipBanMirror = 'enqueue_failed';
+        console.error(`[local-ban-mirror] ${JSON.stringify({
+          event: 'local_ban_mirror_enqueue_failed', localUserId: targetUserId, op: 'ban',
+          code: e?.message === 'table_not_ready' ? 'table_not_ready' : String(e?.code || 'error').slice(0, 40),
+        })}`);
+      }
+    }
+    auditLog(auth.username, 'ADMIN_IP_BAN', {
+      targetUserId, ips, awayTournamentEntriesDisqualified: awayDisqualified,
+      banSaved: banSaved === true, reason: ipBanReason.reason, mirrorKey: ipBanMirrorKey, mirror: ipBanMirror,
+    }, {
+      printed: {
+        targetUserId, ipCount: ips.length, awayTournamentEntriesDisqualified: awayDisqualified,
+        banSaved: banSaved === true, reasonGiven: ipBanReason.given, mirror: ipBanMirror,
+      },
+    });
+    socket.emit('adminIPBanResult', {
+      success: true, userId: targetUserId, ipsBanned: ips.length, awayTournamentEntriesDisqualified: awayDisqualified,
+      banSaved: banSaved === true, ...(ipBanMirror ? { mirror: ipBanMirror } : {}),
+    });
+  });
+
+  // 2026-12-11 (player discipline step 9, P9-SPEC.md 5.3) — "Add to main record": a site admin
+  // mirrors an EXISTING .online ban (every ban made before step 9, the chip-velocity auto-ban)
+  // to the main record. The reason is REQUIRED here (no older dashboard sends this event). The
+  // site admin pressing it is the actor. Never for a merge tombstone or the retired admin seed.
+  socket.on('adminMirrorLocalBan', async (data: { userId: number; reason?: string }) => {
+    const auth = authSessions.get(socket.id);
+    const adminGate = await onlineAdminGate(auth);
+    if (!auth || !adminGate.allowed) { socket.emit('error', { message: 'Access denied', code: adminGate.reason }); return; }
+    const targetUserId = Number(data?.userId);
+    const answer = (frame: Record<string, unknown>): void => { socket.emit('adminMirrorLocalBanResult', frame); };
+    if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
+      answer({ success: false, userId: data?.userId ?? null, code: 'invalid_user', error: 'Pick a player first.' });
+      return;
+    }
+    const why = cleanRequiredReason(data?.reason);
+    if (!why.ok) {
+      answer({
+        success: false, userId: targetUserId, code: why.code,
+        error: why.code === 'reason_required' ? 'Say why (staff only).' : 'The reason is longer than 500 characters.',
+      });
+      return;
+    }
+    if (!localBanMirrorReady) {
+      answer({ success: false, userId: targetUserId, code: 'mirror_unavailable', error: 'Adding to the main record is not available right now. Try again later.' });
+      return;
+    }
+    try {
+      const state = await readBanState(getPool(), targetUserId);
+      if (!state.banned) {
+        answer({ success: false, userId: targetUserId, code: 'not_banned', error: 'This account is not banned on .online.' });
+        return;
+      }
+      if (state.kind === 'merged' || state.kind === 'retired') {
+        answer({ success: false, userId: targetUserId, code: 'system_ban', error: 'This account was closed by an account merge or retired. It stays banned.' });
+        return;
+      }
+      if (!state.masterUserId) {
+        answer({ success: false, userId: targetUserId, code: 'not_linked', error: 'This .online account is not linked to an American Pub Poker account.' });
+        return;
+      }
+      const actorMasterId = await resolveMasterId(socket);
+      if (!actorMasterId) {
+        answer({
+          success: false, userId: targetUserId, code: 'actor_not_linked',
+          error: 'Your .online admin session is not linked to your American Pub Poker account. Sign out and back in, then try again.',
+        });
+        return;
+      }
+      const latest = await latestMirrorOf(getPool(), targetUserId);
+      if (latest && latest.op === 'ban' && (latest.status === 'pending' || latest.status === 'sent')) {
+        answer({ success: false, userId: targetUserId, code: 'already_mirrored', error: 'It is already on their main record.' });
+        return;
+      }
+      const queued = await enqueueMirror(getPool(), {
+        op: 'ban', via: 'backfill', localUserId: targetUserId, masterUserId: state.masterUserId,
+        actorLocalUserId: auth.userId, actorMasterId, reason: why.reason, localAt: null,
+      });
+      auditLog(auth.username, 'LOCAL_BAN_MIRROR_BACKFILL', {
+        targetUserId, reason: why.reason, mirrorKey: queued.mirrorKey, status: queued.status,
+      }, { printed: { targetUserId, reasonGiven: true, status: queued.status } });
+      if (queued.status === 'pending') void drainLocalBanMirrors(localBanMirrorDeps());
+      answer({ success: true, userId: targetUserId, mirror: queued.status === 'pending' ? 'queued' : queued.status });
+    } catch (e: any) {
+      console.error(`[local-ban-mirror] ${JSON.stringify({ event: 'local_ban_mirror_backfill_failed', localUserId: targetUserId, code: String(e?.code || 'error').slice(0, 40) })}`);
+      answer({ success: false, userId: targetUserId, code: 'mirror_unavailable', error: 'Adding to the main record is not available right now. Try again later.' });
+    }
   });
 
   socket.on('adminToggleAdmin', async (data: { userId: number }) => {
@@ -20812,10 +21100,13 @@ Give feedback in this JSON format:
       if (joinGate) { emitPlayRefusal(socket, joinGate); return; }
       // Local .online ban — moved up here 2026-10-07 for the same reason: it
       // used to run AFTER the old seat was left and an AI was stood up.
+      // 2026-12-11 (player discipline step 9): the C5 refusal frame (code
+      // player_suspended + LOCAL_BAN_MESSAGE), so poker-3d shows the refusal
+      // notice and clears its pending join (was a codeless 'Your account has been banned').
       {
         const authForBan = authSessions.get(socket.id);
         if (authForBan && await isUserBanned(authForBan.userId)) {
-          socket.emit('error', { message: 'Your account has been banned' });
+          emitPlayRefusal(socket, { code: 'player_suspended', message: LOCAL_BAN_MESSAGE });
           return;
         }
       }
@@ -22299,7 +22590,7 @@ Give feedback in this JSON format:
         }
         // AUTH-12 (2026-10-11) — a BANNED row signs in nowhere.
         if (localUser.banned) {
-          failTicket('player_suspended', PLAYER_SUSPENDED_MESSAGE, { local_user_id: localUser.id, banned: true });
+          failTicket('player_suspended', LOCAL_BAN_MESSAGE, { local_user_id: localUser.id, banned: true });
           return;
         }
 
@@ -22921,7 +23212,7 @@ Give feedback in this JSON format:
         // set on the dead socket and stop before the AI eviction and buy-in.
         if (loginSocketGone(socket, 'joinWithWaitlistContext', 'auth_bootstrap', { localUserId: wlBootstrapSession?.userId })) return;
         if (wlBootstrapBanned) {
-          failWaitlist('player_suspended', PLAYER_SUSPENDED_MESSAGE);
+          failWaitlist('player_suspended', LOCAL_BAN_MESSAGE);
           return;
         }
 
@@ -28761,6 +29052,8 @@ function tournamentEntryOutcomeOfAccount(
  * restore (refuseSeatRestoreIfBarred) refuse it with code 'player_suspended',
  * like a master suspension. Fails OPEN on a DB error (logged), like the play
  * gate's suspension lookup — the ban's own disqualification already ran.
+ * 2026-12-11 (player discipline step 9): the sentence is LOCAL_BAN_MESSAGE (.online
+ * only), never the master's "any games" sentence; the code stays player_suspended.
  */
 async function bannedAccountRefusal(userId: number, where: string): Promise<PlayRefusal | null> {
   try {
@@ -28770,7 +29063,7 @@ async function bannedAccountRefusal(userId: number, where: string): Promise<Play
     return null;
   }
   console.warn(`[play-gate] ${JSON.stringify({ event: 'banned_account_refused', where, localUserId: userId })}`);
-  return { code: 'player_suspended', message: PLAYER_SUSPENDED_MESSAGE };
+  return { code: 'player_suspended', message: LOCAL_BAN_MESSAGE };
 }
 
 const RETURN_NO_SEAT_MESSAGE = 'You have no seat waiting in a running tournament.';
@@ -34628,6 +34921,17 @@ initDB().then(async () => {
     await ensureMasterMergeFoldTable(getPool());
   } catch (e: any) {
     console.error('[master-merge-fold] ensureMasterMergeFoldTable failed (folds refuse until a boot succeeds):', e?.message || e);
+  }
+  // 2026-12-11 (player discipline step 9, P9-SPEC.md 5.2) - the .online local-ban mirror outbox
+  // (local_ban_mirrors). A ban never waits for it. Drained every 60 s, once 30 s after boot and
+  // on every enqueue (single-flight; rows leased, so a second instance never sends one twice).
+  try { await ensureLocalBanMirrorTable(getPool()); localBanMirrorReady = true; } catch (e: any) {
+    console.error('[local-ban-mirror] table create failed (bans still work; mirrors wait for the next boot):', e?.message || e);
+  }
+  if (localBanMirrorReady) {
+    setInterval(() => { void drainLocalBanMirrors(localBanMirrorDeps()); }, 60_000).unref?.();
+    const firstDrain = setTimeout(() => { void drainLocalBanMirrors(localBanMirrorDeps()); }, 30_000);
+    if (typeof firstDrain.unref === 'function') firstDrain.unref();
   }
   // 2026-11-26 (players/profiles build, ON-3, owner DEC-8 (a)) - .online keeps each linked
   // row's WEBSITE account status (users.master_status) and the public lists follow it. The

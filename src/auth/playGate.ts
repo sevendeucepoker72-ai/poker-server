@@ -38,6 +38,7 @@
  *
  * Wire contract (C5) shared with poker-3d — keep these strings EXACT:
  *   code 'player_suspended' → PLAYER_SUSPENDED_MESSAGE
+ *   code 'player_suspended' → LOCAL_BAN_MESSAGE        (a locally BANNED account; discipline step 9)
  *   code 'login_required'   → LOGIN_REQUIRED_MESSAGE   (no master id on the session)
  *   code 'guest_disabled'   → LOGIN_REQUIRED_MESSAGE   (guest `register` refused)
  *
@@ -68,6 +69,15 @@ import { parseStatsColumn } from './loginIdentity';
 
 /** Owner wording, verbatim. Same sentence as the master API's PLAYER_MESSAGE. */
 export const PLAYER_SUSPENDED_MESSAGE = 'You are suspended from playing any games with American Pub Poker.';
+
+/**
+ * A locally BANNED .online account (banUser / adminIPBan / the chip-velocity auto-ban:
+ * users.banned). .online only: never "any games" (2026-12-11, player discipline step 9,
+ * P9-SPEC.md 5.1). Code stays 'player_suspended' everywhere (poker-3d treats it as a
+ * definitive refusal and shows the server's text). PLAYER_SUSPENDED_MESSAGE above is kept
+ * for the MASTER suspension sites. Owner approves this sentence before the poker-server push.
+ */
+export const LOCAL_BAN_MESSAGE = 'Your access to americanpubpoker.online is blocked. Message Support in the American Pub Poker app.';
 /** Shown when a socket has no American Pub Poker account behind it. */
 export const LOGIN_REQUIRED_MESSAGE = 'Sign in with your American Pub Poker account to play.';
 

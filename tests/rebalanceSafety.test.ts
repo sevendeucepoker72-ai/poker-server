@@ -48,6 +48,7 @@ import { qualifierBlindLevels } from '../src/game/qualifierSchedule';
 // 2026-11-21 (Online League) — startQualifierTournament reads the event config (its name, tables, level length).
 import { qualifierEventConfig } from '../src/game/qualifierSchedule';
 import { planHandStartGate, masterIdFromStats, resolveSessionMasterId, HAND_GATE_MAX_STATUS_AGE_MS } from '../src/auth/playGate';
+import { cleanReason, NO_REASON_TEXT } from '../src/auth/localBanMirror';
 import { OmahaTable } from '../src/game/variants/OmahaTable';
 import { SevenStudTable } from '../src/game/variants/SevenStudTable';
 import { SRC, slice, fnSrc, handlerSrc, load, flush, deferred, SEAT_TEARDOWN_SRC, SEAT_SESSION_FOR_SRC, SEAT_RESTORE_SRC, JOIN_PRECHECK_SRC } from './helpers/indexSource';
@@ -250,6 +251,8 @@ function world(opts: {
   const logs: string[] = [];
   const scheduled: string[] = [];
   const pendingAutoStartTimers = new Map<string, any>();
+  // 2026-12-11 (player discipline step 9) — every enqueueMirror call of the ban handlers.
+  const mirrorCalls: any[] = [];
   const scope: Record<string, unknown> = {
     tournamentTables, tournamentManager: tm, qualifierTournaments: new Map(),
     // 2026-10-24 (Sit & Go fix-all F14) — the durable result rows: a DB side effect, inert in this world.
@@ -295,6 +298,12 @@ function world(opts: {
     // tests the hooks); no qualifier table here, so no voice forced off (qualifierVoiceOff.test.ts).
     broadcastFeed: null,
     forceVoiceOffAtQualifierTable: () => 0,
+    // 2026-12-11 (player discipline step 9, P9-SPEC.md 5.3) — the ban handlers' reason + mirror
+    // outbox: the REAL cleanReason, a recording enqueueMirror (its INSERT is covered by
+    // tests/localBanMirror.test.ts), no drain, the acting admin's master id, the table ready.
+    cleanReason,
+    enqueueMirror: async (_db: unknown, input: unknown) => { mirrorCalls.push(input); return { mirrorKey: 'mk-test', status: 'pending' }; },
+    drainLocalBanMirrors: async () => {}, resolveMasterId: async () => 'm-admin', localBanMirrorReady: true,
     ...(opts.scope || {}),
   };
   const { exports: m, stubbed } = load(compile(opts.over), scope, `{
@@ -359,7 +368,7 @@ function world(opts: {
   return {
     m, stubbed, tm, tid, tables, tournamentTables, reservedSeats, playerSessions, authSessions, multiTableSessions, spectators,
     live, statusCache, audits, credits, logs, scheduled, pendingAutoStartTimers, mkSocket, seatLive, seatsOf, seatless, chipsInPlay, couldNotPlace,
-    wireSocket,
+    wireSocket, mirrorCalls,
   };
 }
 
@@ -3251,9 +3260,65 @@ describe('P-f gap / P-k — IP-ban and banUser disqualify his AWAY entries (neve
       d: expect.objectContaining({ via: 'admin_ban', away: true, playerId: 'b2', disqualified: true, credited: 0 }),
     }));
     expect(w.audits).toContainEqual(expect.objectContaining({ action: 'TOURNAMENT_STACK_NOT_CASHED', d: expect.objectContaining({ amount: 5000, reason: 'admin_ban_away_disqualified' }) }));
-    expect(w.audits).toContainEqual(expect.objectContaining({ action: 'BAN_USER', d: { targetUserId: 202, seatedTournamentEntriesDisqualified: 0, awayTournamentEntriesDisqualified: 1 } }));
-    expect(admin.emitted).toContainEqual(['userBanned', { userId: 202 }]);
+    expect(w.audits).toContainEqual(expect.objectContaining({
+      action: 'BAN_USER',
+      d: { targetUserId: 202, seatedTournamentEntriesDisqualified: 0, awayTournamentEntriesDisqualified: 1, banSaved: true, reason: NO_REASON_TEXT, mirrorKey: 'mk-test', mirror: 'queued' },
+    }));
+    expect(admin.emitted).toContainEqual(['userBanned', { success: true, userId: 202, mirror: 'queued' }]);
     expect(await returnAgain(w)).toMatchObject({ success: false, code: 'player_suspended' });
+  });
+
+  it('step 9: a SAVED ban queues ONE mirror row (target master id, acting admin, the reason) and answers mirror queued', async () => {
+    const banned = new Set<number>();
+    const { w, admin } = awayBanWorld({}, {
+      banUserDB: async (uid: number) => { banned.add(uid); return true; },
+      isUserBanned: async (uid: number) => banned.has(uid),
+    });
+    await admin.handlers.banUser({ userId: 202, reason: '  Chip dumping between two accounts  ' });
+    expect(w.mirrorCalls).toEqual([{
+      op: 'ban', via: 'ban', localUserId: 202, masterUserId: 'm-b2', actorLocalUserId: 1, actorMasterId: 'm-admin',
+      reason: 'Chip dumping between two accounts', localAt: expect.any(String),
+    }]);
+    expect(admin.emitted).toContainEqual(['userBanned', { success: true, userId: 202, mirror: 'queued' }]);
+    expect(w.audits.filter((a) => a.action === 'BAN_USER')).toHaveLength(1);
+    expect(w.audits.find((a) => a.action === 'BAN_USER')!.d).toMatchObject({ banSaved: true, reason: 'Chip dumping between two accounts', mirrorKey: 'mk-test', mirror: 'queued' });
+  });
+
+  it('step 9: a ban whose WRITE fails answers ban_not_saved and queues no mirror; the away entry was already disqualified (audited)', async () => {
+    const { w, admin, TB } = awayBanWorld({}, { banUserDB: async () => false, isUserBanned: async () => false });
+    await admin.handlers.banUser({ userId: 202, reason: 'Collusion at one table' });
+    expect(admin.emitted).toContainEqual(['userBanned', { success: false, userId: 202, code: 'ban_not_saved', error: 'The ban was not saved. Try again.' }]);
+    expect(admin.emitted.filter(([ev]: [string]) => ev === 'userBanned')).toHaveLength(1);
+    expect(w.mirrorCalls).toEqual([]);
+    expect(w.tm.getTournament(w.tid)!.players.find((p) => p.playerId === 'b2')!).toMatchObject({ eliminated: true, disqualified: true });
+    expect(TB.seats[2].state).toBe('empty');
+    expect(w.audits).toContainEqual(expect.objectContaining({
+      action: 'TOURNAMENT_ENTRANT_DISQUALIFIED_BY_ADMIN', d: expect.objectContaining({ via: 'admin_ban', away: true, playerId: 'b2', disqualified: true, credited: 0 }),
+    }));
+    expect(w.audits).toContainEqual(expect.objectContaining({
+      action: 'BAN_USER',
+      d: { targetUserId: 202, seatedTournamentEntriesDisqualified: 0, awayTournamentEntriesDisqualified: 1, banSaved: false, reason: 'Collusion at one table', mirrorKey: null, mirror: null },
+    }));
+  });
+
+  it('step 9: a bad id or a too-long reason is refused BEFORE any disqualification (no write, no mirror)', async () => {
+    const writes: number[] = [];
+    const { w, admin, TB } = awayBanWorld({}, { banUserDB: async (uid: number) => { writes.push(uid); return true; } });
+    await admin.handlers.banUser({ userId: 0 } as any);
+    await admin.handlers.banUser({ userId: 202, reason: 'x'.repeat(501) });
+    expect(admin.emitted.filter(([ev]: [string]) => ev === 'userBanned').map(([, d]: [string, any]) => d.code)).toEqual(['invalid_user', 'reason_too_long']);
+    expect(writes).toEqual([]);
+    expect(w.mirrorCalls).toEqual([]);
+    expect(TB.seats[2]).toMatchObject({ state: 'occupied', chipCount: 5000 });
+    expect(w.tm.getTournament(w.tid)!.players.find((p) => p.playerId === 'b2')!.eliminated).toBe(false);
+  });
+
+  it('step 9: an IP ban reports banSaved and mirrors via ip_ban; its durable row keeps the IPs', async () => {
+    const { w, admin } = awayBanWorld({}, { banUserDB: async () => true });
+    await admin.handlers.adminIPBan({ userId: 202, reason: 'Ban evasion' });
+    expect(admin.emitted.find(([ev]: [string]) => ev === 'adminIPBanResult')?.[1]).toMatchObject({ success: true, banSaved: true, mirror: 'queued', awayTournamentEntriesDisqualified: 1 });
+    expect(w.mirrorCalls).toEqual([expect.objectContaining({ op: 'ban', via: 'ip_ban', localUserId: 202, masterUserId: 'm-b2', actorMasterId: 'm-admin', reason: 'Ban evasion' })]);
+    expect(w.audits.find((a) => a.action === 'ADMIN_IP_BAN')!.d).toMatchObject({ targetUserId: 202, ips: expect.any(Array), banSaved: true, reason: 'Ban evasion', mirrorKey: 'mk-test', mirror: 'queued' });
   });
 
   it('CONTROL — the pre-P-k banUser (the DB flag only, no ban check on Return): his away entry stays in play and he Returns to it', async () => {
@@ -3306,7 +3371,7 @@ describe('P-f gap / P-k — IP-ban and banUser disqualify his AWAY entries (neve
     const ban = handlerSrc('banUser', '\n  });\n');
     const bAcct = ban.indexOf('await adminRemovalTargetAccount(banTargetId, socketsForUser(banTargetId))');
     const bDq = ban.indexOf("disqualifyAwayTournamentEntriesOnAdminRemoval(banAccount, 'admin_ban', auth.username)");
-    const bWrite = ban.indexOf('await banUserDB(data.userId);');
+    const bWrite = ban.indexOf('const banSaved = await banUserDB(banTargetId);');
     expect({ order: bAcct > -1 && bAcct < bDq && bDq < bWrite }).toEqual({ order: true });
     expect(handlerSrc('adminKickPlayer', '\n  });\n')).toContain("disqualifyAwayTournamentEntriesOnAdminRemoval(kickAccount, 'admin_kick', auth.username, target)");
   });
@@ -3706,7 +3771,10 @@ describe('Z5 — banUser on an entrant whose live socket PLAYS his tournament se
     }));
     expect(w.audits.find((a) => a.action === 'TOURNAMENT_ENTRANT_DISQUALIFIED_BY_ADMIN')!.d.away).toBeUndefined();
     expect(w.audits).toContainEqual(expect.objectContaining({ action: 'TOURNAMENT_STACK_NOT_CASHED', d: expect.objectContaining({ userId: 202, amount: 5000 }) }));
-    expect(w.audits).toContainEqual(expect.objectContaining({ action: 'BAN_USER', d: { targetUserId: 202, seatedTournamentEntriesDisqualified: 1, awayTournamentEntriesDisqualified: 0 } }));
+    expect(w.audits).toContainEqual(expect.objectContaining({
+      action: 'BAN_USER',
+      d: { targetUserId: 202, seatedTournamentEntriesDisqualified: 1, awayTournamentEntriesDisqualified: 0, banSaved: true, reason: NO_REASON_TEXT, mirrorKey: 'mk-test', mirror: 'queued' },
+    }));
     expect(w.m.tournamentHandStartSafety).toMatchObject({ adminRemovalsDisqualified: 1, adminRemovalsAwayDisqualified: 0 });
     expect(banned.has(202)).toBe(true);
     expect(s.connected).toBe(true);
@@ -3742,7 +3810,7 @@ describe('Z5 — banUser on an entrant whose live socket PLAYS his tournament se
     const acct = ban.indexOf('await adminRemovalTargetAccount(banTargetId, socketsForUser(banTargetId))');
     const seated = ban.indexOf("leaveTournamentSeatOnAdminRemoval(s, 'admin_ban', auth.username, undefined, true)");
     const away = ban.indexOf("disqualifyAwayTournamentEntriesOnAdminRemoval(banAccount, 'admin_ban', auth.username)");
-    const write = ban.indexOf('await banUserDB(data.userId);');
+    const write = ban.indexOf('const banSaved = await banUserDB(banTargetId);');
     expect({ order: acct > -1 && acct < seated && seated < away && away < write }).toEqual({ order: true });
     expect(ban).not.toContain('s.disconnect(');
   });

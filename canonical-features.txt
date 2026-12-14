@@ -2908,3 +2908,19 @@ ONLINE_REPORTS_ENABLED
 tableChatRing.push(
 tableChatRing.linesOf(
 wellFormedText
+# 2026-12-14 (player discipline step 9, the .online local ban; P9-SPEC.md 5.5; owner default 2026-12-14:
+# the mirror is RECORD-ONLY on the master, a note). A locally banned account is refused with
+# LOCAL_BAN_MESSAGE (src/auth/playGate.ts; .online only), never the "any games" sentence above (that one
+# stays: the master gate still uses it). The ban is written FIRST and never waits for the master; a copy goes
+# to the master through the durable outbox table local_ban_mirrors (src/auth/localBanMirror.ts), drained to
+# the master route below with X-Internal-Token, in order per account, retried, never deleted. The .online
+# dashboard's "Add to main record" button is the adminMirrorLocalBan socket handler (answer frame
+# adminMirrorLocalBanResult). local_ban_mirror_sent is the drain's one success log tag. system_ban is the unban
+# refusal for a merge tombstone or the retired admin seed (they stay banned). Pinned by
+# tests/localBanMirror.test.ts + tests/bans.test.ts.
+Your access to americanpubpoker.online is blocked. Message Support in the American Pub Poker app.
+local_ban_mirrors
+/discipline/online-local-ban/internal
+adminMirrorLocalBanResult
+local_ban_mirror_sent
+system_ban

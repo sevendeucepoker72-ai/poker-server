@@ -16,6 +16,9 @@ import { signInDisplayName, isReservedDisplayName } from './displayName';
 // 2026-10-11 (R2, ECON-10) — counters merge, never last-writer-wins.
 import { mergeProgressStats, isProgressRuleKey } from '../progression/progressMerge';
 import { achievementDayKey, achievementWeekKey } from '../progression/achievementWindow';
+// 2026-12-11 (player discipline step 9) — getAllUsers' masterUserId + banKind (additive).
+import { masterIdFromStats } from './playGate';
+import { banKindOf, type BanKind } from './localBanMirror';
 
 // JWT secret. H1 (2026-07-01 audit): the old guard keyed the fatal check on
 // NODE_ENV==='production' ONLY, but Railway uses nixpacks and does NOT set
@@ -950,10 +953,16 @@ export async function isUserBanned(userId: number): Promise<boolean> {
  * Every user for the ADMIN dashboard (admin-gated caller). 2026-10-11 (R2,
  * APPUI-34): also xp / handsPlayed / handsWon / winRate (0-100, 1 decimal) /
  * displayName — the user drawer showed zeros for XP, Hands and Win.
+ * 2026-12-11 (player discipline step 9, P9-SPEC.md 5.3; additive): + masterUserId (the row's
+ * stats.masterUserId stamp, null when none: the dashboard's "Suspend with notice in the admin
+ * app" link) and banKind ('ban' | 'merged' | 'retired' | null: a merge tombstone and the retired
+ * admin seed are banned too, and are never "an admin banned this person"). Parsed from the stats
+ * this query already reads.
  */
 export async function getAllUsers(): Promise<Array<{
   id: number; username: string; displayName: string | null; chips: number; level: number; xp: number;
   handsPlayed: number; handsWon: number; winRate: number; isAdmin: boolean; banned: boolean;
+  masterUserId: string | null; banKind: BanKind | null;
 }>> {
   const { rows } = await pool.query('SELECT id, username, display_name, chips, level, xp, stats::text AS stats, is_admin, banned FROM users');
   return rows.map((u: any) => {
@@ -964,6 +973,7 @@ export async function getAllUsers(): Promise<Array<{
       id: u.id, username: u.username, displayName: u.display_name ?? null, chips: Number(u.chips) || 0, level: u.level,
       xp: Number(u.xp) || 0, handsPlayed, handsWon, winRate: handsPlayed > 0 ? Math.round((handsWon / handsPlayed) * 1000) / 10 : 0,
       isAdmin: u.is_admin, banned: u.banned,
+      masterUserId: masterIdFromStats(s), banKind: banKindOf(u.banned, s),
     };
   });
 }

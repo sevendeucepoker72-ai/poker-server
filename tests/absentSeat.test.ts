@@ -319,6 +319,8 @@ function world(opts: WorldOpts = {}) {
     },
     loadLocalStats: async (uid: number) => users.get(uid)?.stats,
     playGateHandStart, playGateRefusals: { player_suspended: 0 }, PLAYER_SUSPENDED_MESSAGE: 'SUSPENDED',
+    // 2026-12-11 (player discipline step 9) — a LOCAL ban answers its own .online-only sentence.
+    LOCAL_BAN_MESSAGE: 'LOCAL',
     isUserBanned: async (uid: number) => ctl.banned.has(uid),
     // Login plumbing.
     loginTracker: createLoginTracker(),
@@ -1812,7 +1814,7 @@ describe('P-k (round 6) — a locally BANNED account (banUser / adminIPBan) is r
   }
   it('Return: { success:false, code:"player_suspended" }; nothing bound; the seat stays absent and is never credited', async () => {
     const { w, acks } = await bannedReturn();
-    expect(acks).toEqual([{ success: false, error: 'SUSPENDED', code: 'player_suspended' }]);
+    expect(acks).toEqual([{ success: false, error: 'LOCAL', code: 'player_suspended' }]);   // step 9: LOCAL_BAN_MESSAGE
     expect(w.playerSessions.has('S2')).toBe(false);
     expect(w.table.seats[0]).toMatchObject({ state: 'occupied', chipCount: 7000 });
     expect(w.credits).toEqual([]);
