@@ -2450,9 +2450,16 @@ async function resolveMasterId(socket: Socket): Promise<string | null> {
 // once its DDL (ensureLocalBanMirrorTable) ran: at boot, else on a later 60 s tick (b6 fix
 // round 1, F14: the tick retries a failed DDL until it succeeds). Until then a ban / unban still
 // works and answers mirror 'enqueue_failed'. Only a BAN is caught up by the dashboard's "Add to
-// main record" (adminMirrorLocalBan refuses an account that is not banned). An UNBAN is caught up
-// by pressing Unban again: the not-banned branch of unbanUser queues the unban mirror while the
-// account's newest sent / pending mirror row is a ban (openBanMirrorOf; F15 / F17).
+// main record" (adminMirrorLocalBan refuses an account that is not banned). An UNBAN whose own
+// mirror was not queued leaves the ban note open on the main record; staff close it in the admin
+// app (lift or void the note there), as the dashboard's unban toast tells them after
+// 'enqueue_failed' / 'actor_not_linked'. The
+// not-banned branch of unbanUser (openBanMirrorOf; F15 / F17) is only a server-side catch-up: it
+// queues the unban mirror while the account's newest sent / pending mirror row is a ban, and it
+// runs only when an Unban arrives for an account that is ALREADY unbanned here. The poker-3d
+// dashboard shows Unban only on a row its list still has as banned, so that happens only from an
+// out-of-date list (e.g. a second admin's list, or an Unban sheet opened before the account was
+// unbanned elsewhere); it is not a button staff are sent to.
 // The drain needs INTERNAL_NOTIFY_TOKEN (unset: rows stay pending; health playGate.internalTokenConfigured).
 let localBanMirrorReady = false;
 const localBanMirrorDeps = (): DrainDeps => ({
@@ -19383,7 +19390,9 @@ Give feedback in this JSON format:
       // sent / pending mirror row is a BAN, queue the unban mirror now (to THAT row's master id,
       // the account the note is on; no local write: the row is already unbanned) and answer its
       // status. A plain not-banned account - or one we cannot check (table not ready, read
-      // failed) - answers exactly as before: 'not_needed'.
+      // failed) - answers exactly as before: 'not_needed'. Reached only from an out-of-date
+      // dashboard list (Unban shows only on a row listed as banned; see the outbox comment at
+      // localBanMirrorReady); the normal way to close the note is the admin app.
       let openBan: { masterUserId: string | null } | null = null;
       if (localBanMirrorReady) {
         try {

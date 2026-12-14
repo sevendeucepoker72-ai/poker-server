@@ -348,7 +348,10 @@ export interface LatestMirrorEntry {
    * b6 fix round 1 (F17, additive) - the account's ban note is open on the main record with no
    * unban on its way (openBanMirrorOf's rule: the newest pending / sent row is a ban). For an
    * account that is NOT banned on .online this means its unban never reached the main record;
-   * pressing Unban again queues it (unbanUser answers mirror 'queued').
+   * staff close that note in the admin app. b6 fix round 2 (G04): an Unban sent for such an
+   * account still queues the unban mirror (unbanUser answers mirror 'queued'), but the dashboard
+   * shows Unban only on a row its list has as banned, so that happens only from an out-of-date
+   * list; no dashboard control reads noteOpen.
    */
   noteOpen: boolean;
 }

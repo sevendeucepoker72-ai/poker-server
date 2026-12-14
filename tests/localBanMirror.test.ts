@@ -1076,6 +1076,13 @@ describe('the REAL handlers: the local ban first, the mirror never in its way', 
     const decl = SRC.slice(SRC.indexOf('// 2026-12-11 (player discipline step 9, P9-SPEC.md 5.2) — the local-ban mirror outbox.'), SRC.indexOf('let localBanMirrorReady = false;'));
     expect(decl).toContain('Only a BAN is caught up by the dashboard\'s "Add to');
     expect(decl).not.toContain('"Add to main record" catches it up later');
+    // b6 fix round 2 (G04): the dashboard shows Unban only on a row listed as banned, so the F15
+    // catch-up is described as reachable only from an out-of-date list, and the admin app as the
+    // normal way to close a note an unban left open (no "press Unban again" promise).
+    const declText = decl.replace(/\s*\n\s*\/\/\s*/g, ' ');
+    expect(declText).toContain('staff close it in the admin app (lift or void the note there)');
+    expect(declText).toContain('so that happens only from an out-of-date list');
+    expect(declText).not.toContain('An UNBAN is caught up by pressing Unban again');
     expect(SRC).not.toContain('mirrors wait for the next boot');
     // /api/health gains localBanMirror (counters, no ids); adminStats gains localBanMirrors only once ready.
     expect(SRC).toContain("localBanMirror: healthSection('localBanMirror', () => ({");
