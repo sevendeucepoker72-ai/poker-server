@@ -13,6 +13,10 @@
  *  - every row is LEASED before it is sent (a second instance skips it);
  *  - there is no give-up: the row is the record, the local ban is the enforcement;
  *  - rows are never deleted.
+ * b6 fix round 1 (2026-12-14): the 60 s tick (createLocalBanMirrorTick) is ALWAYS scheduled and
+ * retries the table DDL until it succeeds (F14); an unban of an account that is no longer banned
+ * queues the unban mirror while the account's ban note is still open (openBanMirrorOf, F15); the
+ * backoff ladder counts consecutive real failures only (`failures`; a fixed wait is not one, F16).
  * On the master the mirror is a NOTE on the main record (owner default 2026-12-14: record-only;
  * it blocks nothing there). The .online local ban still blocks the .online account.
  *
@@ -36,9 +40,14 @@ export const MIRROR_TIMEOUT_MS = 8_000;
 export const MIRROR_BATCH = 20;
 /** Max passes of one drain call (a sent ban makes the same account's unban eligible). */
 export const MIRROR_MAX_PASSES = 5;
-/** Route missing / switched off / token drift / capped: try again in an hour. */
+/** Route missing / switched off / token drift / capped: try again in an hour (NOT a failure: F16). */
 export const MIRROR_WAIT_MS = 60 * 60_000;
-/** Any other failure: back off by attempts already made (1, 5, 15, 60 minutes, then 360). */
+/**
+ * Any other failure: back off by the row's earlier FAILURES (1, 5, 15, 60 minutes, then 360).
+ * b6 fix round 1 (F16): indexed by `failures` (consecutive non-wait failures), never by
+ * `attempts` (every answer, kept as the total for logs / health): a stretch of hourly waits
+ * neither uses up nor resets the ladder.
+ */
 export const MIRROR_BACKOFF_MINUTES: readonly number[] = [1, 5, 15, 60];
 export const MIRROR_BACKOFF_CAP_MINUTES = 360;
 const CODE_MAX = 60;
@@ -63,6 +72,8 @@ const counters = {
   notLinked: 0,
   actorNotLinked: 0,
   retries: 0,
+  /** b6 fix round 1 (F14): failed DDL tries of the 60 s tick (the boot try is not counted). */
+  tableRetryFailures: 0,
   pendingSeen: 0,
   lastErrorCode: null as string | null,
   lastSentAt: null as string | null,
@@ -122,9 +133,12 @@ export function banKindOf(banned: unknown, rawStats: unknown): BanKind | null {
 const capCode = (s: string): string => s.slice(0, CODE_MAX);
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 
-/** Backoff after `priorAttempts` failed sends (0 = the first failure): 1, 5, 15, 60, then 360 minutes. */
-export function mirrorBackoffMs(priorAttempts: number): number {
-  const n = Number.isInteger(priorAttempts) && priorAttempts >= 0 ? priorAttempts : 0;
+/**
+ * Backoff after `priorFailures` earlier failed sends of the row (0 = its first failure): 1, 5,
+ * 15, 60, then 360 minutes. A fixed 60-minute wait (MIRROR_WAIT_MS) is not a failure (F16).
+ */
+export function mirrorBackoffMs(priorFailures: number): number {
+  const n = Number.isInteger(priorFailures) && priorFailures >= 0 ? priorFailures : 0;
   const minutes = n < MIRROR_BACKOFF_MINUTES.length ? MIRROR_BACKOFF_MINUTES[n] : MIRROR_BACKOFF_CAP_MINUTES;
   return minutes * 60_000;
 }
@@ -133,14 +147,17 @@ export interface MirrorAnswer {
   status: 'sent' | 'pending' | 'refused';
   retryInMs?: number;
   code: string;
+  /** b6 fix round 1 (F16): true = a fixed wait for the master (not a failure: `failures` unchanged). */
+  wait?: true;
 }
 
 /**
  * The master's answer -> what the row becomes. `httpStatus` null = no answer (the caller passes
  * `{code:'timeout'}` / `{code:'network_error'}` as the body). The master's bodies:
  * 2xx `{success:true, data:{result, ...}}`; 4xx `{success:false, message:code, code, detail}`.
+ * `priorFailures` = the row's `failures` (its earlier non-wait failures; F16).
  */
-export function classifyAnswer(httpStatus: number | null, body: unknown, priorAttempts = 0): MirrorAnswer {
+export function classifyAnswer(httpStatus: number | null, body: unknown, priorFailures = 0): MirrorAnswer {
   const b: any = body && typeof body === 'object' ? body : {};
   if ((httpStatus === 200 || httpStatus === 201) && b.success === true) {
     const result = b.data && typeof b.data === 'object' ? str(b.data.result) : '';
@@ -154,7 +171,7 @@ export function classifyAnswer(httpStatus: number | null, body: unknown, priorAt
     || (httpStatus === 429 && named === 'too_many_bans')
     || httpStatus === 401
     || (httpStatus === 404 && named !== 'player_not_found')) {
-    return { status: 'pending', retryInMs: MIRROR_WAIT_MS, code };
+    return { status: 'pending', retryInMs: MIRROR_WAIT_MS, code, wait: true };
   }
   // The master will never take this one.
   if (httpStatus === 400
@@ -162,7 +179,7 @@ export function classifyAnswer(httpStatus: number | null, body: unknown, priorAt
     || (httpStatus === 404 && named === 'player_not_found')) {
     return { status: 'refused', code };
   }
-  return { status: 'pending', retryInMs: mirrorBackoffMs(priorAttempts), code };
+  return { status: 'pending', retryInMs: mirrorBackoffMs(priorFailures), code };
 }
 
 export interface MirrorRow {
@@ -176,6 +193,8 @@ export interface MirrorRow {
   reason: string;
   local_at: Date | string | null;
   attempts: number | string;
+  /** b6 fix round 1 (F16): consecutive non-wait failures (the backoff ladder's index). */
+  failures?: number | string | null;
 }
 
 function isoOrNull(v: unknown): string | null {
@@ -228,6 +247,9 @@ export async function ensureLocalBanMirrorTable(pool: MirrorDb): Promise<void> {
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     sent_at             TIMESTAMPTZ
   )`);
+  // b6 fix round 1 (F16): the backoff ladder's index (consecutive non-wait failures). Additive and
+  // idempotent; `attempts` stays the total of every answer (logs / health).
+  await pool.query(`ALTER TABLE ${LOCAL_BAN_MIRRORS_TABLE} ADD COLUMN IF NOT EXISTS failures INTEGER NOT NULL DEFAULT 0`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_local_ban_mirrors_pending ON ${LOCAL_BAN_MIRRORS_TABLE} (next_attempt_at, id) WHERE status = 'pending'`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_local_ban_mirrors_user ON ${LOCAL_BAN_MIRRORS_TABLE} (local_user_id, id DESC)`);
   counters.tableReady = true;
@@ -299,24 +321,55 @@ export async function latestMirrorOf(db: MirrorDb, localUserId: number): Promise
   return rows.length ? { op: rows[0].op, status: rows[0].status } : null;
 }
 
+/**
+ * b6 fix round 1 (F15 / F17) - the account's ban note that no unban closes: the newest row that
+ * reaches (or will reach) the master - status 'pending' or 'sent' - when it is a BAN. That
+ * happens when the local unban was saved but its mirror never was (the enqueue threw, or the
+ * table was not ready), or was written but is never sent (actor_not_linked / not_linked) or was
+ * refused. `masterUserId` = that ban row's master id (the account the note is on). null = nothing
+ * open (no such row, or the newest one is an unban: the drain sends them in order).
+ */
+export async function openBanMirrorOf(db: MirrorDb, localUserId: number): Promise<{ masterUserId: string | null } | null> {
+  const { rows } = await db.query(
+    `SELECT op, master_user_id FROM ${LOCAL_BAN_MIRRORS_TABLE}
+      WHERE local_user_id = $1 AND status IN ('pending', 'sent') ORDER BY id DESC LIMIT 1`,
+    [localUserId],
+  );
+  if (!rows.length || rows[0].op !== 'ban') return null;
+  return { masterUserId: typeof rows[0].master_user_id === 'string' && rows[0].master_user_id ? rows[0].master_user_id : null };
+}
+
 export interface LatestMirrorEntry {
   op: MirrorOp;
   status: MirrorStatus;
   code: string | null;
   at: string | null;
+  /**
+   * b6 fix round 1 (F17, additive) - the account's ban note is open on the main record with no
+   * unban on its way (openBanMirrorOf's rule: the newest pending / sent row is a ban). For an
+   * account that is NOT banned on .online this means its unban never reached the main record;
+   * pressing Unban again queues it (unbanUser answers mirror 'queued').
+   */
+  noteOpen: boolean;
 }
 
 /** Every local account's newest row (the dashboard's per-user mirror line; adminStats.localBanMirrors). */
 export async function latestMirrorByUser(db: MirrorDb): Promise<Record<string, LatestMirrorEntry>> {
   const { rows } = await db.query(
-    `SELECT DISTINCT ON (local_user_id) local_user_id, op, status, last_error, master_result, created_at, sent_at
-       FROM ${LOCAL_BAN_MIRRORS_TABLE} ORDER BY local_user_id, id DESC`,
+    `SELECT DISTINCT ON (m.local_user_id) m.local_user_id, m.op, m.status, m.last_error, m.master_result, m.created_at, m.sent_at,
+            o.op AS open_op
+       FROM ${LOCAL_BAN_MIRRORS_TABLE} m
+       LEFT JOIN (SELECT DISTINCT ON (local_user_id) local_user_id, op FROM ${LOCAL_BAN_MIRRORS_TABLE}
+                   WHERE status IN ('pending', 'sent') ORDER BY local_user_id, id DESC) o ON o.local_user_id = m.local_user_id
+      ORDER BY m.local_user_id, m.id DESC`,
   );
   const out: Record<string, LatestMirrorEntry> = {};
   for (const r of rows) {
     const code = r.status === 'sent' ? (r.master_result ?? null)
       : (r.status === 'pending' || r.status === 'refused') ? (r.last_error ?? null) : null;
-    out[String(r.local_user_id)] = { op: r.op, status: r.status, code, at: isoOrNull(r.sent_at) ?? isoOrNull(r.created_at) };
+    out[String(r.local_user_id)] = {
+      op: r.op, status: r.status, code, at: isoOrNull(r.sent_at) ?? isoOrNull(r.created_at), noteOpen: r.open_op === 'ban',
+    };
   }
   return out;
 }
@@ -357,6 +410,7 @@ const PICK_SQL = `SELECT m.* FROM ${LOCAL_BAN_MIRRORS_TABLE} m
 const LEASE_SQL = `UPDATE ${LOCAL_BAN_MIRRORS_TABLE} SET next_attempt_at = NOW() + INTERVAL '2 minutes'
    WHERE id = $1 AND status = 'pending' AND next_attempt_at <= NOW() RETURNING id`;
 const RESULT_SQL = `UPDATE ${LOCAL_BAN_MIRRORS_TABLE} SET status = $2::text, attempts = attempts + 1,
+     failures = failures + $7::int,
      next_attempt_at = CASE WHEN $2::text = 'pending' THEN NOW() + ($3::double precision * INTERVAL '1 millisecond') ELSE next_attempt_at END,
      last_error = $4::text, master_result = $5::text, master_action_id = $6::text,
      sent_at = CASE WHEN $2::text = 'sent' THEN NOW() ELSE sent_at END
@@ -414,23 +468,25 @@ export async function drainLocalBanMirrorsOnce(deps: DrainDeps): Promise<DrainRe
       const leased = await deps.db.query(LEASE_SQL, [row.id]);
       if (!leased.rows.length) { out.leaseLost++; continue; }
       const prior = Number(row.attempts) || 0;
+      // F16: the ladder's index is the row's earlier non-wait failures, not its attempts.
+      const priorFailures = Number(row.failures) || 0;
       const { httpStatus, body } = await postOne(deps, row);
-      const a = classifyAnswer(httpStatus, body, prior);
+      const a = classifyAnswer(httpStatus, body, priorFailures);
       const localUserId = Number(row.local_user_id);
       if (a.status === 'sent') {
-        await deps.db.query(RESULT_SQL, [row.id, 'sent', null, null, a.code, masterActionIdOf(body)]);
+        await deps.db.query(RESULT_SQL, [row.id, 'sent', null, null, a.code, masterActionIdOf(body), 0]);
         out.sent++;
         counters.sent++;
         counters.lastSentAt = new Date(deps.now()).toISOString();
         log(line('local_ban_mirror_sent', { localUserId, op: row.op, result: a.code }));
       } else if (a.status === 'refused') {
-        await deps.db.query(RESULT_SQL, [row.id, 'refused', null, a.code, null, null]);
+        await deps.db.query(RESULT_SQL, [row.id, 'refused', null, a.code, null, null, 0]);
         out.refused++;
         counters.refused++;
         counters.lastErrorCode = a.code;
         log(line('local_ban_mirror_refused', { localUserId, op: row.op, code: a.code }));
       } else {
-        await deps.db.query(RESULT_SQL, [row.id, 'pending', a.retryInMs ?? mirrorBackoffMs(prior), a.code, null, null]);
+        await deps.db.query(RESULT_SQL, [row.id, 'pending', a.retryInMs ?? mirrorBackoffMs(priorFailures), a.code, null, null, a.wait ? 0 : 1]);
         out.retried++;
         counters.retries++;
         counters.lastErrorCode = a.code;
@@ -476,4 +532,70 @@ export function drainLocalBanMirrors(deps: DrainDeps): Promise<DrainResult> {
     return total;
   })();
   return inflight;
+}
+
+// ---------------------------------------------------------------------------
+// The 60 s tick (b6 fix round 1, F14)
+// ---------------------------------------------------------------------------
+
+export interface MirrorTickDeps {
+  /** The outbox is ready (index.ts localBanMirrorReady). */
+  isReady: () => boolean;
+  /** The table DDL (ensureLocalBanMirrorTable). */
+  ensure: () => Promise<void>;
+  /** Marks the outbox ready (bans / unbans enqueue again; "Add to main record" works again). */
+  markReady: () => void;
+  /** The single-flight drain (drainLocalBanMirrors). */
+  drain: () => Promise<unknown>;
+  /** Where the [local-ban-mirror] lines go (default console.log / console.warn). */
+  log?: (line: string) => void;
+  warn?: (line: string) => void;
+}
+
+export type MirrorTickResult = 'drained' | 'not_ready' | 'busy';
+
+/** A failed DDL try is logged on the first failure, then once an hour (every 60th tick). */
+const TABLE_RETRY_LOG_EVERY = 60;
+
+/**
+ * The 60 s interval and the first drain 30 s after boot call this. It is ALWAYS scheduled, ready
+ * or not (the boot DDL used to be the only try: one failed CREATE stopped all mirroring until the
+ * next deploy). While the outbox is not ready, a tick tries the DDL ONCE; success marks it ready
+ * and drains at once; a failure waits for the next tick. The DDL try is single-flight: a tick
+ * that comes while an earlier try still runs does nothing ('busy'), so two tries never overlap.
+ * A ready tick is exactly the old interval call (the drain is single-flight itself). It runs on
+ * its own timer, never on the hand loop, and never throws.
+ */
+export function createLocalBanMirrorTick(deps: MirrorTickDeps): () => Promise<MirrorTickResult> {
+  const log = deps.log ?? ((l: string) => console.log(l));
+  const warn = deps.warn ?? ((l: string) => console.warn(l));
+  let ensuring = false;
+  return async (): Promise<MirrorTickResult> => {
+    try {
+      if (!deps.isReady()) {
+        if (ensuring) return 'busy';
+        ensuring = true;
+        try {
+          await deps.ensure();
+        } catch (e: any) {
+          counters.tableRetryFailures++;
+          const code = String(e?.code || 'error').slice(0, 40);
+          counters.lastErrorCode = capCode(`ddl_${code}`);
+          const n = counters.tableRetryFailures;
+          if (n === 1 || n % TABLE_RETRY_LOG_EVERY === 0) {
+            try { warn(line('local_ban_mirror_table_retry_failed', { code, failures: n })); } catch { /* never throw */ }
+          }
+          return 'not_ready';
+        } finally {
+          ensuring = false;
+        }
+        deps.markReady();
+        try { log(line('local_ban_mirror_table_ready', { via: 'tick', failedTries: counters.tableRetryFailures })); } catch { /* never throw */ }
+      }
+      await deps.drain();
+      return 'drained';
+    } catch {
+      return 'drained';
+    }
+  };
 }

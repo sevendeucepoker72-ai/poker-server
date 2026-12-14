@@ -2924,3 +2924,8 @@ local_ban_mirrors
 adminMirrorLocalBanResult
 local_ban_mirror_sent
 system_ban
+# 2026-12-14 (step 9 review fix round 1): the 60 s tick retries a failed outbox DDL and logs
+# local_ban_mirror_table_ready when it succeeds (F14); Unban on an account that is no longer banned
+# but whose ban note is still open queues the unban mirror, audit UNBAN_USER mirrorCatchUp (F15).
+local_ban_mirror_table_ready
+mirrorCatchUp

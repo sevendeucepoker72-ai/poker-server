@@ -119,6 +119,7 @@ import {
 import {
   ensureLocalBanMirrorTable, enqueueMirror, drainLocalBanMirrors, cleanReason, cleanRequiredReason,
   readBanState, latestMirrorOf, latestMirrorByUser, mirrorCounters, type DrainDeps, type BanState,
+  openBanMirrorOf, createLocalBanMirrorTick,
 } from './auth/localBanMirror';
 // 2026-11-26 (players/profiles build, R-8 / ON-2) - the ONE cached fetch of the master's
 // /users/:id/me (service shape) and the per-action .online admin decision (DEC-21 (a)).
@@ -2446,8 +2447,12 @@ async function resolveMasterId(socket: Socket): Promise<string | null> {
 }
 
 // 2026-12-11 (player discipline step 9, P9-SPEC.md 5.2) — the local-ban mirror outbox. Ready
-// once the boot DDL (ensureLocalBanMirrorTable) ran; until then a ban / unban still works and
-// answers mirror 'enqueue_failed' (the dashboard's "Add to main record" catches it up later).
+// once its DDL (ensureLocalBanMirrorTable) ran: at boot, else on a later 60 s tick (b6 fix
+// round 1, F14: the tick retries a failed DDL until it succeeds). Until then a ban / unban still
+// works and answers mirror 'enqueue_failed'. Only a BAN is caught up by the dashboard's "Add to
+// main record" (adminMirrorLocalBan refuses an account that is not banned). An UNBAN is caught up
+// by pressing Unban again: the not-banned branch of unbanUser queues the unban mirror while the
+// account's newest sent / pending mirror row is a ban (openBanMirrorOf; F15 / F17).
 // The drain needs INTERNAL_NOTIFY_TOKEN (unset: rows stay pending; health playGate.internalTokenConfigured).
 let localBanMirrorReady = false;
 const localBanMirrorDeps = (): DrainDeps => ({
@@ -3559,7 +3564,8 @@ app.get('/api/health', async (_req, res) => {
       // 2026-12-11 (player discipline step 9, P9-SPEC.md 5.4) — the .online local-ban mirror
       // outbox (local_ban_mirrors -> the master's /discipline/online-local-ban/internal).
       // Counters since boot + the last drain's pending count; no ids. tableReady:false = the
-      // boot DDL failed (bans still work; mirrors wait for the next boot). A climbing
+      // table DDL has not succeeded yet (bans still work and answer mirror enqueue_failed; the
+      // 60 s tick retries the DDL, tableRetryFailures counts its failed tries). A climbing
       // pendingSeen with internalTokenConfigured:false = no token (nothing is sent).
       localBanMirror: healthSection('localBanMirror', () => ({
         ...mirrorCounters(),
@@ -19240,8 +19246,10 @@ Give feedback in this JSON format:
   // queued (src/auth/localBanMirror.ts) and drained in the background to the master's main record
   // (a note there; owner default 2026-12-14). The answers say what happened to the mirror:
   // 'queued' | 'not_linked' | 'actor_not_linked' | 'enqueue_failed' ('not_needed' for an unban of
-  // a row that is not banned). The reason goes to the durable audit row only; the stdout line
-  // carries ids, counts, reasonGiven and the mirror status (never the reason, never an IP).
+  // a row that is not banned, unless its ban note is still open: then the unban mirror is queued
+  // now, b6 fix round 1 F15). The reason goes to the durable audit row only (a kick with none
+  // stores null, F20); the stdout line carries ids, counts, reasonGiven and the mirror status
+  // (never the reason, never an IP).
   socket.on('banUser', async (data: { userId: number; reason?: string }) => {
     const auth = authSessions.get(socket.id);
     const adminGate = await onlineAdminGate(auth);
@@ -19369,10 +19377,48 @@ Give feedback in this JSON format:
       return;
     }
     if (!banState.banned) {
+      // b6 fix round 1 (F15 / F17) — the local row is already unbanned, but its ban note may still
+      // be open on the main record: the unban's own mirror was never written (its enqueue threw,
+      // or the table was not ready) or never sent (actor_not_linked / refused). When the newest
+      // sent / pending mirror row is a BAN, queue the unban mirror now (to THAT row's master id,
+      // the account the note is on; no local write: the row is already unbanned) and answer its
+      // status. A plain not-banned account - or one we cannot check (table not ready, read
+      // failed) - answers exactly as before: 'not_needed'.
+      let openBan: { masterUserId: string | null } | null = null;
+      if (localBanMirrorReady) {
+        try {
+          openBan = await openBanMirrorOf(getPool(), targetUserId);
+        } catch (e: any) {
+          console.error(`[local-ban-mirror] ${JSON.stringify({ event: 'local_ban_mirror_open_check_failed', localUserId: targetUserId, op: 'unban', code: String(e?.code || 'error').slice(0, 40) })}`);
+        }
+      }
+      if (!openBan) {
+        auditLog(auth.username, 'UNBAN_USER', {
+          targetUserId, wasBanned: false, unbanSaved: false, reason: unbanReason.reason, mirrorKey: null, mirror: 'not_needed',
+        }, { printed: { targetUserId, wasBanned: false, unbanSaved: false, reasonGiven: unbanReason.given, mirror: 'not_needed' } });
+        socket.emit('userUnbanned', { success: true, userId: targetUserId, mirror: 'not_needed' });
+        return;
+      }
+      let catchUpMirror: string;
+      let catchUpKey: string | null = null;
+      try {
+        const queued = await enqueueMirror(getPool(), {
+          op: 'unban', via: 'unban', localUserId: targetUserId, masterUserId: openBan.masterUserId ?? banState.masterUserId,
+          actorLocalUserId: auth.userId, actorMasterId, reason: unbanReason.reason, localAt: null,
+        });
+        catchUpKey = queued.mirrorKey;
+        catchUpMirror = queued.status === 'pending' ? 'queued' : queued.status;
+        if (queued.status === 'pending') void drainLocalBanMirrors(localBanMirrorDeps());
+      } catch (e: any) {
+        catchUpMirror = 'enqueue_failed';
+        console.error(`[local-ban-mirror] ${JSON.stringify({
+          event: 'local_ban_mirror_enqueue_failed', localUserId: targetUserId, op: 'unban', code: String(e?.code || 'error').slice(0, 40),
+        })}`);
+      }
       auditLog(auth.username, 'UNBAN_USER', {
-        targetUserId, wasBanned: false, unbanSaved: false, reason: unbanReason.reason, mirrorKey: null, mirror: 'not_needed',
-      }, { printed: { targetUserId, wasBanned: false, unbanSaved: false, reasonGiven: unbanReason.given, mirror: 'not_needed' } });
-      socket.emit('userUnbanned', { success: true, userId: targetUserId, mirror: 'not_needed' });
+        targetUserId, wasBanned: false, unbanSaved: false, mirrorCatchUp: true, reason: unbanReason.reason, mirrorKey: catchUpKey, mirror: catchUpMirror,
+      }, { printed: { targetUserId, wasBanned: false, unbanSaved: false, mirrorCatchUp: true, reasonGiven: unbanReason.given, mirror: catchUpMirror } });
+      socket.emit('userUnbanned', { success: true, userId: targetUserId, mirror: catchUpMirror });
       return;
     }
     const unbanSaved = await unbanUserDB(targetUserId);
@@ -19461,7 +19507,10 @@ Give feedback in this JSON format:
     const targetUserId = Number(data?.userId);
     // 2026-12-11 (player discipline step 9) — the dashboard's confirm sheet sends an OPTIONAL
     // staff-only reason. A kick is not a ban: no mirror; the reason stays in the durable
-    // ADMIN_KICK row (the stdout line says only whether one was given).
+    // ADMIN_KICK row (the stdout line says only whether one was given). b6 fix round 1 (F20): a
+    // kick with no reason stores reason null - the CURRENT dashboard leaves it empty on purpose,
+    // so NO_REASON_TEXT ("older .online dashboard") would be false here (ban / IP ban / unban
+    // keep it: the current dashboard always sends their reason).
     if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
       socket.emit('adminKickResult', { success: false, userId: data?.userId ?? null, code: 'invalid_user', error: 'Pick a player first.' });
       return;
@@ -19471,8 +19520,8 @@ Give feedback in this JSON format:
       socket.emit('adminKickResult', { success: false, userId: targetUserId, code: 'reason_too_long', error: 'The reason is longer than 500 characters.' });
       return;
     }
-    const reason = kickReason.reason;
     const reasonGiven = kickReason.given;
+    const reason: string | null = reasonGiven ? kickReason.reason : null;
     // 2026-10-09 (S4) — revoke the kicked row's resume + legacy tokens FIRST
     // (users.token_version bump, AWAITED, before any socket is dropped):
     // otherwise the kicked 'Play Online' client reconnects and its
@@ -34925,14 +34974,22 @@ initDB().then(async () => {
   // 2026-12-11 (player discipline step 9, P9-SPEC.md 5.2) - the .online local-ban mirror outbox
   // (local_ban_mirrors). A ban never waits for it. Drained every 60 s, once 30 s after boot and
   // on every enqueue (single-flight; rows leased, so a second instance never sends one twice).
+  // b6 fix round 1 (F14): the 60 s tick is scheduled ALWAYS, ready or not. While the boot DDL
+  // has not succeeded, each tick tries it once more (single-flight, never overlapping, on its
+  // own timer - never the hand loop), marks the outbox ready on success and drains at once.
+  // Boot never waits on a retry and never fails on it.
   try { await ensureLocalBanMirrorTable(getPool()); localBanMirrorReady = true; } catch (e: any) {
-    console.error('[local-ban-mirror] table create failed (bans still work; mirrors wait for the next boot):', e?.message || e);
+    console.error('[local-ban-mirror] table create failed (bans still work; the 60 s tick retries it):', e?.message || e);
   }
-  if (localBanMirrorReady) {
-    setInterval(() => { void drainLocalBanMirrors(localBanMirrorDeps()); }, 60_000).unref?.();
-    const firstDrain = setTimeout(() => { void drainLocalBanMirrors(localBanMirrorDeps()); }, 30_000);
-    if (typeof firstDrain.unref === 'function') firstDrain.unref();
-  }
+  const localBanMirrorTick = createLocalBanMirrorTick({
+    isReady: () => localBanMirrorReady,
+    ensure: () => ensureLocalBanMirrorTable(getPool()),
+    markReady: () => { localBanMirrorReady = true; },
+    drain: () => drainLocalBanMirrors(localBanMirrorDeps()),
+  });
+  setInterval(() => { void localBanMirrorTick(); }, 60_000).unref?.();
+  const firstDrain = setTimeout(() => { void localBanMirrorTick(); }, 30_000);
+  if (typeof firstDrain.unref === 'function') firstDrain.unref();
   // 2026-11-26 (players/profiles build, ON-3, owner DEC-8 (a)) - .online keeps each linked
   // row's WEBSITE account status (users.master_status) and the public lists follow it. The
   // LISTABLE clause is switched on only after the column is PROVEN to exist; the sweep

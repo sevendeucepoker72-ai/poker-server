@@ -18,7 +18,7 @@ import { SRC, handlerSrc, load, flush } from './helpers/indexSource';
 import {
   cleanReason, cleanRequiredReason, banKindOf, classifyAnswer, mirrorBackoffMs, mirrorRequestBody,
   ensureLocalBanMirrorTable, readBanState, enqueueMirror, latestMirrorOf, latestMirrorByUser,
-  drainLocalBanMirrors, drainLocalBanMirrorsOnce, mirrorCounters,
+  drainLocalBanMirrors, drainLocalBanMirrorsOnce, mirrorCounters, openBanMirrorOf, createLocalBanMirrorTick,
   MIRROR_REASON_MAX, NO_REASON_TEXT, LOCAL_BAN_MIRROR_ROUTE, MIRROR_WAIT_MS,
   type DrainDeps, type MirrorRow,
 } from '../src/auth/localBanMirror';
@@ -47,7 +47,7 @@ afterEach(() => {
 interface FakeRow {
   id: number; mirror_key: string; op: string; via: string; local_user_id: number; master_user_id: string | null;
   actor_local_user_id: number | null; actor_master_id: string | null; reason: string; local_at: Date | null; status: string;
-  attempts: number; next_attempt_at: number; last_error: string | null; master_result: string | null; master_action_id: string | null;
+  attempts: number; failures: number; next_attempt_at: number; last_error: string | null; master_result: string | null; master_action_id: string | null;
   created_at: number; sent_at: number | null;
 }
 
@@ -59,6 +59,7 @@ class FakeDb {
   order: string[] = [];
   failInsert = false;
   failAll = false;
+  failOpenCheck = false;
   private seq = 0;
   async query(sql: string, params: any[] = []): Promise<{ rows: any[]; rowCount: number }> {
     await Promise.resolve();
@@ -66,7 +67,7 @@ class FakeDb {
     const now = Date.now();
     const s = sql.replace(/\s+/g, ' ').trim();
     const out = (rows: any[]) => ({ rows, rowCount: rows.length });
-    if (s.startsWith('CREATE')) return out([]);
+    if (s.startsWith('CREATE') || s.startsWith('ALTER')) return out([]);
     if (s.startsWith('INSERT INTO audit_log')) { this.audits.push({ actor: params[0], action: params[1], details: params[2] }); return out([]); }
     if (s.startsWith('INSERT INTO local_ban_mirrors')) {
       this.order.push('mirror_insert');
@@ -75,7 +76,7 @@ class FakeDb {
       if (this.rows.some((r) => r.mirror_key === mirror_key)) throw Object.assign(new Error('duplicate'), { code: '23505' });
       this.rows.push({
         id: ++this.seq, mirror_key, op, via, local_user_id, master_user_id, actor_local_user_id, actor_master_id, reason,
-        local_at: local_at ? new Date(local_at) : null, status, attempts: 0, next_attempt_at: now, last_error: null,
+        local_at: local_at ? new Date(local_at) : null, status, attempts: 0, failures: 0, next_attempt_at: now, last_error: null,
         master_result: null, master_action_id: null, created_at: now, sent_at: null,
       });
       return { rows: [], rowCount: 1 };
@@ -96,9 +97,11 @@ class FakeDb {
     }
     if (s.startsWith('UPDATE local_ban_mirrors SET status = $2::text')) {
       const r = this.rows.find((x) => x.id === Number(params[0]))!;
-      const [, status, retryMs, lastError, masterResult, masterActionId] = params;
+      const [, status, retryMs, lastError, masterResult, masterActionId, failInc] = params;
+      if (!s.includes('failures = failures + $7::int')) throw new Error('FakeDb: RESULT_SQL lost failures');
       r.status = status;
       r.attempts++;
+      r.failures += Number(failInc);
       if (status === 'pending') r.next_attempt_at = now + Number(retryMs);
       r.last_error = lastError;
       r.master_result = masterResult;
@@ -106,17 +109,27 @@ class FakeDb {
       if (status === 'sent') r.sent_at = now;
       return { rows: [], rowCount: 1 };
     }
-    if (s.startsWith('SELECT DISTINCT ON (local_user_id)')) {
+    if (s.startsWith('SELECT DISTINCT ON (m.local_user_id)')) {
+      if (!s.includes("LEFT JOIN (SELECT DISTINCT ON (local_user_id) local_user_id, op FROM local_ban_mirrors WHERE status IN ('pending', 'sent')")) throw new Error('FakeDb: latestMirrorByUser lost its open-note join');
       const latest = new Map<number, FakeRow>();
-      for (const r of this.rows) if (!latest.has(r.local_user_id) || latest.get(r.local_user_id)!.id < r.id) latest.set(r.local_user_id, r);
+      const open = new Map<number, FakeRow>();
+      for (const r of this.rows) {
+        if (!latest.has(r.local_user_id) || latest.get(r.local_user_id)!.id < r.id) latest.set(r.local_user_id, r);
+        if ((r.status === 'pending' || r.status === 'sent') && (!open.has(r.local_user_id) || open.get(r.local_user_id)!.id < r.id)) open.set(r.local_user_id, r);
+      }
       return out([...latest.values()].map((r) => ({
         local_user_id: r.local_user_id, op: r.op, status: r.status, last_error: r.last_error, master_result: r.master_result,
-        created_at: new Date(r.created_at), sent_at: r.sent_at == null ? null : new Date(r.sent_at),
+        created_at: new Date(r.created_at), sent_at: r.sent_at == null ? null : new Date(r.sent_at), open_op: open.get(r.local_user_id)?.op ?? null,
       })));
     }
     if (s.startsWith('SELECT op, status FROM local_ban_mirrors WHERE local_user_id = $1')) {
       const mine = this.rows.filter((r) => r.local_user_id === Number(params[0])).sort((a, b) => b.id - a.id);
       return out(mine.slice(0, 1).map((r) => ({ op: r.op, status: r.status })));
+    }
+    if (s.startsWith("SELECT op, master_user_id FROM local_ban_mirrors WHERE local_user_id = $1 AND status IN ('pending', 'sent') ORDER BY id DESC LIMIT 1")) {
+      if (this.failOpenCheck) throw Object.assign(new Error('read failed'), { code: '57014' });
+      const mine = this.rows.filter((r) => r.local_user_id === Number(params[0]) && (r.status === 'pending' || r.status === 'sent')).sort((a, b) => b.id - a.id);
+      return out(mine.slice(0, 1).map((r) => ({ op: r.op, master_user_id: r.master_user_id })));
     }
     if (s.startsWith('SELECT banned, stats::text AS stats FROM users WHERE id = $1')) {
       const u = this.users.get(Number(params[0]));
@@ -235,7 +248,7 @@ describe('classifyAnswer — every status / code row of P9-SPEC.md 5.2', () => {
   });
   it('the master is not ready / switched off / capped / token drift / route missing -> pending, retry in 60 minutes', () => {
     expect(MIRROR_WAIT_MS).toBe(60 * MIN);
-    const wait = (s: number, b: unknown, code: string) => expect(classifyAnswer(s, b, 3)).toEqual({ status: 'pending', retryInMs: 60 * MIN, code });
+    const wait = (s: number, b: unknown, code: string) => expect(classifyAnswer(s, b, 3)).toEqual({ status: 'pending', retryInMs: 60 * MIN, code, wait: true });
     wait(409, { success: false, message: 'online_scope_off', code: 'online_scope_off' }, 'online_scope_off');
     wait(503, { success: false, message: 'discipline_not_ready', code: 'discipline_not_ready' }, 'discipline_not_ready');
     wait(503, { success: false, message: 'scopes_unavailable', code: 'scopes_unavailable' }, 'scopes_unavailable');
@@ -423,6 +436,135 @@ describe('drainLocalBanMirrors', () => {
     }
     expect(seen).toEqual([[1, 'network_error', 1], [2, 'timeout', 5], [3, 'network_error', 15], [4, 'network_error', 60], [5, 'network_error', 360], [6, 'network_error', 360]]);
     expect(db.rows[0].status).toBe('pending');
+    expect(db.rows[0].failures).toBe(6);
+  });
+
+  it('F16 (b6 fix round 1): hourly waits neither use up nor reset the ladder; attempts stays the total', async () => {
+    const db = new FakeDb();
+    await enqueueMirror(db as any, ban(7));
+    const seen: Array<[number, number, string | null, number]> = [];
+    const step = async (a: Answer) => {
+      db.makeDue();
+      await drainLocalBanMirrorsOnce(depsFor(db, fetchStub([a])));
+      const r = db.rows[0];
+      seen.push([r.attempts, r.failures, r.last_error, Math.round((r.next_attempt_at - Date.now()) / MIN)]);
+    };
+    // Five hours of 503 discipline_not_ready (a migration lag): five fixed waits, no failure counted.
+    for (let i = 0; i < 5; i++) await step(NOT_READY);
+    // The master is back but the first resend times out once: the FIRST rung (1 minute), not 360.
+    await step('abort');
+    await step('throw');
+    // Another wait in between: 60 minutes, and the ladder neither moves nor resets.
+    await step({ status: 429, body: { success: false, message: 'too_many_bans', code: 'too_many_bans' } });
+    await step('throw');
+    expect(seen).toEqual([
+      [1, 0, 'discipline_not_ready', 60], [2, 0, 'discipline_not_ready', 60], [3, 0, 'discipline_not_ready', 60],
+      [4, 0, 'discipline_not_ready', 60], [5, 0, 'discipline_not_ready', 60],
+      [6, 1, 'timeout', 1], [7, 2, 'network_error', 5], [8, 2, 'too_many_bans', 60], [9, 3, 'network_error', 15],
+    ]);
+    // The retry log line still carries the TOTAL attempts.
+    expect(lines.some((l) => l.includes('"event":"local_ban_mirror_retry"') && l.includes('"code":"timeout"') && l.includes('"attempts":6'))).toBe(true);
+    // A sent / refused answer leaves failures as it was.
+    await step(MIRRORED);
+    expect(db.rows[0]).toMatchObject({ status: 'sent', attempts: 10, failures: 3 });
+  });
+
+  it('F16: classifyAnswer marks only the fixed waits (wait:true); the backoff reads the FAILURES it is given', () => {
+    expect(classifyAnswer(503, NOT_READY.body, 9)).toEqual({ status: 'pending', retryInMs: 60 * MIN, code: 'discipline_not_ready', wait: true });
+    expect(classifyAnswer(500, { message: 'x' }, 0)).toEqual({ status: 'pending', retryInMs: MIN, code: 'x' });
+    expect(classifyAnswer(500, { message: 'x' }, 0).wait).toBeUndefined();
+    expect(classifyAnswer(201, MIRRORED.body, 4).wait).toBeUndefined();
+    expect(classifyAnswer(400, { code: 'invalid_body' }, 4).wait).toBeUndefined();
+  });
+
+  describe('F14 (b6 fix round 1): the 60 s tick retries a failed DDL', () => {
+    function tickWorld(opts: { ready?: boolean; ensureFails?: number; drainThrows?: boolean } = {}) {
+      let ready = opts.ready === true;
+      let fails = opts.ensureFails ?? 0;
+      const calls: string[] = [];
+      let release: (() => void) | null = null;
+      const gate = { hold: false };
+      const warns: string[] = [];
+      const logs: string[] = [];
+      const tick = createLocalBanMirrorTick({
+        isReady: () => ready,
+        ensure: async () => {
+          calls.push('ensure');
+          if (gate.hold) await new Promise<void>((r) => { release = r; });
+          if (fails > 0) { fails--; throw Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }); }
+        },
+        markReady: () => { calls.push('ready'); ready = true; },
+        drain: async () => { calls.push('drain'); if (opts.drainThrows) throw new Error('boom'); return {}; },
+        log: (l) => logs.push(l), warn: (l) => warns.push(l),
+      });
+      return { tick, calls, gate, warns, logs, isReady: () => ready, release: () => release && release() };
+    }
+
+    it('not ready + the DDL fails: not_ready, nothing drained, counted, logged (no ids); the next tick succeeds, marks ready, drains', async () => {
+      const w = tickWorld({ ensureFails: 1 });
+      const before = mirrorCounters().tableRetryFailures;
+      expect(await w.tick()).toBe('not_ready');
+      expect(w.calls).toEqual(['ensure']);
+      expect(w.isReady()).toBe(false);
+      expect(mirrorCounters().tableRetryFailures - before).toBe(1);
+      expect(mirrorCounters().lastErrorCode).toBe('ddl_ECONNRESET');
+      if (before === 0) expect(w.warns).toEqual(['[local-ban-mirror] {"event":"local_ban_mirror_table_retry_failed","code":"ECONNRESET","failures":1}']);
+      expect(await w.tick()).toBe('drained');
+      expect(w.calls).toEqual(['ensure', 'ensure', 'ready', 'drain']);
+      expect(w.isReady()).toBe(true);
+      expect(w.logs.some((l) => l.includes('"event":"local_ban_mirror_table_ready"') && l.includes('"via":"tick"'))).toBe(true);
+      // Ready from now on: the DDL is never run again; every tick just drains.
+      expect(await w.tick()).toBe('drained');
+      expect(w.calls).toEqual(['ensure', 'ensure', 'ready', 'drain', 'drain']);
+    });
+
+    it('ready at boot: a tick never runs the DDL, it only drains (the old interval call)', async () => {
+      const w = tickWorld({ ready: true });
+      for (let i = 0; i < 3; i++) expect(await w.tick()).toBe('drained');
+      expect(w.calls).toEqual(['drain', 'drain', 'drain']);
+    });
+
+    it('single-flight: a tick while a DDL try still runs does nothing (busy); two tries never overlap', async () => {
+      const w = tickWorld();
+      w.gate.hold = true;
+      const first = w.tick();
+      await flush();
+      expect(await w.tick()).toBe('busy');
+      expect(await w.tick()).toBe('busy');
+      expect(w.calls).toEqual(['ensure']);
+      w.release();
+      expect(await first).toBe('drained');
+      expect(w.calls).toEqual(['ensure', 'ready', 'drain']);
+    });
+
+    it('a DDL that keeps failing is logged once an hour, not every minute; a tick never throws', async () => {
+      const w = tickWorld({ ensureFails: 200 });
+      const before = mirrorCounters().tableRetryFailures;
+      for (let i = 0; i < 120; i++) expect(await w.tick()).toBe('not_ready');
+      const n0 = before;
+      const expected = Array.from({ length: 120 }, (_, i) => n0 + i + 1).filter((n) => n === 1 || n % 60 === 0).length;
+      expect(w.warns).toHaveLength(expected);
+      const thrower = tickWorld({ ready: true, drainThrows: true });
+      await expect(thrower.tick()).resolves.toBe('drained');
+    });
+
+    it('the handlers follow the flag the tick sets: refused while not ready, enqueued once the tick marked it ready', async () => {
+      const w = handlerWorld({ ready: false, master: MIRRORED });
+      await w.call('banUser', { userId: TARGET, reason: SENTINEL });
+      expect(w.frame('userBanned')).toEqual([{ success: true, userId: TARGET, mirror: 'enqueue_failed' }]);
+      const tick = createLocalBanMirrorTick({
+        isReady: () => w.scope.localBanMirrorReady === true,
+        ensure: async () => { /* the DDL succeeds now */ },
+        markReady: () => { w.scope.localBanMirrorReady = true; },
+        drain: async () => ({}),
+        log: () => {}, warn: () => {},
+      });
+      expect(await tick()).toBe('drained');
+      await w.call('adminMirrorLocalBan', { userId: TARGET, reason: SENTINEL });
+      expect(w.frame('adminMirrorLocalBanResult')).toEqual([{ success: true, userId: TARGET, mirror: 'queued' }]);
+      expect(w.db.rows).toHaveLength(1);
+      expect(w.db.rows[0]).toMatchObject({ op: 'ban', via: 'backfill', status: 'sent' });
+    });
   });
 
   it('a DB that is down never throws out of the drain', async () => {
@@ -448,12 +590,36 @@ describe('drainLocalBanMirrors', () => {
     expect(await latestMirrorOf(db as any, 7)).toEqual({ op: 'unban', status: 'pending' });
     expect(await latestMirrorOf(db as any, 99)).toBeNull();
     const all = await latestMirrorByUser(db as any);
-    expect(all['7']).toMatchObject({ op: 'unban', status: 'pending', code: 'discipline_not_ready' });
-    expect(all['8']).toMatchObject({ op: 'ban', status: 'refused', code: 'actor_not_site_admin' });
-    expect(all['9']).toMatchObject({ op: 'ban', status: 'not_linked', code: null });
-    expect(all['10']).toMatchObject({ op: 'ban', status: 'sent', code: 'mirrored' });
+    expect(all['7']).toMatchObject({ op: 'unban', status: 'pending', code: 'discipline_not_ready', noteOpen: false });
+    expect(all['8']).toMatchObject({ op: 'ban', status: 'refused', code: 'actor_not_site_admin', noteOpen: false });
+    expect(all['9']).toMatchObject({ op: 'ban', status: 'not_linked', code: null, noteOpen: false });
+    expect(all['10']).toMatchObject({ op: 'ban', status: 'sent', code: 'mirrored', noteOpen: true });
     for (const e of Object.values(all)) expect(e.at).toEqual(expect.any(String));
     expect(Object.keys(all).sort()).toEqual(['10', '7', '8', '9']);
+    // F17 (b6 fix round 1): an unban that never reached the master leaves the note open.
+    await enqueueMirror(db as any, unban(10, { actorMasterId: null }));
+    expect((await latestMirrorByUser(db as any))['10']).toMatchObject({ op: 'unban', status: 'actor_not_linked', noteOpen: true });
+  });
+
+  it('openBanMirrorOf (F15): the newest pending / sent row when it is a ban (with ITS master id); else null', async () => {
+    const db = new FakeDb();
+    expect(await openBanMirrorOf(db as any, 7)).toBeNull();                              // no row
+    await enqueueMirror(db as any, ban(7, { masterUserId: 'm-note' }));
+    expect(await openBanMirrorOf(db as any, 7)).toEqual({ masterUserId: 'm-note' });     // pending ban
+    await drainLocalBanMirrorsOnce(depsFor(db, fetchStub([MIRRORED])));
+    expect(await openBanMirrorOf(db as any, 7)).toEqual({ masterUserId: 'm-note' });     // sent ban
+    // An unban that is never sent (no admin link) does not close it.
+    await enqueueMirror(db as any, unban(7, { actorMasterId: null }));
+    expect(await openBanMirrorOf(db as any, 7)).toEqual({ masterUserId: 'm-note' });
+    // A queued unban does (the drain sends it after the ban).
+    await enqueueMirror(db as any, unban(7));
+    expect(await openBanMirrorOf(db as any, 7)).toBeNull();
+    // Rows the master never holds (not_linked / refused bans) are not an open note.
+    await enqueueMirror(db as any, ban(8, { masterUserId: null }));
+    expect(await openBanMirrorOf(db as any, 8)).toBeNull();
+    await enqueueMirror(db as any, ban(9));
+    await drainLocalBanMirrorsOnce(depsFor(db, fetchStub([{ status: 404, body: { code: 'player_not_found' } }])));
+    expect(await openBanMirrorOf(db as any, 9)).toBeNull();
   });
 
   it('readBanState: one read of the row (banned, kind, master id)', async () => {
@@ -516,7 +682,7 @@ function handlerWorld(opts: {
     resolveMasterId: async () => (opts.actorMaster === undefined ? 'm-admin' : opts.actorMaster),
     localBanMirrorReady: opts.ready !== false,
     getPool: () => db,
-    cleanReason, cleanRequiredReason, enqueueMirror, readBanState, latestMirrorOf,
+    cleanReason, cleanRequiredReason, enqueueMirror, readBanState, latestMirrorOf, openBanMirrorOf,
     drainLocalBanMirrors: (d: DrainDeps) => { const p = drainLocalBanMirrors(d); drains.push(p); return p; },
     localBanMirrorDeps: () => depsFor(db, f),
     Sentry: null,
@@ -650,6 +816,129 @@ describe('the REAL handlers: the local ban first, the mirror never in its way', 
     expect(failed.db.rows).toEqual([]);
   });
 
+  describe('F15 / F17 (b6 fix round 1): an unban whose mirror was never written can be sent again', () => {
+    it('ban sent -> unban saved but its enqueue THROWS -> pressing Unban again queues the unban (no 2nd local write) and closes the note', async () => {
+      const w = handlerWorld({ banned: false, master: MIRRORED });
+      await w.call('banUser', { userId: TARGET, reason: SENTINEL });
+      expect(w.db.rows[0]).toMatchObject({ op: 'ban', status: 'sent' });
+      w.db.failInsert = true;
+      await w.call('unbanUser', { userId: TARGET, reason: SENTINEL });
+      expect(w.frame('userUnbanned')).toEqual([{ success: true, userId: TARGET, mirror: 'enqueue_failed' }]);
+      expect(w.db.users.get(TARGET)!.banned).toBe(false);
+      expect(w.db.rows).toHaveLength(1);
+      // The master is answering again; the admin presses Unban again (the row is already unbanned).
+      w.db.failInsert = false;
+      const lifted = fetchStub([LIFTED]);
+      w.scope.localBanMirrorDeps = () => depsFor(w.db, lifted);
+      await w.call('unbanUser', { userId: TARGET, reason: 'second press' });
+      expect(w.frame('userUnbanned')[1]).toEqual({ success: true, userId: TARGET, mirror: 'queued' });
+      expect(w.unbanWrites).toEqual([TARGET]);                                        // ONE local write, from the first press
+      expect(w.db.rows).toHaveLength(2);
+      expect(w.db.rows[1]).toMatchObject({ op: 'unban', via: 'unban', master_user_id: 'm-target', actor_master_id: 'm-admin', local_at: null, status: 'sent', master_result: 'lifted' });
+      expect(lifted.calls.map((c) => [c.body.op, c.body.via, c.body.masterUserId, c.body.at])).toEqual([['unban', 'unban', 'm-target', null]]);
+      await flush();
+      const rows = w.db.audits.filter((a) => a.action === 'UNBAN_USER');
+      expect(rows[1].details).toEqual({
+        targetUserId: TARGET, wasBanned: false, unbanSaved: false, mirrorCatchUp: true, reason: 'second press', mirrorKey: w.db.rows[1].mirror_key, mirror: 'queued',
+      });
+      const out = lines.filter((l) => l.includes('| UNBAN_USER |')).pop()!;
+      expect(out).toContain('"mirrorCatchUp":true');
+      expect(out).toContain('"mirror":"queued"');
+      expect(out).not.toContain(w.db.rows[1].mirror_key);
+      // A third press: the newest sent / pending row is now the unban -> exactly as before.
+      await w.call('unbanUser', { userId: TARGET });
+      expect(w.frame('userUnbanned')[2]).toEqual({ success: true, userId: TARGET, mirror: 'not_needed' });
+      expect(w.db.rows).toHaveLength(2);
+      expect([...w.stubbed]).toEqual([]);
+    });
+
+    it('the unban goes to the BAN row\'s master id (the account the note is on), not a changed local stamp', async () => {
+      const w = handlerWorld({ banned: false, stats: { masterUserId: 'm-restamped' }, master: LIFTED });
+      await enqueueMirror(w.db as any, ban(TARGET, { masterUserId: 'm-note-owner' }));
+      w.db.rows[0].status = 'sent';
+      await w.call('unbanUser', { userId: TARGET, reason: SENTINEL });
+      expect(w.frame('userUnbanned')).toEqual([{ success: true, userId: TARGET, mirror: 'queued' }]);
+      expect(w.db.rows[1]).toMatchObject({ op: 'unban', master_user_id: 'm-note-owner', status: 'sent' });
+    });
+
+    it('a pending ban (never sent yet) is followed by the unban, in order', async () => {
+      const w = handlerWorld({ banned: false, master: 'throw' });
+      await enqueueMirror(w.db as any, ban(TARGET));
+      await w.call('unbanUser', { userId: TARGET, reason: SENTINEL });
+      expect(w.frame('userUnbanned')).toEqual([{ success: true, userId: TARGET, mirror: 'queued' }]);
+      expect(w.db.mirrorOf(TARGET).map((r) => [r.op, r.status])).toEqual([['ban', 'pending'], ['unban', 'pending']]);
+      expect(w.f.calls.map((c) => c.body.op)).toEqual(['ban']);                     // the unban waits behind its ban
+    });
+
+    it('an earlier unban that was never sent (no admin link) is re-queued by a linked admin; an unlinked admin gets actor_not_linked', async () => {
+      const w = handlerWorld({ banned: false, master: LIFTED });
+      await enqueueMirror(w.db as any, ban(TARGET));
+      w.db.rows[0].status = 'sent';
+      await enqueueMirror(w.db as any, unban(TARGET, { actorMasterId: null }));
+      w.scope.resolveMasterId = async () => null;
+      await w.call('unbanUser', { userId: TARGET, reason: SENTINEL });
+      expect(w.frame('userUnbanned')).toEqual([{ success: true, userId: TARGET, mirror: 'actor_not_linked' }]);
+      w.scope.resolveMasterId = async () => 'm-admin';
+      await w.call('unbanUser', { userId: TARGET, reason: SENTINEL });
+      expect(w.frame('userUnbanned')[1]).toEqual({ success: true, userId: TARGET, mirror: 'queued' });
+      expect(w.db.mirrorOf(TARGET).map((r) => [r.op, r.status])).toEqual([['ban', 'sent'], ['unban', 'actor_not_linked'], ['unban', 'actor_not_linked'], ['unban', 'sent']]);
+    });
+
+    it('a plain not-banned account answers exactly as before; so does one we cannot check (table not ready / read failed)', async () => {
+      const plain = handlerWorld({ banned: false, master: MIRRORED });
+      await plain.call('unbanUser', { userId: TARGET, reason: SENTINEL });
+      expect(plain.frame('userUnbanned')).toEqual([{ success: true, userId: TARGET, mirror: 'not_needed' }]);
+      await flush();
+      expect(plain.db.audits.find((a) => a.action === 'UNBAN_USER')!.details).toEqual({
+        targetUserId: TARGET, wasBanned: false, unbanSaved: false, reason: SENTINEL, mirrorKey: null, mirror: 'not_needed',
+      });
+      expect(plain.db.rows).toEqual([]);
+      expect(plain.f.calls).toEqual([]);
+      // The newest sent row is an unban: the note is closed.
+      const closed = handlerWorld({ banned: false, master: MIRRORED });
+      await enqueueMirror(closed.db as any, ban(TARGET));
+      await enqueueMirror(closed.db as any, unban(TARGET));
+      for (const r of closed.db.rows) r.status = 'sent';
+      await closed.call('unbanUser', { userId: TARGET });
+      expect(closed.frame('userUnbanned')).toEqual([{ success: true, userId: TARGET, mirror: 'not_needed' }]);
+      expect(closed.db.rows).toHaveLength(2);
+      // Table not ready: no read at all, today's answer.
+      const notReady = handlerWorld({ banned: false, ready: false });
+      await enqueueMirror(notReady.db as any, ban(TARGET));
+      await notReady.call('unbanUser', { userId: TARGET });
+      expect(notReady.frame('userUnbanned')).toEqual([{ success: true, userId: TARGET, mirror: 'not_needed' }]);
+      expect(notReady.db.rows).toHaveLength(1);
+      // The read fails: today's answer, logged without the reason.
+      const failing = handlerWorld({ banned: false });
+      await enqueueMirror(failing.db as any, ban(TARGET));
+      failing.db.failOpenCheck = true;
+      await failing.call('unbanUser', { userId: TARGET, reason: SENTINEL });
+      expect(failing.frame('userUnbanned')).toEqual([{ success: true, userId: TARGET, mirror: 'not_needed' }]);
+      expect(lines.some((l) => l.includes('local_ban_mirror_open_check_failed') && l.includes(`"localUserId":${TARGET}`) && l.includes('57014'))).toBe(true);
+    });
+
+    it('the catch-up enqueue throws -> enqueue_failed again (and the next press can still catch it up)', async () => {
+      const w = handlerWorld({ banned: false, master: LIFTED });
+      await enqueueMirror(w.db as any, ban(TARGET));
+      w.db.rows[0].status = 'sent';
+      w.db.failInsert = true;
+      await w.call('unbanUser', { userId: TARGET, reason: SENTINEL });
+      expect(w.frame('userUnbanned')).toEqual([{ success: true, userId: TARGET, mirror: 'enqueue_failed' }]);
+      expect(lines.some((l) => l.includes('local_ban_mirror_enqueue_failed') && l.includes('"op":"unban"') && l.includes('42P01'))).toBe(true);
+      w.db.failInsert = false;
+      await w.call('unbanUser', { userId: TARGET, reason: SENTINEL });
+      expect(w.frame('userUnbanned')[1]).toEqual({ success: true, userId: TARGET, mirror: 'queued' });
+    });
+
+    it('a system ban (tombstone / retired seed) is still refused before any mirror read', async () => {
+      const w = handlerWorld({ banned: true, stats: { mergedInto: 7 } });
+      await enqueueMirror(w.db as any, ban(TARGET));
+      await w.call('unbanUser', { userId: TARGET, reason: SENTINEL });
+      expect(w.frame('userUnbanned')[0]).toMatchObject({ success: false, code: 'system_ban' });
+      expect(w.db.rows).toHaveLength(1);
+    });
+  });
+
   it('a bad id or a too-long reason is refused with the handler\'s own result event, before any write', async () => {
     const w = handlerWorld({ banned: true });
     for (const ev of ['banUser', 'unbanUser', 'adminIPBan', 'adminKickPlayer', 'adminMirrorLocalBan']) {
@@ -694,6 +983,24 @@ describe('the REAL handlers: the local ban first, the mirror never in its way', 
     expect(w.db.audits.find((a) => a.action === 'ADMIN_KICK')!.details).toEqual({ targetUserId: TARGET, tokenRevocation: 'revoked', reason: SENTINEL });
     expect(lines.find((l) => l.includes('| ADMIN_KICK |'))).toContain('{"targetUserId":42,"tokenRevocation":"revoked","reasonGiven":true}');
     expect(w.db.rows).toEqual([]);
+  });
+
+  it('F20 (b6 fix round 1): a kick with NO reason stores reason null (never "older .online dashboard"); ban / unban keep NO_REASON_TEXT', async () => {
+    for (const reason of [undefined, '', '   ', '\u0000']) {
+      const w = handlerWorld();
+      await w.call('adminKickPlayer', { userId: TARGET, ...(reason === undefined ? {} : { reason }) });
+      expect(w.frame('adminKickResult')[0]).toMatchObject({ success: true, userId: TARGET, kicked: 1 });
+      await flush();
+      expect(w.db.audits.find((a) => a.action === 'ADMIN_KICK')!.details).toEqual({ targetUserId: TARGET, tokenRevocation: 'revoked', reason: null });
+      expect(lines.filter((l) => l.includes('| ADMIN_KICK |')).pop()).toContain('{"targetUserId":42,"tokenRevocation":"revoked","reasonGiven":false}');
+      expect(JSON.stringify(w.db.audits)).not.toContain(NO_REASON_TEXT);
+    }
+    const b = handlerWorld({ master: MIRRORED });
+    await b.call('banUser', { userId: TARGET });
+    await b.call('unbanUser', { userId: TARGET });
+    await flush();
+    expect(b.db.audits.find((a) => a.action === 'BAN_USER')!.details.reason).toBe(NO_REASON_TEXT);
+    expect(b.db.audits.find((a) => a.action === 'UNBAN_USER')!.details.reason).toBe(NO_REASON_TEXT);
   });
 
   describe('adminMirrorLocalBan ("Add to main record")', () => {
@@ -742,17 +1049,34 @@ describe('the REAL handlers: the local ban first, the mirror never in its way', 
     });
   });
 
-  it('wiring (source): DURABLE_AUDIT_ACTIONS has LOCAL_BAN_MIRROR_BACKFILL (not UNBAN_REFUSED_SYSTEM_BAN); boot creates the table and starts the drain only once ready', () => {
+  it('wiring (source): DURABLE_AUDIT_ACTIONS has LOCAL_BAN_MIRROR_BACKFILL (not UNBAN_REFUSED_SYSTEM_BAN); boot creates the table and ALWAYS schedules the tick (F14)', () => {
     const durable = SRC.slice(SRC.indexOf('const DURABLE_AUDIT_ACTIONS = new Set(['), SRC.indexOf(']);', SRC.indexOf('const DURABLE_AUDIT_ACTIONS = new Set([')));
     expect(durable).toContain("'LOCAL_BAN_MIRROR_BACKFILL'");
     expect(durable).not.toContain('UNBAN_REFUSED_SYSTEM_BAN');
     for (const a of ["'BAN_USER'", "'UNBAN_USER'", "'ADMIN_IP_BAN'", "'ADMIN_KICK'"]) expect(durable).toContain(a);
     const boot = SRC.slice(SRC.indexOf('await ensureMasterMergeFoldTable(getPool());'), SRC.indexOf('ensureMasterStatusColumns(getPool())'));
     expect(boot).toContain('try { await ensureLocalBanMirrorTable(getPool()); localBanMirrorReady = true; } catch (e: any) {');
-    expect(boot).toContain("[local-ban-mirror] table create failed (bans still work; mirrors wait for the next boot):");
-    expect(boot.indexOf('if (localBanMirrorReady) {')).toBeGreaterThan(boot.indexOf('localBanMirrorReady = true'));
-    expect(boot).toContain('setInterval(() => { void drainLocalBanMirrors(localBanMirrorDeps()); }, 60_000)');
-    expect(boot).toContain('}, 30_000);');
+    expect(boot).toContain("[local-ban-mirror] table create failed (bans still work; the 60 s tick retries it):");
+    expect(boot).not.toContain('mirrors wait for the next boot');
+    // b6 fix round 1 (F14): the interval + the first drain are scheduled whether or not the boot
+    // DDL succeeded (no `if (localBanMirrorReady)` gate); the tick retries the DDL and marks ready.
+    expect(boot).not.toContain('if (localBanMirrorReady) {');
+    const tickAt = boot.indexOf('const localBanMirrorTick = createLocalBanMirrorTick({');
+    expect(tickAt).toBeGreaterThan(boot.indexOf('localBanMirrorReady = true; } catch'));
+    const tickSrc = boot.slice(tickAt, boot.indexOf('});', tickAt));
+    expect(tickSrc).toContain('isReady: () => localBanMirrorReady,');
+    expect(tickSrc).toContain('ensure: () => ensureLocalBanMirrorTable(getPool()),');
+    expect(tickSrc).toContain('markReady: () => { localBanMirrorReady = true; },');
+    expect(tickSrc).toContain('drain: () => drainLocalBanMirrors(localBanMirrorDeps()),');
+    expect(boot).toContain('setInterval(() => { void localBanMirrorTick(); }, 60_000).unref?.();');
+    expect(boot).toContain('const firstDrain = setTimeout(() => { void localBanMirrorTick(); }, 30_000);');
+    // The interval is not nested in any block (it sits at the boot function's own indentation).
+    expect(boot).toContain('\n  setInterval(() => { void localBanMirrorTick(); }, 60_000)');
+    // The stale "Add to main record catches it up" claim for an unban is gone (F17).
+    const decl = SRC.slice(SRC.indexOf('// 2026-12-11 (player discipline step 9, P9-SPEC.md 5.2) — the local-ban mirror outbox.'), SRC.indexOf('let localBanMirrorReady = false;'));
+    expect(decl).toContain('Only a BAN is caught up by the dashboard\'s "Add to');
+    expect(decl).not.toContain('"Add to main record" catches it up later');
+    expect(SRC).not.toContain('mirrors wait for the next boot');
     // /api/health gains localBanMirror (counters, no ids); adminStats gains localBanMirrors only once ready.
     expect(SRC).toContain("localBanMirror: healthSection('localBanMirror', () => ({");
     const stats = handlerSrc('getAdminStats', '\n  });\n');
@@ -854,8 +1178,59 @@ describeDb('the outbox on Postgres (PGlite)', () => {
       { op: 'unban', status: 'sent', attempts: 1, master_result: 'mirrored', master_action_id: 'act-0001', has_sent: true },
     ]);
     const all = await latestMirrorByUser(pool);
-    expect(all['7']).toMatchObject({ op: 'unban', status: 'sent', code: 'mirrored' });
-    expect(all['9']).toMatchObject({ op: 'ban', status: 'not_linked', code: null });
+    expect(all['7']).toMatchObject({ op: 'unban', status: 'sent', code: 'mirrored', noteOpen: false });
+    expect(all['8']).toMatchObject({ op: 'ban', status: 'sent', noteOpen: true });
+    expect(all['9']).toMatchObject({ op: 'ban', status: 'not_linked', code: null, noteOpen: false });
     expect(await latestMirrorOf(pool, 8)).toEqual({ op: 'ban', status: 'sent' });
+    // F17: an unban row that is never sent leaves account 8's note open; a queued one closes it.
+    await enqueueMirror(pool, unban(8, { actorMasterId: null }));
+    expect((await latestMirrorByUser(pool))['8']).toMatchObject({ op: 'unban', status: 'actor_not_linked', noteOpen: true });
+    await enqueueMirror(pool, unban(8));
+    expect((await latestMirrorByUser(pool))['8']).toMatchObject({ op: 'unban', status: 'pending', noteOpen: false });
+  });
+
+  it('F16: `failures` is added to a table made BEFORE it (additive, idempotent, existing rows 0); waits leave it, failures count', async () => {
+    // A table in the pre-fix shape (no `failures`) with a pending row, as an earlier boot left it.
+    await pool.query('DROP TABLE local_ban_mirrors');
+    await pool.query(`CREATE TABLE local_ban_mirrors (
+      id BIGSERIAL PRIMARY KEY, mirror_key TEXT NOT NULL UNIQUE, op TEXT NOT NULL, via TEXT NOT NULL, local_user_id INTEGER NOT NULL,
+      master_user_id TEXT, actor_local_user_id INTEGER, actor_master_id TEXT, reason TEXT NOT NULL, local_at TIMESTAMPTZ,
+      status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      last_error TEXT, master_result TEXT, master_action_id TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), sent_at TIMESTAMPTZ)`);
+    await pool.query(`INSERT INTO local_ban_mirrors (mirror_key, op, via, local_user_id, master_user_id, actor_master_id, reason, attempts)
+      VALUES ('k-old-0001', 'ban', 'ban', 7, 'm-7', 'm-admin', 'r', 4)`);
+    await ensureLocalBanMirrorTable(pool);
+    await ensureLocalBanMirrorTable(pool);
+    const col = await pool.query(`SELECT data_type, is_nullable, column_default FROM information_schema.columns
+      WHERE table_name = 'local_ban_mirrors' AND column_name = 'failures'`);
+    expect(col.rows).toEqual([{ data_type: 'integer', is_nullable: 'NO', column_default: '0' }]);
+    expect((await pool.query('SELECT attempts, failures FROM local_ban_mirrors')).rows).toEqual([{ attempts: 4, failures: 0 }]);
+    // The old row (4 attempts, all of them hourly waits) times out once: the FIRST rung, 1 minute.
+    await drainLocalBanMirrorsOnce(depsFor(pool, fetchStub(['abort'])));
+    const after = async () => (await pool.query(`SELECT attempts, failures, last_error,
+      ROUND(EXTRACT(EPOCH FROM (next_attempt_at - NOW())) / 60)::int AS wait_min FROM local_ban_mirrors`)).rows[0];
+    expect(await after()).toEqual({ attempts: 5, failures: 1, last_error: 'timeout', wait_min: 1 });
+    await pool.query(`UPDATE local_ban_mirrors SET next_attempt_at = NOW() - INTERVAL '1 second'`);
+    await drainLocalBanMirrorsOnce(depsFor(pool, fetchStub([NOT_READY])));
+    expect(await after()).toEqual({ attempts: 6, failures: 1, last_error: 'discipline_not_ready', wait_min: 60 });
+    await pool.query(`UPDATE local_ban_mirrors SET next_attempt_at = NOW() - INTERVAL '1 second'`);
+    await drainLocalBanMirrorsOnce(depsFor(pool, fetchStub(['throw'])));
+    expect(await after()).toEqual({ attempts: 7, failures: 2, last_error: 'network_error', wait_min: 5 });
+    await pool.query(`UPDATE local_ban_mirrors SET next_attempt_at = NOW() - INTERVAL '1 second'`);
+    await drainLocalBanMirrorsOnce(depsFor(pool, fetchStub([MIRRORED])));
+    expect((await pool.query('SELECT status, attempts, failures FROM local_ban_mirrors')).rows).toEqual([{ status: 'sent', attempts: 8, failures: 2 }]);
+  });
+
+  it('F15: openBanMirrorOf on the real SQL (the newest pending / sent row, when it is a ban)', async () => {
+    expect(await openBanMirrorOf(pool, 7)).toBeNull();
+    await enqueueMirror(pool, ban(7, { masterUserId: 'm-note' }));
+    await drainLocalBanMirrorsOnce(depsFor(pool, fetchStub([MIRRORED])));
+    expect(await openBanMirrorOf(pool, 7)).toEqual({ masterUserId: 'm-note' });
+    await enqueueMirror(pool, unban(7, { actorMasterId: null }));
+    expect(await openBanMirrorOf(pool, 7)).toEqual({ masterUserId: 'm-note' });
+    await enqueueMirror(pool, unban(7));
+    expect(await openBanMirrorOf(pool, 7)).toBeNull();
+    await enqueueMirror(pool, ban(8, { masterUserId: null }));
+    expect(await openBanMirrorOf(pool, 8)).toBeNull();
   });
 });
