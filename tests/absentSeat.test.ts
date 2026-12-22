@@ -292,6 +292,10 @@ function world(opts: WorldOpts = {}) {
     // R2 (2026-10-11): the seat-teardown helper block (SEAT_TEARDOWN_SRC) tests it.
     FiveCardDrawTable: class {},
     addChipsToUser: async (uid: number, amount: number) => { credits.push({ uid, amount }); return true; },
+    // Platform sweep 2026-12-22 — a cash-out's idempotency key + the ledger retry of a failed credit
+    // (tests/platformSweepPs.test.ts tests them); every credit here succeeds, so no retry runs.
+    walletCreditKey: (kind: string, details: Record<string, unknown>) => ({ key: `wallet:${kind.toLowerCase()}:test`, kind, details }),
+    settleFailedWalletCredit: async () => {},
     auditLog: (actor: string, action: string, d: any) => { audits.push({ actor, action, d }); },
     saveProgress: async () => true,
     progressionManager: { getClientProgress: () => ({ hydrated: true, xp: 10, level: 3, achievements: [] }) },

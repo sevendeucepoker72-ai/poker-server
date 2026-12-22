@@ -215,6 +215,10 @@ function harness(opts: HarnessOpts = {}) {
     settleDecidedQuickGame: () => false,   // R3 (S1-4) — no quick game decided here
     shutdownFlushActive: () => false,   // R2 (item 1) — the shutdown flush is not running
     addChipsToUser: async (uid: number, amount: number) => { credits.push({ uid, amount }); return true; },
+    // Platform sweep 2026-12-22 — a cash-out's idempotency key + the ledger retry of a failed credit
+    // (tests/platformSweepPs.test.ts tests them); every credit here succeeds, so no retry runs.
+    walletCreditKey: (kind: string, details: Record<string, unknown>) => ({ key: `wallet:${kind.toLowerCase()}:test`, kind, details }),
+    settleFailedWalletCredit: async () => {},
     auditLog: (actor: string, action: string, details: Record<string, unknown>) => { audits.push([actor, action, details]); },
     saveProgress: async (...a: unknown[]) => { saves.push(a); return true; },
     progressionManager: { getClientProgress: () => ({ hydrated: true, xp: 10, level: 2, achievements: [] }) },

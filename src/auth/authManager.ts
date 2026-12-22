@@ -1,6 +1,6 @@
 import { Pool } from 'pg';
 import { TOURNAMENT_RESULTS_DDL } from '../game/tournamentResults';
-import { PRIZE_LEDGER_PENDING_DDL } from '../game/prizeLedger';
+import { PRIZE_LEDGER_PENDING_DDL, PRIZE_LEDGER_DDL } from '../game/prizeLedger';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
@@ -351,6 +351,9 @@ export async function initDB(): Promise<void> {
   }
   // 2026-10-24 (Sit & Go fix-all F16) — prize / refund settlements still pending (retried after a restart).
   await pool.query(PRIZE_LEDGER_PENDING_DDL).catch((e: any) => console.warn('[Auth] prize_ledger_pending:', e.message));
+  // Platform sweep 2026-12-22 — the ledger's key table at boot too (it was created lazily by the
+  // ledger's first settlement): a keyed cash-out credit (addChipsToUser + WalletCreditKey) writes it.
+  await pool.query(PRIZE_LEDGER_DDL).catch((e: any) => console.warn('[Auth] prize_payouts:', e.message));
   await pool.query(`
     CREATE TABLE IF NOT EXISTS user_hand_history (
       id          BIGSERIAL PRIMARY KEY,
@@ -1028,10 +1031,46 @@ export async function deductChips(userId: number, amount: number, db?: ChipQuery
   } catch { return false; }
 }
 
-export async function addChipsToUser(userId: number, chips: number, db?: ChipQueryable): Promise<boolean> {
+/**
+ * Platform sweep 2026-12-22 (ps-game-cashout-single-attempt-loss) — an
+ * idempotency key for ONE wallet credit (a cash-out, a buy-in refund). The same
+ * key is credited at most once, ever: by addChipsToUser below, or by the prize
+ * ledger (src/game/prizeLedger.ts) retrying it, which shares prize_payouts.
+ */
+export interface WalletCreditKey {
+  key: string;
+  /** prize_payouts.kind, e.g. CASH_OUT, BUY_IN_REFUND. */
+  kind: string;
+  details?: Record<string, unknown>;
+}
+
+/**
+ * The idempotent credit: the key's prize_payouts row and the wallet credit in
+ * ONE statement (one implicit transaction), so they commit together or not at
+ * all. A key already in prize_payouts (an earlier attempt committed, even one
+ * whose answer was lost) inserts nothing and credits nothing. Casts on every
+ * parameter: each is typed once for both statements.
+ */
+export const IDEMPOTENT_CHIP_CREDIT_SQL = `WITH ins AS (
+  INSERT INTO prize_payouts (payout_key, user_id, amount, kind, details)
+  VALUES ($1::text, $2::integer, $3::bigint, $4::text, $5::jsonb)
+  ON CONFLICT (payout_key) DO NOTHING
+  RETURNING payout_key
+)
+UPDATE users SET chips = chips + $3::bigint WHERE id = $2::integer AND EXISTS (SELECT 1 FROM ins)`;
+
+export async function addChipsToUser(userId: number, chips: number, db?: ChipQueryable, idem?: WalletCreditKey): Promise<boolean> {
   if (chips === 0) return true; // nothing to credit (no write; same result as before)
   if (!isPositiveWholeAmount(chips)) return refuseAmount('addChipsToUser', userId, chips);
-  try { await (db || pool).query('UPDATE users SET chips = chips + $1 WHERE id = $2', [chips, userId]); return true; } catch { return false; }
+  try {
+    // Platform sweep 2026-12-22 — with a key: exactly once (a retry under the same key is a no-op).
+    if (idem && typeof idem.key === 'string' && idem.key) {
+      await (db || pool).query(IDEMPOTENT_CHIP_CREDIT_SQL, [idem.key, userId, chips, String(idem.kind || 'CREDIT'), JSON.stringify(idem.details || {})]);
+      return true;
+    }
+    await (db || pool).query('UPDATE users SET chips = chips + $1 WHERE id = $2', [chips, userId]);
+    return true;
+  } catch { return false; }
 }
 
 /**

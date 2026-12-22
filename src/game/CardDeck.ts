@@ -7,9 +7,31 @@ export interface DeckCommitment {
   handNumber: number;
 }
 
-function seededRandom(seed: string): () => number {
-  // Simple xorshift PRNG seeded from SHA-256 of seed string
-  const hash = crypto.createHash('sha256').update(seed).digest();
+/**
+ * Platform sweep 2026-12-22 (P0 ps-game-deck-commitment-reveals-cards) — the
+ * shuffle's PRNG state is derived from the seed with a KEYED hash:
+ * HMAC-SHA256(key = seed, message = DECK_SHUFFLE_DOMAIN). The deck order was
+ * seeded from SHA-256(seed), which IS the commitment hash broadcast to every
+ * client (deckCommitment) and served by /api/fairness BEFORE the hand: anyone
+ * could rebuild every hole card and the board from it. The commitment stays
+ * SHA-256(seed) (frames, /api/fairness and its `verified` check unchanged); the
+ * deck can no longer be computed from it, and the revealed seed still replays
+ * the exact order (xorshift128 over the HMAC bytes 0-15, then Fisher-Yates).
+ * The domain-tagged shuffles (shuffleForeignCards: SHA-256(seed + ':' + domain),
+ * Short Deck: SHA-256(seed + ':shortdeck')) were never the published hash and
+ * are unchanged. NEVER seed a deal from SHA-256(seed) again.
+ */
+const DECK_SHUFFLE_DOMAIN = 'deck-shuffle-v2';
+/** serialize()'s marker: a snapshot without it was dealt by the old derivation (replayed as such). */
+const DECK_DERIVATION_VERSION = 2;
+
+function deckShuffleDigest(seed: string): Buffer {
+  return crypto.createHmac('sha256', seed).update(DECK_SHUFFLE_DOMAIN).digest();
+}
+
+function seededRandom(seed: string, digest?: Buffer): () => number {
+  // Simple xorshift PRNG seeded from SHA-256 of seed string (or the given digest)
+  const hash = digest || crypto.createHash('sha256').update(seed).digest();
   let s0 = hash.readUInt32BE(0);
   let s1 = hash.readUInt32BE(4);
   let s2 = hash.readUInt32BE(8);
@@ -51,8 +73,8 @@ export class CardDeck {
     const hash = crypto.createHash('sha256').update(seed).digest('hex');
     this._commitment = { seed, hash, handNumber };
 
-    // Fisher-Yates shuffle using seeded PRNG
-    const rng = seededRandom(seed);
+    // Fisher-Yates shuffle using seeded PRNG (keyed from the seed: never from the public hash)
+    const rng = seededRandom(seed, deckShuffleDigest(seed));
     for (let i = this.cards.length - 1; i > 0; i--) {
       const j = Math.floor(rng() * (i + 1));
       [this.cards[i], this.cards[j]] = [this.cards[j], this.cards[i]];
@@ -116,20 +138,27 @@ export class CardDeck {
    * card order and the same "cards already dealt" pointer without ever
    * serializing the card array itself.
    */
-  serialize(): { commitment: DeckCommitment | null; currentIndex: number } {
+  serialize(): { commitment: DeckCommitment | null; currentIndex: number; deckDerivation: number } {
     return {
       commitment: this._commitment,
       currentIndex: this.currentIndex,
+      // Platform sweep 2026-12-22 — which PRNG derivation dealt this deck (2 = keyed, above).
+      deckDerivation: DECK_DERIVATION_VERSION,
     };
   }
 
-  static deserialize(snapshot: { commitment: DeckCommitment | null; currentIndex: number }): CardDeck {
+  static deserialize(snapshot: { commitment: DeckCommitment | null; currentIndex: number; deckDerivation?: number }): CardDeck {
     const deck = new CardDeck();
     deck.reset();
     if (snapshot.commitment) {
-      // Replay the shuffle deterministically with the original seed.
+      // Replay the shuffle deterministically with the original seed. A snapshot
+      // written before 2026-12-22 (no deckDerivation) was dealt from SHA-256(seed):
+      // it is replayed that way so a restored hand keeps the cards it was dealt.
       deck._commitment = snapshot.commitment;
-      const rng = seededRandom(snapshot.commitment.seed);
+      const seed = snapshot.commitment.seed;
+      const rng = snapshot.deckDerivation === DECK_DERIVATION_VERSION
+        ? seededRandom(seed, deckShuffleDigest(seed))
+        : seededRandom(seed);
       for (let i = deck.cards.length - 1; i > 0; i--) {
         const j = Math.floor(rng() * (i + 1));
         [deck.cards[i], deck.cards[j]] = [deck.cards[j], deck.cards[i]];

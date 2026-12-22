@@ -1441,17 +1441,22 @@ export class PokerTable extends EventEmitter {
       if (this.seats[sbSeat].chipCount === 0) {
         this.seats[sbSeat].allIn = true;
       }
-      this.actionLog.push({
-        seatIndex: sbSeat,
-        playerName: this.seats[sbSeat].playerName,
-        action: `posted SB ${sbAmount}`,
-      });
+      // Platform sweep 2026-12-22 (ps-game-posted-bb-zero) — an ante that took the
+      // whole stack leaves nothing to post: no 'posted SB 0' line and no 0 blindPosted
+      // (as the ante's own `anteAmount > 0`). The bet and allIn above are unchanged.
+      if (sbAmount > 0) {
+        this.actionLog.push({
+          seatIndex: sbSeat,
+          playerName: this.seats[sbSeat].playerName,
+          action: `posted SB ${sbAmount}`,
+        });
 
-      this.emit('blindPosted', {
-        seatIndex: sbSeat,
-        amount: sbAmount,
-        type: 'small',
-      });
+        this.emit('blindPosted', {
+          seatIndex: sbSeat,
+          amount: sbAmount,
+          type: 'small',
+        });
+      }
     }
 
     // Post big blind
@@ -1463,17 +1468,20 @@ export class PokerTable extends EventEmitter {
       if (this.seats[bbSeat].chipCount === 0) {
         this.seats[bbSeat].allIn = true;
       }
-      this.actionLog.push({
-        seatIndex: bbSeat,
-        playerName: this.seats[bbSeat].playerName,
-        action: `posted BB ${bbAmount}`,
-      });
+      // Platform sweep 2026-12-22 (ps-game-posted-bb-zero) — no 'posted BB 0' line (see the SB above).
+      if (bbAmount > 0) {
+        this.actionLog.push({
+          seatIndex: bbSeat,
+          playerName: this.seats[bbSeat].playerName,
+          action: `posted BB ${bbAmount}`,
+        });
 
-      this.emit('blindPosted', {
-        seatIndex: bbSeat,
-        amount: bbAmount,
-        type: 'big',
-      });
+        this.emit('blindPosted', {
+          seatIndex: bbSeat,
+          amount: bbAmount,
+          type: 'big',
+        });
+      }
     }
 
     this.currentBetToMatch = this.config.bigBlind;
@@ -3804,7 +3812,8 @@ export interface PokerTableSnapshot {
     deadMoneyThisHand?: number;
   }>;
   sittingOutSeats: number[];
-  deck: { commitment: { seed: string; hash: string; handNumber: number } | null; currentIndex: number };
+  // deckDerivation (platform sweep 2026-12-22): absent on a snapshot written before then (CardDeck.deserialize).
+  deck: { commitment: { seed: string; hash: string; handNumber: number } | null; currentIndex: number; deckDerivation?: number };
   actionLog: ActionLogEntry[];
   startChips: Array<[number, number]>;
 }

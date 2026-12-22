@@ -81,7 +81,7 @@ import { FiveCardDrawTable } from './game/variants/FiveCardDrawTable';
 import { SevenStudTable } from './game/variants/SevenStudTable';
 import type { PineappleTable } from './game/variants/PineappleTable';
 import { VariantType } from './game/variants/PokerVariant';
-import { initDB, registerUser, isUsernameTaken, getUserFromToken, saveProgress, loadProgress, isUserAdmin, isUserBanned, getUserChips, deductChips, bumpTokenVersion, getAllUsers, banUser as banUserDB, unbanUser as unbanUserDB, addChipsToUser, getTotalUsers, getLeaderboard, searchUsers, mergeUserStats, setDisplayName, getPool, loadInventory, grantItem as dbGrantItem, equipItem as dbEquipItem, hasClaimedToday, recordDailyClaim, updateLoginStreak, tickScratchProgress, consumeScratchCard, claimBattlePassTier as dbClaimBattlePassTier, loadBattlePassClaims, upsertCareerProgress, loadCareerProgress, claimCareerReward, persistCustomization, persistPreferences, recordHand, loadHandHistory, persistStars as dbPersistStars, addStarsToUser, deductStars, refillBrokeUser, loadDurableProgress, findUsersByDisplayName, getPublicNames, getListablePublicNames, DEFAULT_CHIPS, DEFAULT_LEVEL, DEFAULT_XP, getScopedSigningKey, verifyLegacyTokenClaims, loadBroadcastOptOuts, SCRATCH_CARDS_PER_DAY, scratchCapColumnState, displayNameRefusal, isDisplayNameTakenByOther } from './auth/authManager';
+import { initDB, registerUser, isUsernameTaken, getUserFromToken, saveProgress, loadProgress, isUserAdmin, isUserBanned, getUserChips, deductChips, bumpTokenVersion, getAllUsers, banUser as banUserDB, unbanUser as unbanUserDB, addChipsToUser, getTotalUsers, getLeaderboard, searchUsers, mergeUserStats, setDisplayName, getPool, loadInventory, grantItem as dbGrantItem, equipItem as dbEquipItem, hasClaimedToday, recordDailyClaim, updateLoginStreak, tickScratchProgress, consumeScratchCard, claimBattlePassTier as dbClaimBattlePassTier, loadBattlePassClaims, upsertCareerProgress, loadCareerProgress, claimCareerReward, persistCustomization, persistPreferences, recordHand, loadHandHistory, persistStars as dbPersistStars, addStarsToUser, deductStars, refillBrokeUser, loadDurableProgress, findUsersByDisplayName, getPublicNames, getListablePublicNames, DEFAULT_CHIPS, DEFAULT_LEVEL, DEFAULT_XP, getScopedSigningKey, verifyLegacyTokenClaims, loadBroadcastOptOuts, SCRATCH_CARDS_PER_DAY, scratchCapColumnState, displayNameRefusal, isDisplayNameTakenByOther, type WalletCreditKey } from './auth/authManager';
 import { validateOAuthToken, preflightIntrospection, getPreflightStatus, getIntrospectionStats } from './auth/oauthValidator';
 import {
   resolveLoginIdentity, buildLoginFailure, normalizeRequestId,
@@ -1432,6 +1432,12 @@ const DURABLE_AUDIT_ACTIONS = new Set([
   // 2026-12-11 (player discipline step 9) — "Add to main record": a site admin mirrors an
   // existing .online ban to the main record (rare; the durable row keeps reason + mirrorKey).
   'LOCAL_BAN_MIRROR_BACKFILL',
+  // Platform sweep 2026-12-22 — an Online League re-entry (free: no buy-in or credit row
+  // recorded it; about 4 a night), a promo entry code the master did not credit, and a
+  // cash-out / buy-in refund whose first credit failed: settled later by the prize ledger
+  // under the same idempotency key (RECOVERED), or saved for its retry (PENDING_RETRY -
+  // never grant those by hand: the retry pays them).
+  'LEAGUE_REENTRY', 'REDEEM_ENTRY_CODE_FAILED', 'WALLET_CREDIT_RECOVERED', 'WALLET_CREDIT_PENDING_RETRY',
 ]);
 let _auditTableReady = false;
 async function _ensureAuditTable(): Promise<void> {
@@ -3805,6 +3811,9 @@ app.get('/api/health', async (_req, res) => {
       // 30 s retry (registry still empty).
       r2Play: {
         prizeLedger: { ...prizeLedgerStats },
+        // Platform sweep 2026-12-22 — cash-outs / refunds whose first credit failed, settled through the ledger
+        // (recovered = paid by the retry; alreadyCredited = the first attempt had committed; pendingRetry = saved).
+        walletCreditRetry: { ...walletCreditRetryStats },
         tournamentPrizes: { ...tournamentPrizeStats },
         tournamentCancelledNotices: { ...tournamentCancelledNotices },
         tournamentStartsKeptAbsent: tournamentStartsKeptAbsent.seats,
@@ -3820,6 +3829,8 @@ app.get('/api/health', async (_req, res) => {
         tournamentBootstrap: { ...tournamentBootstrapStats },
         staking: { ...stakingStats, openOffers: stakingOffers.size },
         qualifiers: {
+          // Platform sweep 2026-12-22 — master credit-list reads made / callers that shared one in flight.
+          creditReads: { ...qualifierCreditReadStats }, entryCodes: { ...entryCodeRedeemStats },
           sync: { ...qualifierSyncStats }, registry: qualifierTournaments.size, cancellations: { ...qualifierCancellations },
           lateEntries: { ...qualifierLateEntries }, resultPosts: { ...qualifierResultPosts }, noShows: { ...qualifierNoShows },
           // 2026-11-25 (owner) — Online League no-shows seated absent (blinded out), never released: at the start / at the early rooms' deal.
@@ -4035,6 +4046,16 @@ async function fetchQualifiersFromMaster(tier: string = 'weekly'): Promise<Quali
   }
 }
 
+// Platform sweep 2026-12-22 (ps-game-qualifier-refresh-unauth-amplifier) — ONE
+// master credit-list read per tier at a time. N callers that find the cache
+// stale together (N concurrent POST /api/qualifiers/refresh, a burst of
+// registrations) used to make N reads of up to 50,000 rows; now they share the
+// read in flight. A caller whose qualifierCacheGen moved since that read began
+// (this server changed a credit meanwhile) starts its own, as before, so the
+// 2026-10-22 rule below still holds. Health: r2Play.qualifiers.creditReads.
+const qualifierReadsInFlight = new Map<string, { gen: number; startedAt: number; read: Promise<QualifiedPlayer[] | null> }>();
+const qualifierCreditReadStats = { reads: 0, joined: 0 };
+
 async function getQualifiedPlayers(tier: string): Promise<QualifiedPlayer[]> {
   const now = Date.now();
   if ((now - lastQualifierFetch > QUALIFIER_CACHE_MS || !qualifiedPlayers.has(tier))
@@ -4047,18 +4068,29 @@ async function getQualifiedPlayers(tier: string): Promise<QualifiedPlayer[]> {
     // stale, so the next caller reads again. It used to be cached as FRESH
     // (`now` is from before the await): a pre-consume list served for 5 more
     // minutes. A tier never read is cached anyway (still stale).
-    const gen = qualifierCacheGen;
-    const players = await fetchQualifiersFromMaster(tier);
+    let flight = qualifierReadsInFlight.get(tier);
+    if (flight && flight.gen === qualifierCacheGen) {
+      qualifierCreditReadStats.joined++;
+    } else {
+      const read: Promise<QualifiedPlayer[] | null> = fetchQualifiersFromMaster(tier).finally(() => {
+        if (qualifierReadsInFlight.get(tier)?.read === read) qualifierReadsInFlight.delete(tier);
+      });
+      flight = { gen: qualifierCacheGen, startedAt: now, read };
+      qualifierReadsInFlight.set(tier, flight);
+      qualifierCreditReadStats.reads++;
+    }
+    const { gen, startedAt } = flight;
+    const players = await flight.read;
     if (players) {
       if (gen === qualifierCacheGen) {
         qualifiedPlayers.set(tier, players);
-        lastQualifierFetch = now;
+        lastQualifierFetch = startedAt;
       } else if (!qualifiedPlayers.has(tier)) {
         qualifiedPlayers.set(tier, players);
       }
       return players;
     }
-    lastQualifierFetchFailedAt = now;   // keep the last good list (empty only if never read)
+    lastQualifierFetchFailedAt = startedAt;   // keep the last good list (empty only if never read)
   }
   return qualifiedPlayers.get(tier) || [];
 }
@@ -4125,21 +4157,60 @@ async function isPlayerQualified(masterId: string, tier: string): Promise<boolea
 // order, and ':tier' would answer it as a credit tier ({tier:'late-reg', players:[]}, no token).
 app.get('/api/qualifiers/late-reg', (req, res) => qualifierLateRegGetRoute(req, res));
 
-// REST endpoint: get qualified players for a tier
+// Platform sweep 2026-12-22 (ps-game-qualifiers-tier-pii-public) — the credit
+// tiers this REST route answers. Any other name is a 404: each new name used to
+// force a full master read (a tier never read is always stale) and leave a
+// permanent qualifiedPlayers entry behind.
+const QUALIFIER_LIST_TIERS = new Set(['weekly', 'monthly']);
+
+// REST endpoint: qualified players for a tier.
+// Platform sweep 2026-12-22 (ps-game-qualifiers-tier-pii-public) — this route
+// has no sign-in, and the list is read from the master WITH X-Internal-Token,
+// so each row carries what the master strips for anonymous callers: full first
+// and last name, the master account id (the OIDC sub), venue and date. It
+// served all of that (only phone was stripped) to anyone. Now an anonymous
+// caller gets the count only: {success, tier, count}. The rows (phone still
+// stripped) need the X-Internal-Token this server and the master share. No
+// client reads the rows (checked 2026-12-22: poker-3d, mono, auth-server); the
+// uptime probes (master opsMonitors, the uptime canary) only need HTTP 200.
 app.get('/api/qualifiers/:tier', async (req, res) => {
   const tier = req.params.tier || 'weekly';
+  if (!QUALIFIER_LIST_TIERS.has(tier)) {
+    res.status(404).json({ success: false, error: 'unknown_tier' });
+    return;
+  }
   const players = await getQualifiedPlayers(tier);
-  // 2026-06-19 audit fix — strip phone (PII) from this unauthenticated endpoint.
+  if (!internalTokenMatches(req.headers['x-internal-token'], (process.env.INTERNAL_NOTIFY_TOKEN || '').trim())) {
+    res.json({ success: true, tier, count: players.length });
+    return;
+  }
+  // 2026-06-19 audit fix — strip phone (PII) from this endpoint.
   const safe = players.map(({ phone, ...rest }) => rest);
   res.json({ success: true, tier, count: safe.length, players: safe });
 });
 
+// Platform sweep 2026-12-22 (ps-game-qualifier-refresh-unauth-amplifier) — an
+// anonymous refresh forces a master read at most once per this window (the
+// cached counts answer otherwise, refreshed:false + retryAfterSec). With the
+// X-Internal-Token it always forces one. Either way concurrent refreshes share
+// ONE read (getQualifiedPlayers). The route stays open: the ops recipe that
+// shows a just-issued credit at once calls it without a token.
+const QUALIFIER_ANON_REFRESH_MIN_MS = 60 * 1000;
+let lastQualifierForcedRefreshAt = 0;
+
 // REST endpoint: force refresh qualifier cache
-app.post('/api/qualifiers/refresh', async (_req, res) => {
-  lastQualifierFetch = 0;
+app.post('/api/qualifiers/refresh', async (req, res) => {
+  const now = Date.now();
+  const trusted = internalTokenMatches(req.headers['x-internal-token'], (process.env.INTERNAL_NOTIFY_TOKEN || '').trim());
+  const waitMs = lastQualifierForcedRefreshAt + QUALIFIER_ANON_REFRESH_MIN_MS - now;
+  const refreshed = trusted || waitMs <= 0;
+  if (refreshed) {
+    lastQualifierForcedRefreshAt = now;
+    lastQualifierFetch = 0;
+  }
   const weekly = await getQualifiedPlayers('weekly');
   const monthly = await getQualifiedPlayers('monthly');
-  res.json({ success: true, weekly: weekly.length, monthly: monthly.length });
+  res.json({ success: true, weekly: weekly.length, monthly: monthly.length, refreshed, ...(refreshed ? {} : { retryAfterSec: Math.ceil(waitMs / 1000) }) });
 });
 
 // ========== Qualifier Tournament Registration ==========
@@ -4349,6 +4420,24 @@ async function issueQualifierCreditOnMaster(masterId: string, tier: string, note
     clearTimeout(timer);
   }
 }
+
+/**
+ * Platform sweep 2026-12-22 (open-entry-code-credit-insert-500-burns-code) —
+ * true when the master ANSWERED that it did not issue an entry code's credit:
+ * an HTTP 4xx (bad request, the internal token refused, ...) or its handler's
+ * own 500 (the one credit INSERT threw, so nothing was written). redeemEntryCode
+ * then releases the code instead of burning it. An UNKNOWN outcome is false: a
+ * timeout or network error (the error is not `http_NNN`), or a 502 / 503 / 504
+ * from the proxy in front of the master (the handler may have run).
+ */
+function entryCodeIssueRefused(error: string | undefined): boolean {
+  const m = /^http_(\d{3})$/.exec(String(error || ''));
+  if (!m) return false;
+  const status = Number(m[1]);
+  return status >= 400 && status <= 500;
+}
+/** redeemEntryCode failures (health r2Play.qualifiers.entryCodes): failed = no credit; released = the code was given back. */
+const entryCodeRedeemStats = { failed: 0, released: 0 };
 
 // Sync qualifier schedule from master API so qualifierTournaments has real
 // scheduledAt values (instead of client-side guessed dates) and masterQualifierId
@@ -4941,8 +5030,11 @@ async function refundQualifierReentryCharges(
 ): Promise<void> {
   if (buyIn > 0) {
     let ok = false;
-    try { ok = !!(await addChipsToUser(userId, buyIn)); } catch { ok = false; }
+    // Platform sweep 2026-12-22 — one idempotency key; a failed refund is retried by the prize ledger.
+    const refundCredit = walletCreditKey('QUALIFIER_REENTRY_BUYIN_REFUND', { qualifierId: qualId, reason });
+    try { ok = !!(await addChipsToUser(userId, buyIn, undefined, refundCredit)); } catch { ok = false; }
     auditLog(username, ok ? 'QUALIFIER_REENTRY_BUYIN_REFUND' : 'QUALIFIER_REENTRY_BUYIN_REFUND_FAILED', { qualifierId: qualId, buyIn, reason });
+    if (!ok) void settleFailedWalletCredit(username, userId, buyIn, refundCredit);
   }
   if (creditId) {
     let refunded = false;
@@ -13149,10 +13241,13 @@ function endCashReservation(
     const chips = reserved.chips ?? 0;
     if (chips > 0) {
       // 2026-10-24 — audited both ways (a false result used to vanish) + the lobby bank refreshed.
-      addChipsToUser(userId, chips)
+      // Platform sweep 2026-12-22 — one idempotency key; a failed credit is retried by the prize ledger.
+      const credit = walletCreditKey('CASH_OUT', { tableId: reserved.tableId, reason: `reserve_${reason}_table_gone` });
+      addChipsToUser(userId, chips, undefined, credit)
         .then((ok: boolean) => {
           auditLog(username, ok ? 'CASH_OUT' : 'CASH_OUT_FAILED', { userId, tableId: reserved.tableId, amount: chips, reason: `reserve_${reason}_table_gone` });
           if (ok) { try { refreshWalletAfterCashOut(userId); } catch { /* display only */ } }
+          else void settleFailedWalletCredit(username, userId, chips, credit);
         })
         .catch((e: any) => console.warn(`[Reserve ${reason} cash-out ${userId}]`, e?.message));
     }
@@ -14585,8 +14680,13 @@ async function cashOutSeatsBeforeGuestClaim(guestUserId: number): Promise<void> 
     if (teardownSeat(tableId, table, seatIndex, null, reason) !== 'stood_up') return true;
     broadcastGameState(tableId);
     if (chips > 0) {
-      credits.push(addChipsToUser(guestUserId, chips).then((ok) =>
-        auditLog(label, ok ? 'CASH_OUT' : 'CASH_OUT_FAILED', { userId: guestUserId, tableId, amount: chips, reason })));
+      // Platform sweep 2026-12-22 — one idempotency key; a failed credit is retried by the prize ledger.
+      const credit = walletCreditKey('CASH_OUT', { tableId, reason });
+      credits.push(addChipsToUser(guestUserId, chips, undefined, credit).then((ok) => {
+        auditLog(label, ok ? 'CASH_OUT' : 'CASH_OUT_FAILED', { userId: guestUserId, tableId, amount: chips, reason });
+        // Awaited like the first attempt, so the claim moves a recovered credit too.
+        return ok ? undefined : settleFailedWalletCredit(label, guestUserId, chips, credit);
+      }));
     }
     return true;
   };
@@ -16147,6 +16247,67 @@ setInterval(() => {
   prizeLedger.retryPending().catch((e: any) => console.error('[prize-ledger] retry sweep failed:', e?.message || e));
 }, 60_000).unref?.();
 
+// ===== Wallet credits that must not be lost (platform sweep 2026-12-22) =====
+/**
+ * Platform sweep 2026-12-22 (ps-game-cashout-single-attempt-loss) — a cash-out
+ * (leave, leave-after-hand, a stand-up, a quick game's end, an admin close, a
+ * reservation whose table is gone, a guest claim) or a buy-in refund credited
+ * the wallet in ONE attempt: addChipsToUser answers false on any DB error and
+ * the caller only wrote a *_FAILED row (or nothing), so a DB blip as a player
+ * left lost his whole stack, with manual repair the only way back.
+ *
+ * Now each such credit carries ONE idempotency key, minted when the chips leave
+ * the table (walletCreditKey). The first attempt (addChipsToUser with the key:
+ * its prize_payouts row and the credit commit in ONE statement) and every retry
+ * share it, so the chips are credited exactly once however many attempts run,
+ * even when an attempt committed and its answer was lost. A first attempt that
+ * answers false is handed to settleFailedWalletCredit: the prize ledger retries
+ * it with backoff, then keeps it in prize_ledger_pending (retried every minute,
+ * by the shutdown flush and at the next boot). The ledger's INSERT on the same
+ * key finds a row the first attempt wrote and credits nothing again. Audited
+ * (durable) WALLET_CREDIT_RECOVERED or WALLET_CREDIT_PENDING_RETRY (never grant
+ * a pending one by hand: the retry pays it). Health: r2Play.walletCreditRetry.
+ */
+const walletCreditRetryStats = { handedToLedger: 0, recovered: 0, alreadyCredited: 0, pendingRetry: 0, dropped: 0 };
+
+/** One idempotency key per cash-out / refund event (never reused for another event). */
+function walletCreditKey(kind: string, details: Record<string, unknown>): WalletCreditKey {
+  return { key: `wallet:${kind.toLowerCase()}:${uuidv4()}`, kind, details };
+}
+
+/** A first credit attempt answered false: settle it through the prize ledger under the SAME key. Never throws. */
+function settleFailedWalletCredit(login: string, userId: number, amount: number, credit: WalletCreditKey | undefined): Promise<void> {
+  if (!credit || typeof credit.key !== 'string' || !credit.key) return Promise.resolve();
+  walletCreditRetryStats.handedToLedger++;
+  const row = { ...(credit.details || {}), kind: credit.kind, key: credit.key, userId, amount };
+  console.error(`[wallet-credit] ${JSON.stringify({ event: 'wallet_credit_retry', kind: credit.kind, key: credit.key, userId, amount })}`);
+  return prizeLedger.settle({
+    label: credit.key,
+    credits: [{ key: credit.key, userId, amount, kind: credit.kind, details: credit.details }],
+  }).then((r) => {
+    if (r.status === 'committed' && r.paid.length > 0) {
+      walletCreditRetryStats.recovered++;
+      auditLog(login, 'WALLET_CREDIT_RECOVERED', { ...row, attempts: r.attempts });
+      try { refreshWalletAfterCashOut(userId); } catch { /* display only */ }
+    } else if (r.status === 'committed' && r.alreadyPaid.length > 0) {
+      // The first attempt HAD committed (its answer was lost): nothing paid twice.
+      walletCreditRetryStats.alreadyCredited++;
+      auditLog(login, 'WALLET_CREDIT_RECOVERED', { ...row, alreadyCredited: true });
+      try { refreshWalletAfterCashOut(userId); } catch { /* display only */ }
+    } else if (r.status === 'failed') {
+      walletCreditRetryStats.pendingRetry++;
+      auditLog(login, 'WALLET_CREDIT_PENDING_RETRY', { ...row, persisted: r.persisted === true, error: r.error ?? null });
+      if (Sentry) Sentry.captureMessage(`wallet credit ${credit.kind} ${amount} for user ${userId} pending retry (${r.error || r.status}) - do not grant by hand`);
+    } else {
+      // Nothing payable (an invalid amount, or no user row: recorded credited=false).
+      walletCreditRetryStats.dropped++;
+      console.error(`[wallet-credit] ${JSON.stringify({ event: 'wallet_credit_not_paid', status: r.status, kind: credit.kind, key: credit.key, userId, amount })}`);
+    }
+  }).catch((e: any) => {
+    console.error('[wallet-credit] settle threw', e?.message || e);
+  });
+}
+
 // ===== Durable tournament results (Sit & Go fix-all F14) =====
 /**
  * 2026-10-24 (owner 2026-10-23: "Fix all"; Sit & Go fix-all F14) — every
@@ -16690,10 +16851,13 @@ function cleanupQuickTable(tableId: string): void {
           const refund = settledHoldings ? settledHoldings[i] : seat.chipCount + (inHand ? (seat.totalInvestedThisHand || 0) : 0);
           if (refund > 0) {
             quickGameStats.cashedOut++;
-            addChipsToUser(owner.userId, refund)
+            // Platform sweep 2026-12-22 — one idempotency key; a failed credit is retried by the prize ledger.
+            const credit = walletCreditKey('CASH_OUT', { tableId, reason: 'quick_game_end' });
+            addChipsToUser(owner.userId, refund, undefined, credit)
               .then((ok) => {
                 auditLog(owner.username, ok ? 'CASH_OUT' : 'CASH_OUT_FAILED', { userId: owner.userId, tableId, amount: refund, reason: 'quick_game_end' });
                 if (ok) { try { refreshWalletAfterCashOut(owner.userId); } catch { /* display only */ } }
+                else void settleFailedWalletCredit(owner.username, owner.userId, refund, credit);
               })
               .catch(() => {});
           }
@@ -17279,8 +17443,16 @@ io.on('connection', (socket: Socket) => {
           if (!consumeRes.consumed) {
             if (buyIn > 0) {
               try {
-                await addChipsToUser(auth.userId, buyIn);
-                auditLog(auth.username, 'QUALIFIER_REENTRY_BUYIN_REFUND', { qualifierId: qualId, buyIn, reason: consumeRes.error ? 'credit_error' : 'no_credit' });
+                // Platform sweep 2026-12-22 (ps-game-cashout-single-attempt-loss) — the answer is read (addChipsToUser
+                // never throws: a failed refund was audited as done); a failed one is retried under its key.
+                const refundReason = consumeRes.error ? 'credit_error' : 'no_credit';
+                const refundCredit = walletCreditKey('QUALIFIER_REENTRY_BUYIN_REFUND', { qualifierId: qualId, reason: refundReason });
+                if (await addChipsToUser(auth.userId, buyIn, undefined, refundCredit)) {
+                  auditLog(auth.username, 'QUALIFIER_REENTRY_BUYIN_REFUND', { qualifierId: qualId, buyIn, reason: refundReason });
+                } else {
+                  auditLog(auth.username, 'QUALIFIER_REENTRY_BUYIN_REFUND_FAILED', { qualifierId: qualId, buyIn, reason: refundReason, retryKey: refundCredit?.key ?? null });
+                  void settleFailedWalletCredit(auth.username, auth.userId, buyIn, refundCredit);
+                }
               } catch (e) {
                 auditLog(auth.username, 'QUALIFIER_REENTRY_BUYIN_REFUND_FAILED', { qualifierId: qualId, buyIn, error: String(e) });
               }
@@ -17474,8 +17646,14 @@ io.on('connection', (socket: Socket) => {
           // index.ts:4493.
           if (buyIn > 0) {
             try {
-              await addChipsToUser(auth.userId, buyIn);
-              auditLog(auth.username, 'QUALIFIER_REENTRY_BUYIN_REFUND', { qualifierId: qualId, buyIn, reason: 'no_seat' });
+              // Platform sweep 2026-12-22 — the answer is read; a failed refund is retried under its key.
+              const refundCredit = walletCreditKey('QUALIFIER_REENTRY_BUYIN_REFUND', { qualifierId: qualId, reason: 'no_seat' });
+              if (await addChipsToUser(auth.userId, buyIn, undefined, refundCredit)) {
+                auditLog(auth.username, 'QUALIFIER_REENTRY_BUYIN_REFUND', { qualifierId: qualId, buyIn, reason: 'no_seat' });
+              } else {
+                auditLog(auth.username, 'QUALIFIER_REENTRY_BUYIN_REFUND_FAILED', { qualifierId: qualId, buyIn, reason: 'no_seat', retryKey: refundCredit?.key ?? null });
+                void settleFailedWalletCredit(auth.username, auth.userId, buyIn, refundCredit);
+              }
             } catch (e) {
               auditLog(auth.username, 'QUALIFIER_REENTRY_BUYIN_REFUND_FAILED', { qualifierId: qualId, buyIn, error: String(e) });
             }
@@ -17510,6 +17688,15 @@ io.on('connection', (socket: Socket) => {
         if (qt.kind === 'league') onlineLeagueStats.reEntries++;   // 2026-11-21 — the Online League's free re-entry
         // R2 — the table he now sits at (it used to broadcast the FIRST table, wherever he was seated).
         const reentryTableId = playerSessions.get(socket.id)?.tableId || tournament.tableIds[0];
+        // Platform sweep 2026-12-22 (ps-game-league-reentry-no-audit) — a league re-entry is free (no
+        // buy-in, no credit), so no QUALIFIER_REENTRY_* row ever recorded it: the one-re-entry count
+        // lived in memory and stdout only. One DURABLE row per re-entry, ids only (no names).
+        if (qt.kind === 'league') {
+          auditLog(auth.username, 'LEAGUE_REENTRY', {
+            qualifierId: qualId, tournamentId: qt.tournamentId ?? null, userId: auth.userId, masterId,
+            reEntries: existingEntry.reEntries, tableId: reentryTableId,
+          });
+        }
         // 2026-10-22 — additive: overflowTable (+ waitingForPlayers while he sits there alone).
         const reentrySeatFlags = qualifierOverflowSeatFlags(reentryTableId);
         socket.emit('qualifierRegistrationResult', {
@@ -19951,10 +20138,13 @@ Give feedback in this JSON format:
           if (owner && owner.userId > 0) {
             const refund = settledHoldings ? settledHoldings[i] : seat.chipCount + (inHand ? (seat.totalInvestedThisHand || 0) : 0);
             if (refund > 0) {
-              addChipsToUser(owner.userId, refund)
+              // Platform sweep 2026-12-22 — one idempotency key; a failed credit is retried by the prize ledger.
+              const credit = walletCreditKey('CASH_OUT', { tableId: data.tableId, reason: 'admin_force_close' });
+              addChipsToUser(owner.userId, refund, undefined, credit)
                 .then((ok) => {
                   auditLog(owner.username, ok ? 'CASH_OUT' : 'CASH_OUT_FAILED', { userId: owner.userId, tableId: data.tableId, amount: refund, reason: 'admin_force_close' });
                   if (ok) { try { refreshWalletAfterCashOut(owner.userId); } catch { /* display only */ } }
+                  else void settleFailedWalletCredit(owner.username, owner.userId, refund, credit);
                 })
                 .catch(() => {});
             }
@@ -20237,24 +20427,32 @@ Give feedback in this JSON format:
       // already claimed BY THIS SAME USER (a retry after a transport failure) —
       // NEVER for a different user. Combined with the note-deduped master issue
       // this guarantees 1 code → exactly 1 credit → 1 owner, even across
-      // retries. Critically we do NOT roll the claim back on issue failure:
-      // rolling back would make the code reclaimable by a DIFFERENT player
+      // retries. Critically we do NOT roll the claim back when the issue's
+      // OUTCOME IS UNKNOWN (2026-12-22: a refusal the master answered is
+      // released, below): rolling back would make the code reclaimable by a DIFFERENT player
       // while the credit (if the write actually committed) still belongs to the
       // first — that could leak a second credit. Leaving it claimed lets only
       // THIS user retry, and the master dedup makes the retry idempotent.
+      // Platform sweep 2026-12-22 (open-entry-code-credit-insert-500-burns-code) —
+      // `master_credit_id IS NULL`: a code whose credit was already issued is
+      // never claimed again, not even by its own redeemer. The master's dedup
+      // matches the credit's notes exactly, and a consume APPENDS to them, so
+      // re-redeeming a used code after its credit was spent issued a NEW credit.
       const claim = await getPool().query(
         `UPDATE online_entry_codes
             SET redeemed_by = $1, redeemed_at = NOW()
           WHERE code = $2 AND (redeemed_by IS NULL OR redeemed_by = $1)
+            AND master_credit_id IS NULL
             AND (expires_at IS NULL OR expires_at > NOW())
           RETURNING qualifier_type`,
         [auth.userId, code]
       );
       if (claim.rows.length === 0) {
         // Distinguish not-found/expired/used-by-someone-else for a helpful message.
-        const look = await getPool().query(`SELECT redeemed_by, expires_at FROM online_entry_codes WHERE code = $1`, [code]);
+        const look = await getPool().query(`SELECT redeemed_by, expires_at, master_credit_id FROM online_entry_codes WHERE code = $1`, [code]);
         const reason = look.rows.length === 0 ? 'Code not found'
           : (look.rows[0].redeemed_by && look.rows[0].redeemed_by !== auth.userId) ? 'Code already used'
+          : look.rows[0].master_credit_id ? 'You already redeemed this code. Its credit is on your account.'
           : 'Code expired';
         socket.emit('redeemEntryCodeResult', { success: false, error: reason });
         return;
@@ -20265,15 +20463,43 @@ Give feedback in this JSON format:
       // only this user can hold this code, that's an idempotent success.
       const issued = await issueQualifierCreditOnMaster(masterId, tier, `[entry-code:${code}]`);
       if (!issued.issued && !issued.alreadyIssued) {
-        // Genuine transport error — the credit likely wasn't granted. Leave the
-        // code claimed by this user (NOT rolled back) so they can safely retry;
-        // a retry is idempotent via the master note-dedup.
-        socket.emit('redeemEntryCodeResult', { success: false, error: 'Server error — please try again' });
+        // Platform sweep 2026-12-22 (open-entry-code-credit-insert-500-burns-code) —
+        // the code is not burned before the master credit succeeds. When the
+        // master ANSWERED that it did not issue (HTTP 4xx, or its own 500: the
+        // credit INSERT failed and rolled back), the claim is released, so the
+        // code is unused again (this player or anyone can redeem it later).
+        // When the outcome is unknown (a timeout, a network error, a 502 / 503 /
+        // 504 from the proxy: the credit may have been written), the code stays
+        // held by THIS player only, as before: his retry is idempotent through
+        // the master's note dedup, and nobody else can be issued a second credit.
+        const definite = entryCodeIssueRefused(issued.error);
+        let released = false;
+        if (definite) {
+          try {
+            const rel = await getPool().query(
+              `UPDATE online_entry_codes SET redeemed_by = NULL, redeemed_at = NULL
+                WHERE code = $1 AND redeemed_by = $2 AND master_credit_id IS NULL`,
+              [code, auth.userId]
+            );
+            released = (rel.rowCount || 0) > 0;
+          } catch (e: any) {
+            console.error('[redeemEntryCode] release failed', e?.message || e);
+          }
+        }
+        entryCodeRedeemStats.failed++;
+        if (released) entryCodeRedeemStats.released++;
+        auditLog(auth.username, 'REDEEM_ENTRY_CODE_FAILED', { code, tier, error: issued.error ?? null, released });
+        socket.emit('redeemEntryCodeResult', {
+          success: false,
+          error: released
+            ? 'We could not add your qualifier credit right now. Your code was not used. Please try again later.'
+            : 'Server error — please try again',
+        });
         return;
       }
-      if (issued.creditId) {
-        await getPool().query(`UPDATE online_entry_codes SET master_credit_id = $1 WHERE code = $2`, [issued.creditId, code]);
-      }
+      // Platform sweep 2026-12-22 — the code is DONE once its credit exists: a marker
+      // when the master answered already_issued without an id (see the claim above).
+      await getPool().query(`UPDATE online_entry_codes SET master_credit_id = $1 WHERE code = $2`, [issued.creditId || 'already_issued', code]);
       lastQualifierFetch = 0; // bust the qualification cache so the new credit shows
       auditLog(auth.username, 'REDEEM_ENTRY_CODE', { code, tier, creditId: issued.creditId, alreadyIssued: !!issued.alreadyIssued });
       socket.emit('redeemEntryCodeResult', { success: true, tier, code });
@@ -21503,12 +21729,15 @@ Give feedback in this JSON format:
           // R3 (XL-1) — addChipsToUser answers false on a DB error (its catch
           // never fired): a refund that did not land is audited as FAILED.
           let refunded = false;
+          // Platform sweep 2026-12-22 — one idempotency key; a failed refund is retried by the prize ledger.
+          const refundCredit = walletCreditKey('BUY_IN_REFUND', { tableId, reason: seatFree ? 'sitDown_failed' : 'planned_seat_lost' });
           try {
-            refunded = await addChipsToUser(authForJoin.userId, buyIn);
+            refunded = await addChipsToUser(authForJoin.userId, buyIn, undefined, refundCredit);
           } catch (e) {
             refunded = false;
           }
           auditLog(authForJoin.username, refunded ? 'BUY_IN_REFUND' : 'BUY_IN_REFUND_FAILED', { tableId, buyIn, reason: seatFree ? 'sitDown_failed' : 'planned_seat_lost' });
+          if (!refunded) void settleFailedWalletCredit(authForJoin.username, authForJoin.userId, buyIn, refundCredit);
         }
         mySlots.delete(`${socket.id}:${tableSlotKey}`);
         socket.emit('error', afterLeave(seatFree ? { message: 'Could not sit down at that seat' } : { message: 'No seats available', code: 'no_seat_available' }));
@@ -21717,8 +21946,16 @@ Give feedback in this JSON format:
         // Roll back deduction if the commit-time seat check failed.
         if (chipsDeducted && authForJoin) {
           try {
-            await addChipsToUser(authForJoin.userId, buyIn);
-            auditLog(authForJoin.username, 'QUICKPLAY_REFUND', { tableId: chosenTableId, buyIn, reason: seatFree ? 'sitDown_failed' : 'planned_seat_lost' });
+            // Platform sweep 2026-12-22 — the answer is read (addChipsToUser never throws: a failed
+            // refund was audited as done); a failed one is retried under its key.
+            const refundReason = seatFree ? 'sitDown_failed' : 'planned_seat_lost';
+            const refundCredit = walletCreditKey('QUICKPLAY_REFUND', { tableId: chosenTableId, reason: refundReason });
+            if (await addChipsToUser(authForJoin.userId, buyIn, undefined, refundCredit)) {
+              auditLog(authForJoin.username, 'QUICKPLAY_REFUND', { tableId: chosenTableId, buyIn, reason: refundReason });
+            } else {
+              auditLog(authForJoin.username, 'QUICKPLAY_REFUND_FAILED', { tableId: chosenTableId, buyIn, reason: refundReason, retryKey: refundCredit?.key ?? null });
+              void settleFailedWalletCredit(authForJoin.username, authForJoin.userId, buyIn, refundCredit);
+            }
           } catch (e) {
             // Refund failed AFTER the deduction succeeded. The user now
             // owes `buyIn` that the DB didn't credit back. Don't swallow —
@@ -23433,8 +23670,15 @@ Give feedback in this JSON format:
           // Roll back the deduction so a failed seat can't debit the player.
           if (authNow) {
             try {
-              await addChipsToUser(authNow.userId, waitlistBuyIn);
-              auditLog(authNow.username, 'BUY_IN_REFUND', { tableId: bestTable.tableId, buyIn: waitlistBuyIn, reason: seatFree ? 'waitlist_sitDown_failed' : 'planned_seat_lost' });
+              // Platform sweep 2026-12-22 — the answer is read; a failed refund is retried under its key.
+              const refundReason = seatFree ? 'waitlist_sitDown_failed' : 'planned_seat_lost';
+              const refundCredit = walletCreditKey('BUY_IN_REFUND', { tableId: bestTable.tableId, reason: refundReason });
+              if (await addChipsToUser(authNow.userId, waitlistBuyIn, undefined, refundCredit)) {
+                auditLog(authNow.username, 'BUY_IN_REFUND', { tableId: bestTable.tableId, buyIn: waitlistBuyIn, reason: refundReason });
+              } else {
+                auditLog(authNow.username, 'BUY_IN_REFUND_FAILED', { tableId: bestTable.tableId, buyIn: waitlistBuyIn, reason: refundReason, retryKey: refundCredit?.key ?? null });
+                void settleFailedWalletCredit(authNow.username, authNow.userId, waitlistBuyIn, refundCredit);
+              }
             } catch (e) {
               auditLog(authNow.username, 'BUY_IN_REFUND_FAILED', { tableId: bestTable.tableId, buyIn: waitlistBuyIn, error: String(e) });
             }
@@ -23711,8 +23955,14 @@ Give feedback in this JSON format:
     // Fix round 3 (SR2-2) — and never into a faulted payout resting in Showdown (see above).
     if (table.isHandInProgress() && (!seat.folded || table.payoutStartMark?.hand === table.handNumber)) {
       if (authForRebuy) {
-        await addChipsToUser(authForRebuy.userId, topUpAmount);
-        auditLog(authForRebuy.username, 'REBUY_REFUND_HAND_STARTED', { tableId: session.tableId, topUpAmount });
+        // Platform sweep 2026-12-22 — the answer is read; a failed refund is retried under its key.
+        const refundCredit = walletCreditKey('REBUY_REFUND_HAND_STARTED', { tableId: session.tableId });
+        if (await addChipsToUser(authForRebuy.userId, topUpAmount, undefined, refundCredit)) {
+          auditLog(authForRebuy.username, 'REBUY_REFUND_HAND_STARTED', { tableId: session.tableId, topUpAmount });
+        } else {
+          auditLog(authForRebuy.username, 'REBUY_REFUND_HAND_STARTED_FAILED', { tableId: session.tableId, topUpAmount, retryKey: refundCredit?.key ?? null });
+          void settleFailedWalletCredit(authForRebuy.username, authForRebuy.userId, topUpAmount, refundCredit);
+        }
       }
       socket.emit('error', { message: 'Hand started before rebuy completed — try again between hands' });
       return;
@@ -24718,7 +24968,9 @@ Give feedback in this JSON format:
       if (!res.ok) {
         // Recording failed (bad bracket / player out / completed / lost the
         // just-closed race) — the bet was NOT persisted, so refund the escrow.
-        await addChipsToUser(auth.userId, amt);
+        // Platform sweep 2026-12-22 — the answer is read; a failed refund is retried under its key.
+        const refundCredit = walletCreditKey('BRACKET_SIDEBET_ESCROW_REFUND', { bracketId: String(bracketIdIn || ''), reason: 'not_recorded' });
+        if (!(await addChipsToUser(auth.userId, amt, undefined, refundCredit))) void settleFailedWalletCredit(auth.username, auth.userId, amt, refundCredit);
         deducted = false;
         socket.emit('socialBracketError', { message: res.error || 'Could not place bet', ...(res.code ? { code: res.code } : {}) });
         return;
@@ -24735,7 +24987,13 @@ Give feedback in this JSON format:
     } catch (e: any) {
       // A throw BEFORE the bet was recorded MUST refund — chips are never lost.
       // (Once recorded, deducted is false, so a later-emit throw won't double-refund.)
-      if (deducted) { try { await addChipsToUser(auth.userId, amt); } catch {} }
+      if (deducted) {
+        try {
+          // Platform sweep 2026-12-22 — the answer is read; a failed refund is retried under its key.
+          const refundCredit = walletCreditKey('BRACKET_SIDEBET_ESCROW_REFUND', { bracketId: String(data?.bracketId || ''), reason: 'error' });
+          if (!(await addChipsToUser(auth.userId, amt, undefined, refundCredit))) void settleFailedWalletCredit(auth.username, auth.userId, amt, refundCredit);
+        } catch {}
+      }
       socket.emit('socialBracketError', { message: 'Could not place bet' });
     }
   });
@@ -26387,8 +26645,11 @@ Give feedback in this JSON format:
       // Registration failed AFTER the deduct — refund the wallet. (registerPlayer
       // only increments the pool on success, so the pool needs no back-out here.)
       if (entryFee > 0 && authT) {
-        const refundedOk = await addChipsToUser(authT.userId, entryFee);
+        // Platform sweep 2026-12-22 — one idempotency key; a failed refund is retried by the prize ledger.
+        const refundCredit = walletCreditKey('TOURNAMENT_ENTRY_REFUND', { tournamentId: data.tournamentId, reason: 'registration_failed' });
+        const refundedOk = await addChipsToUser(authT.userId, entryFee, undefined, refundCredit);
         tournamentFeeAudit(refundedOk ? 'TOURNAMENT_ENTRY_REFUND' : 'TOURNAMENT_ENTRY_REFUND_FAILED', { login: authT.username, userId: authT.userId, tournamentId: data.tournamentId, entryFee, amount: entryFee, reason: 'registration_failed' });   // F15
+        if (!refundedOk) void settleFailedWalletCredit(authT.username, authT.userId, entryFee, refundCredit);
       }
       socket.emit('error', { message: result.error || 'Registration failed', code: result.code || 'registration_failed', tournamentId: data.tournamentId });
     }
@@ -26701,8 +26962,15 @@ Give feedback in this JSON format:
     if (!success) {
       // Refund the buy-in we just deducted — we never seated them.
       if (authAdd) {
-        await addChipsToUser(authAdd.userId, effectiveBuyIn);
-        auditLog(authAdd.username, 'ADDITIONAL_TABLE_BUYIN_REFUND', { tableId, buyIn: effectiveBuyIn, ...(seatFree ? {} : { reason: 'planned_seat_lost' }) });
+        // Platform sweep 2026-12-22 — the answer is read (a failed refund was audited as done);
+        // a failed one is retried under its key.
+        const refundCredit = walletCreditKey('ADDITIONAL_TABLE_BUYIN_REFUND', { tableId, ...(seatFree ? {} : { reason: 'planned_seat_lost' }) });
+        if (await addChipsToUser(authAdd.userId, effectiveBuyIn, undefined, refundCredit)) {
+          auditLog(authAdd.username, 'ADDITIONAL_TABLE_BUYIN_REFUND', { tableId, buyIn: effectiveBuyIn, ...(seatFree ? {} : { reason: 'planned_seat_lost' }) });
+        } else {
+          auditLog(authAdd.username, 'ADDITIONAL_TABLE_BUYIN_REFUND_FAILED', { tableId, buyIn: effectiveBuyIn, ...(seatFree ? {} : { reason: 'planned_seat_lost' }), retryKey: refundCredit?.key ?? null });
+          void settleFailedWalletCredit(authAdd.username, authAdd.userId, effectiveBuyIn, refundCredit);
+        }
       }
       socket.emit('error', { message: seatFree ? 'Could not join table' : 'No seats available' });
       return;
@@ -27195,8 +27463,11 @@ Give feedback in this JSON format:
         // R3 (XL-1) — addChipsToUser answers false on a DB error (it does not
         // throw): a refund that did not land is audited as FAILED, never as done.
         let refunded = false;
-        try { refunded = await addChipsToUser(authForJoin.userId, actualBuyIn); } catch { refunded = false; }
+        // Platform sweep 2026-12-22 — one idempotency key; a failed refund is retried by the prize ledger.
+        const refundCredit = walletCreditKey('INVITE_REFUND', { tableId, reason: seatFree ? 'sitDown_failed' : 'planned_seat_lost' });
+        try { refunded = await addChipsToUser(authForJoin.userId, actualBuyIn, undefined, refundCredit); } catch { refunded = false; }
         auditLog(authForJoin.username, refunded ? 'INVITE_REFUND' : 'INVITE_REFUND_FAILED', { tableId, buyIn: actualBuyIn, reason: seatFree ? 'sitDown_failed' : 'planned_seat_lost' });
+        if (!refunded) void settleFailedWalletCredit(authForJoin.username, authForJoin.userId, actualBuyIn, refundCredit);
       }
       socket.emit('joinError', afterLeave(seatFree ? { message: 'Could not seat you at that table.' } : noInviteSeat()));
       return;
@@ -27533,11 +27804,15 @@ function creditSeatStackToWallet(
     auditLog(username, 'SPINGO_STACK_NOT_CASHED', { userId, tableId, reason, chips });
     return undefined;
   }
-  return addChipsToUser(userId, chips)
+  // Platform sweep 2026-12-22 (ps-game-cashout-single-attempt-loss) — ONE key for this cash-out, its
+  // first attempt and every retry (exactly once); a failed first attempt goes to the prize ledger.
+  const credit = walletCreditKey('CASH_OUT', { tableId, reason });
+  return addChipsToUser(userId, chips, undefined, credit)
     .then((ok: boolean) => {
       if (!ok) {
         console.error(`[creditSeatStackToWallet] addChipsToUser false userId=${userId} amount=${chips} (${reason})`);
-        auditLog(username, 'CASH_OUT_FAILED', { userId, tableId, amount: chips, reason: reason + '_returned_false' });
+        auditLog(username, 'CASH_OUT_FAILED', { userId, tableId, amount: chips, reason: reason + '_returned_false', retryKey: credit?.key ?? null });
+        void settleFailedWalletCredit(username, userId, chips, credit);
       } else {
         auditLog(username, 'CASH_OUT', { userId, tableId, amount: chips, reason });
         // 2026-10-24 — the lobby bank shows the credited wallet at once (never fails the credit).

@@ -65,9 +65,11 @@ describe('CardDeck — shuffle uniformity (provably-fair, unbiased)', () => {
     (d2 as any)._commitment = c1;
     (d2 as any).currentIndex = 0;
     // Re-run the same deterministic shuffle path by replaying with the seed.
+    // Platform sweep 2026-12-22 (P0): the PRNG state is HMAC-SHA256(key = seed, 'deck-shuffle-v2'),
+    // no longer SHA-256(seed) (that digest is the public commitment hash, and rebuilt the deck).
     const seededRandom = (seed: string) => {
       const crypto = require('crypto');
-      const hash = crypto.createHash('sha256').update(seed).digest();
+      const hash = crypto.createHmac('sha256', seed).update('deck-shuffle-v2').digest();
       let s0 = hash.readUInt32BE(0), s1 = hash.readUInt32BE(4), s2 = hash.readUInt32BE(8), s3 = hash.readUInt32BE(12);
       return () => {
         const t = s1 << 9;

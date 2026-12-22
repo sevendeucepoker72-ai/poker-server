@@ -673,6 +673,12 @@ describe('registerQualifierTournament: the league is FREE (no credit), ONE re-en
     expect(w.creditRefunds).toEqual([]);
     expect(w.m.onlineLeagueStats).toMatchObject({ entries: 1, reEntries: 1, reEntryRefused: 1 });
     expect(JSON.stringify(w.of('SA', 'qualifierRegistrationResult'))).not.toMatch(/credit/i);
+    // Platform sweep 2026-12-22 (ps-game-league-reentry-no-audit) — the ONE re-entry leaves a durable
+    // LEAGUE_REENTRY row (ids only); the refused 2nd writes none. It was stdout only.
+    const rows = w.audits.filter((x) => x.action === 'LEAGUE_REENTRY');
+    expect(rows).toHaveLength(1);
+    expect(rows[0].d).toEqual({ qualifierId: LEAGUE, tournamentId: tid, userId: ALICE, masterId: 'm-alice', reEntries: 1, tableId: 'Q1' });
+    expect(JSON.stringify(rows[0].d)).not.toMatch(/Alice/);
   });
 
   it('repair round 1: a cached credit list for the league type (GET /api/qualifiers/online_league fills one with []) never zeroes the free re-entry; the weekly still reads its credits', async () => {
