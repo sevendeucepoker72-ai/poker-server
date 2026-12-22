@@ -2929,3 +2929,11 @@ system_ban
 # but whose ban note is still open queues the unban mirror, audit UNBAN_USER mirrorCatchUp (F15).
 local_ban_mirror_table_ready
 mirrorCatchUp
+# 2026-12-22 (owner, platform sweep question 8: "yes") - a hand played outside any event (cash, private,
+# club cash, Heads-Up / All-in-or-Fold / career / club-challenge quick tables) is served by
+# /api/fairness/* as its commitment only: {handNumber, hash, revealedAt, seed: null, seedPrivate: true}
+# (single route + tableId; no computedHash / verified). Event hands (qualifier, tournament, Spin & Go)
+# keep the after-the-event reveal; every event hand is stamped, the one that ends the event included.
+# Health r2Play.qualifiers.fairnessHold.privateEntriesServed. Pinned by tests/cashSeedsPrivate.test.ts.
+seedPrivate: true
+privateEntriesServed

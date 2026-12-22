@@ -473,7 +473,7 @@ describe('F162 — deck commitment names its table; the seed reveal waits on the
     while (t.isHandInProgress()) t.playerFold(t.activeSeatIndex);
     expect(recorded).toHaveLength(1);
     expect(recorded[0][1]).toMatchObject({ handNumber: commit[2].handNumber, hash: commit[2].hash, seed: expect.any(String) });
-    // OWNER DECISION PENDING (index.ts F162 note): the seed rebuilds every folded hand — not pushed to the room.
+    // DECIDED 2026-12-22 (owner "yes", index.ts F162 note): the seed rebuilds every folded hand — never pushed to the room.
     expect(room.filter(([, ev]) => ev === 'deckSeedRevealed')).toEqual([]);
   });
 });

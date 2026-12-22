@@ -3869,6 +3869,9 @@ app.get('/api/health', async (_req, res) => {
           // 2026-10-24 (owner 2026-10-23: "Fix both") — a running qualifier's fairness seeds held
           // until it ends: heldEntriesServed = /api/fairness entries answered without the seed;
           // every qualifier hand is kept past the 50-hand ring (eventEntriesDroppedAtMax stays 0).
+          // 2026-12-22 (owner: "yes", hide cash-hand seeds) — privateEntriesServed = entries of a
+          // hand played outside any event (cash, private, club, quick tables) answered as the
+          // commitment only (their seed is never served).
           fairnessHold: { ...fairnessSeedHoldStats, ...fairnessEventBufferStats },
           // 2026-10-24 (owner 2026-10-23: "Turn all off") — help tools refused at qualifier
           // tables (training, whispers, AI coach / recap, commentary skipped, flags cleared).
@@ -3906,15 +3909,22 @@ app.get('/api/health', async (_req, res) => {
 });
 
 // ========== Provably-fair shuffle verification ==========
-// Before each hand the server emits the SHA-256 hash of the seed. After the
-// hand ends the seed itself is revealed. These endpoints let a client (or
-// any 3rd party) verify the hash committed pre-hand matches the seed
-// revealed post-hand — i.e. the server didn't swap decks mid-hand.
+// Before each hand the server emits the SHA-256 hash of the seed. These
+// endpoints serve that commitment for the table's recent hands and, for a hand
+// played in an EVENT (qualifier, Sit & Go / scheduled / club tournament, Spin &
+// Go), the seed once that event has ended, so anyone can check the hash
+// committed pre-hand matches the seed — i.e. the server didn't swap decks.
+// 2026-12-22 (owner, platform sweep question 8: "yes") — a hand played outside
+// any event (cash, private, club cash, Heads-Up / All-in-or-Fold / career /
+// club-challenge quick tables) is served as its commitment ONLY, never its
+// seed: the seed rebuilds the whole deck, so serving it seconds after the hand
+// showed everyone's folded cards. See fairnessSeedIsPrivate.
 
 app.get('/api/fairness/:tableId', (req, res) => {
   const buf = revealedCommitmentsByTable.get(req.params.tableId) || [];
   // 2026-10-24 (owner 2026-10-23: "Fix both") — a running qualifier's seeds are held
-  // (seed:null, seedHeld:true) until it ends; every other entry is served as before.
+  // (seed:null, seedHeld:true) until it ends. 2026-12-22 — a hand outside any event:
+  // seed:null, seedPrivate:true, always (publicFairnessEntry).
   res.json({ tableId: req.params.tableId, commitments: buf.map(publicFairnessEntry) });
 });
 
@@ -3927,6 +3937,12 @@ app.get('/api/fairness/:tableId/:handNumber', (req, res) => {
   if (fairnessSeedIsHeld(rc)) {
     fairnessSeedHoldStats.heldEntriesServed++;
     res.json({ tableId: req.params.tableId, handNumber: rc.handNumber, hash: rc.hash, revealedAt: rc.revealedAt, seed: null, seedHeld: true, ...seedHeldForOf(rc.holdForTournamentId) });
+    return;
+  }
+  // 2026-12-22 (owner: "yes") — a hand outside any event: the commitment only, never the
+  // seed, and no computedHash / verified (both are derived from the seed).
+  if (fairnessSeedIsPrivate(rc)) {
+    res.json({ tableId: req.params.tableId, ...privateFairnessEntry(rc) });
     return;
   }
   const computed = require('crypto').createHash('sha256').update(rc.seed).digest('hex');
@@ -9450,6 +9466,9 @@ const tableProgressListeners = new Set<string>();
 // Rolling buffer of revealed deck commitments per table, newest-first.
 // Capped so memory stays bounded on long-lived tables. Used by the
 // /api/fairness/* endpoints so players can verify the shuffle after a hand.
+// 2026-12-22 (owner: "yes") — the buffer keeps every hand's seed SERVER-SIDE
+// (memory + private Redis), but /api/fairness serves a seed only for a hand of
+// an event that has ended (fairnessSeedIsPrivate / fairnessSeedIsHeld).
 interface RevealedCommitment {
   handNumber: number;
   seed: string;
@@ -9460,6 +9479,10 @@ interface RevealedCommitment {
    * this hand was played in: its seed is served only once that tournament is no
    * longer running (fairnessSeedIsHeld). Stamped at record time, persisted to
    * Redis with the entry, never served.
+   * 2026-12-22 (owner: "yes") — stamped for EVERY hand of an event (tournament or
+   * Spin & Go: fairnessEventKeyOf), running or not at record time (the hand that
+   * ends an event is recorded after it ended). No stamp = a hand outside any
+   * event: its seed is never served (fairnessSeedIsPrivate).
    */
   holdForTournamentId?: string;
 }
@@ -9507,7 +9530,11 @@ function restoreFairnessBuffer(tableId: string, entries: RevealedCommitment[]): 
 
 function recordRevealedCommitment(tableId: string, rc: RevealedCommitment) {
   // 2026-10-24 — a running qualifier's hand: stamped, so its seed is held until it ends.
-  const holdFor = fairnessSeedHoldOf(tableId);
+  // 2026-12-22 (owner: "yes") — EVERY event hand is stamped, running or not (fairnessEventKeyOf;
+  // while the event runs it is the same key fairnessSeedHoldOf gives): the hand that ends a
+  // tournament / Spin & Go is recorded after its status changed and still verifies after the
+  // event. A hand outside any event stays unstamped: its seed is never served.
+  const holdFor = fairnessSeedHoldOf(tableId) || fairnessEventKeyOf(tableId);
   if (holdFor) rc = { ...rc, holdForTournamentId: holdFor };
   let buf = revealedCommitmentsByTable.get(tableId);
   if (!buf) { buf = []; revealedCommitmentsByTable.set(tableId, buf); }
@@ -9538,8 +9565,14 @@ function recordRevealedCommitment(tableId: string, rc: RevealedCommitment) {
 // verifies. Checked when SERVING (the stamp names the tournament), so a table
 // broken mid-event stays held. Non-qualifier tables are byte-identical. The
 // per-hand 'deckSeedRevealed' still reaches no client (F162).
-/** health r2Play.qualifiers.fairnessHold: heldEntriesServed = entries answered with the seed held. */
-const fairnessSeedHoldStats = { heldEntriesServed: 0 };
+// (Superseded in part: F17 holds every running tournament + Spin & Go the same
+// way, and since 2026-12-22 a hand outside any event is never served its seed —
+// see "Cash-hand seeds private" below.)
+/**
+ * health r2Play.qualifiers.fairnessHold: heldEntriesServed = entries answered with the seed held;
+ * privateEntriesServed (2026-12-22) = entries of a hand outside any event answered as the commitment only.
+ */
+const fairnessSeedHoldStats = { heldEntriesServed: 0, privateEntriesServed: 0 };
 /**
  * The running tournament a hand at this table belongs to (live or just-broken
  * table), else null. Never throws. 2026-10-24 (owner 2026-10-23: "Fix all";
@@ -9597,13 +9630,60 @@ function seedHeldForOf(holdKey: string | undefined): { seedHeldFor?: 'tournament
     return {};
   }
 }
-/** One buffer entry as /api/fairness/:tableId serves it: held → no seed; else the entry as before (the stamp stripped). */
+// ===== Cash-hand seeds private (2026-12-22, owner, platform sweep question 8: "yes") =====
+// The question: ".online 'fair deck' page: it shows each cash hand's deck seconds
+// after the hand, which reveals everyone's folded cards. Hide it, like you did for
+// the table?" (the table = the per-hand 'deckSeedRevealed' frame, withheld since
+// F162). /api/fairness/* is unauthenticated, GET /api/tables lists every cash
+// table id, and the seed replays the whole deck (CardDeck.ts, public repo). Now a
+// hand's seed is served ONLY for a hand of an event (stamped holdForTournamentId:
+// a qualifier, a Sit & Go / scheduled / club tournament, a Spin & Go) and only
+// once that event is no longer running (fairnessSeedIsHeld) — exactly as before
+// for those. Every other hand (cash, private, club cash, Heads-Up / All-in-or-Fold
+// / career / club-challenge quick tables, and any entry restored from Redis
+// without a stamp) is served as its commitment only:
+// `{handNumber, hash, revealedAt, seed: null, seedPrivate: true}` on the list and
+// the single route (no computedHash / verified: both come from the seed). The
+// pre-hand 'deckCommitment' frame is unchanged; the seed stays recorded
+// server-side (memory + private Redis), it is just never served.
+/**
+ * The EVENT a hand at this table is played in, whether or not it is still
+ * running: a tournament's table (live or just broken: tournamentIdOfTable) → its
+ * id; a Spin & Go table (its quickGames entry, ended or not, or still in
+ * spinGoMultipliers) → `spingo:<tableId>`; anything else → null. While the event
+ * runs this is the same key fairnessSeedHoldOf gives. Never throws.
+ */
+function fairnessEventKeyOf(tableId: string): string | null {
+  try {
+    const tid = tournamentIdOfTable(tableId);
+    if (tid) return tid;
+    const qg = quickGames.get(tableId);
+    if ((qg && qg.format === 'spinGo') || spinGoMultipliers.has(tableId)) return `${SPIN_GO_SEED_HOLD_PREFIX}${tableId}`;
+    return null;
+  } catch {
+    return null;
+  }
+}
+/** Is this recorded hand's seed NEVER served (a hand outside any event: no stamp)? */
+function fairnessSeedIsPrivate(rc: { holdForTournamentId?: string }): boolean {
+  return !(rc && typeof rc.holdForTournamentId === 'string' && rc.holdForTournamentId.length > 0);
+}
+/** A private hand as /api/fairness serves it: the commitment only (counted). */
+function privateFairnessEntry(rc: RevealedCommitment): { handNumber: number; hash: string; revealedAt: number; seed: null; seedPrivate: true } {
+  fairnessSeedHoldStats.privateEntriesServed++;
+  return { handNumber: rc.handNumber, hash: rc.hash, revealedAt: rc.revealedAt, seed: null, seedPrivate: true };
+}
+/**
+ * One buffer entry as /api/fairness/:tableId serves it: held → no seed; a hand
+ * outside any event (2026-12-22) → the commitment only, never the seed; else (an
+ * event's hand, the event over) the entry as before (the stamp stripped).
+ */
 function publicFairnessEntry(rc: RevealedCommitment): Record<string, unknown> {
   if (fairnessSeedIsHeld(rc)) {
     fairnessSeedHoldStats.heldEntriesServed++;
     return { handNumber: rc.handNumber, hash: rc.hash, revealedAt: rc.revealedAt, seed: null, seedHeld: true, ...seedHeldForOf(rc.holdForTournamentId) };
   }
-  if (rc.holdForTournamentId === undefined) return rc as unknown as Record<string, unknown>;
+  if (fairnessSeedIsPrivate(rc)) return privateFairnessEntry(rc);
   const { holdForTournamentId: _released, ...entry } = rc;
   return entry as unknown as Record<string, unknown>;
 }
@@ -10604,17 +10684,21 @@ function ensureTableProgressListener(table: PokerTable, tableId: string): void {
     } catch { /* commentary is best-effort — never let it disrupt the hand */ }
   });
 
-  // Capture revealed deck seeds into the fairness buffer so /api/fairness/*
-  // can serve them back to clients for provably-fair verification.
-  // 2026-10-21 (gameplay F162) — OWNER DECISION PENDING: the seed is NOT
-  // broadcast to the table room (poker-3d's 'Verify Deck' chip waits for a
-  // 'deckSeedRevealed' frame). The seed alone rebuilds the hand's whole deck
-  // order — every folded / mucked hole card — so pushing it to every seat and
-  // spectator conflicts with the 2026-07-05 "won by fold -> no hole cards"
-  // rule; the same data is already served by the public GET
-  // /api/fairness/:tableId. Turning the reveal on (post-completion only:
-  // `io.to(room).emit('deckSeedRevealed', { ...rc, tableId })` here) and gating
-  // that REST route are one decision for the owner.
+  // Capture revealed deck seeds into the fairness buffer (server-side) so
+  // /api/fairness/* can serve an EVENT hand's seed once its event has ended.
+  // 2026-10-21 (gameplay F162): the seed is NOT broadcast to the table room
+  // (poker-3d's 'Verify Deck' chip waits for a 'deckSeedRevealed' frame). The
+  // seed alone rebuilds the hand's whole deck order — every folded / mucked
+  // hole card — so pushing it to every seat and spectator conflicts with the
+  // 2026-07-05 "won by fold -> no hole cards" rule.
+  // DECIDED 2026-12-22 (owner, platform sweep question 8: ".online 'fair deck'
+  // page: it shows each cash hand's deck seconds after the hand, which reveals
+  // everyone's folded cards. Hide it, like you did for the table?" — "yes"):
+  // the room frame stays OFF, and GET /api/fairness/* serves a hand outside any
+  // event (cash, private, club, quick tables) as its commitment only, never its
+  // seed (fairnessSeedIsPrivate). A tournament / qualifier / Spin & Go hand
+  // keeps its after-the-event reveal (held while the event runs). Do NOT emit
+  // 'deckSeedRevealed' to a room or serve a cash seed without a new owner call.
   table.on('deckSeedRevealed', (c: { seed: string; hash: string; handNumber: number }) => {
     recordRevealedCommitment(tableId, { ...c, revealedAt: Date.now() });
   });

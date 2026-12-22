@@ -118,12 +118,12 @@ describe('F17 review fix-up — a running Spin & Go\'s seeds are held', () => {
     expect(w.one('SP', 1).body).toMatchObject({ verified: true });
   });
 
-  it('a heads-up / AoF quick table (not a Spin & Go) and a cash table are unchanged', () => {
+  it('a heads-up / AoF quick table (not a Spin & Go) and a cash table are not stamped (2026-12-22, owner "yes": served as the commitment only)', () => {
     const w = world();
     const HU = w.table('HU');
     w.quickGames.set('HU', { format: 'headsUp', ended: false });
     w.play(HU, 1);
-    expect(Object.keys(w.list('HU')[0])).toEqual(['seed', 'hash', 'handNumber', 'revealedAt']);
+    expect(w.list('HU')[0]).toEqual({ handNumber: 1, hash: expect.any(String), revealedAt: expect.any(Number), seed: null, seedPrivate: true });
     expect(w.appended.filter(([t]) => t === 'HU').map(([, e]) => 'holdForTournamentId' in e)).toEqual([false]);
   });
 });

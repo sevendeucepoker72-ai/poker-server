@@ -101,7 +101,7 @@ describe('F17 — every running tournament\'s seeds are held until it ends', () 
     }
   });
 
-  it('a custom (non-template) tournament is held too; a CASH table is unchanged (served at once, no stamp)', () => {
+  it('a custom (non-template) tournament is held too; a CASH table is not stamped (2026-12-22, owner "yes": served as its commitment only, never the seed)', () => {
     const w = world();
     const cup = w.start('Friday Cup');
     const CT = w.table('CT', cup);
@@ -109,7 +109,7 @@ describe('F17 — every running tournament\'s seeds are held until it ends', () 
     w.play(CT, 1);
     w.play(C1, 1);
     expect(w.list('CT')[0]).toMatchObject({ seed: null, seedHeld: true });
-    expect(Object.keys(w.list('C1')[0])).toEqual(['seed', 'hash', 'handNumber', 'revealedAt']);
+    expect(w.list('C1')[0]).toEqual({ handNumber: 1, hash: expect.any(String), revealedAt: expect.any(Number), seed: null, seedPrivate: true });
     expect(w.appended.filter(([t]) => t === 'C1').map(([, e]) => 'holdForTournamentId' in e)).toEqual([false]);
     expect(w.appended.filter(([t]) => t === 'CT').map(([, e]) => e.holdForTournamentId)).toEqual([cup]);
   });

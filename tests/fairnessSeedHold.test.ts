@@ -14,6 +14,9 @@
  * Redis. The pre-hand `deckCommitment` frame carries `seedHeld: true` there.
  * Non-qualifier tables (cash, Sit & Go) are byte-identical to before, and the
  * per-hand 'deckSeedRevealed' still never reaches a client (F162).
+ * (Since F17 a running Sit & Go is held the same way, and since 2026-12-22,
+ * owner "yes", a cash hand is served as its commitment only — FS1 / FS7 updated;
+ * the full cash-hand cases are tests/cashSeedsPrivate.test.ts.)
  *
  * The REAL index.ts source (sliced): both routes, recordRevealedCommitment and
  * the hold helpers, the deck listeners, tournamentIdOfTable / isTournamentTable,
@@ -117,8 +120,8 @@ function field(hands = 2) {
   return { ...w, qtid, sng, QA, QB, SG, C1 };
 }
 
-describe('FS1 — while the qualifier RUNS: the hash is served, the seed is held (seed:null, seedHeld:true); cash tables are byte-identical to before (2026-10-24, Sit & Go fix-all F17: a running Sit & Go is held too)', () => {
-  it('list + single route at a qualifier table: no seed anywhere in the answer; at a cash table: exactly {seed, hash, handNumber, revealedAt} with the seed (9c37499: the seed of every finished qualifier hand); a running Sit & Go: held like a qualifier', () => {
+describe('FS1 — while the qualifier RUNS: the hash is served, the seed is held (seed:null, seedHeld:true); cash tables: the commitment only (2026-10-24, Sit & Go fix-all F17: a running Sit & Go is held too; 2026-12-22 owner "yes": a cash hand\'s seed is never served)', () => {
+  it('list + single route at a qualifier table: no seed anywhere in the answer; at a cash table: {handNumber, hash, revealedAt, seed:null, seedPrivate:true} (843fc7a: {seed, hash, handNumber, revealedAt} with the seed); a running Sit & Go: held like a qualifier', () => {
     const x = field(2);
     const qa = x.list('QA');
     expect(qa.status).toBe(200);
@@ -135,16 +138,17 @@ describe('FS1 — while the qualifier RUNS: the hash is served, the seed is held
     const seeds = x.m.revealedCommitmentsByTable.get('QA').map((r: any) => r.seed);
     expect(seeds.every((s: any) => typeof s === 'string' && s.length > 0)).toBe(true);
     for (const s of seeds) expect(JSON.stringify([qa.body, single.body])).not.toContain(s);
-    // Cash: unchanged, key order included (byte-identical JSON).
+    // Cash (2026-12-22, owner "yes"): the commitment only, never the seed, on both routes.
     for (const id of ['C1']) {
       const body = x.list(id).body;
       expect(body.commitments).toHaveLength(2);
       for (const c of body.commitments) {
-        expect(Object.keys(c)).toEqual(['seed', 'hash', 'handNumber', 'revealedAt']);
-        expect(sha(c.seed)).toBe(c.hash);
+        expect(c).toEqual({ handNumber: expect.any(Number), hash: expect.stringMatching(/^[0-9a-f]{64}$/), revealedAt: expect.any(Number), seed: null, seedPrivate: true });
       }
       const s = x.one(id, body.commitments[0].handNumber).body;
-      expect(s).toEqual({ tableId: id, handNumber: body.commitments[0].handNumber, seed: body.commitments[0].seed, hash: body.commitments[0].hash, computedHash: body.commitments[0].hash, verified: true, revealedAt: body.commitments[0].revealedAt });
+      expect(s).toEqual({ tableId: id, handNumber: body.commitments[0].handNumber, hash: body.commitments[0].hash, revealedAt: body.commitments[0].revealedAt, seed: null, seedPrivate: true });
+      const cashSeeds = x.m.revealedCommitmentsByTable.get(id).map((r: any) => r.seed);
+      for (const sd of cashSeeds) expect(JSON.stringify([body, s])).not.toContain(sd);
     }
     // F17 (2026-10-24) — a RUNNING Sit & Go is held too (every running tournament).
     for (const c of x.list('SG').body.commitments) expect(c).toMatchObject({ seed: null, seedHeld: true });
@@ -310,7 +314,7 @@ async function realRedisStore() {
 }
 const settle = () => new Promise((r) => setImmediate(r));
 
-describe('FS7 — a qualifier table plays 80 hands while it runs: after it ends EVERY one of the 80 is listed and verifies (51ddfd8: only the last 50 — hands 1-30 never verifiable); a cash table keeps its newest 50 as before', () => {
+describe('FS7 — a qualifier table plays 80 hands while it runs: after it ends EVERY one of the 80 is listed and verifies (51ddfd8: only the last 50 — hands 1-30 never verifiable); a cash table keeps its newest 50 as before (2026-12-22: commitments only)', () => {
   it('in memory: the list route serves 80 seeds, the single route verifies each (hand 1 included); the cash table 50; Redis is asked to keep the max for the qualifier table, 50 for cash', () => {
     const w = world();
     const qtid = w.startTournament(3);
@@ -331,10 +335,10 @@ describe('FS7 — a qualifier table plays 80 hands while it runs: after it ends 
       expect(w.one('QA', c.handNumber).body).toMatchObject({ verified: true, seed: c.seed });
     }
     expect(w.one('QA', Math.min(...handsQA)).status).toBe(200);     // the FIRST hand of the event
-    // The cash table: the newest 50, exactly as before (key order included).
+    // The cash table: the newest 50, as before — 2026-12-22 (owner "yes"): as commitments only.
     const cash = w.list('C1').body.commitments;
     expect(cash).toHaveLength(50);
-    expect(cash.every((c: any) => Object.keys(c).join() === 'seed,hash,handNumber,revealedAt')).toBe(true);
+    expect(cash.every((c: any) => Object.keys(c).join() === 'handNumber,hash,revealedAt,seed,seedPrivate' && c.seed === null && c.seedPrivate === true)).toBe(true);
     expect(w.one('C1', Math.min(...cash.map((c: any) => c.handNumber)) - 1).status).toBe(404);
     // Redis LTRIM keep: the max for the qualifier table (a superset), 50 for cash.
     const keeps = (id: string) => [...new Set(w.appended.filter(([t]) => t === id).map(([, , k]) => k))];

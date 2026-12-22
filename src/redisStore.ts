@@ -213,6 +213,10 @@ export interface RevealedFairnessEntry {
    * 2026-10-24 (owner 2026-10-23: "Fix both") — the qualifier tournament that was
    * RUNNING when the hand was played: index.ts serves the seed only once that
    * tournament is no longer running (after a restart it is unknown → served).
+   * 2026-12-22 (owner: "yes") — set on EVERY hand of an event (tournament or
+   * `spingo:<tableId>`); an entry WITHOUT it (a cash / private / club / quick
+   * table hand) is never served its seed (index.ts fairnessSeedIsPrivate). The
+   * seed itself is still stored here (private).
    */
   holdForTournamentId?: string;
 }
