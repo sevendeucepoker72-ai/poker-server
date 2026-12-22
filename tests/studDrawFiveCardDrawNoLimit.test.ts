@@ -15,15 +15,19 @@ const { FiveCardDrawTable } = require('../src/game/variants/FiveCardDrawTable');
 const AI = require('../src/ai/AIPlayer');
 const SDS = require('../src/ai/studDrawStrength');
 const nodeCrypto = require('crypto');
+const { pinLegacyDeckOrder } = require('./helpers/legacyDeckOrder');
 export {};   // a module: its top-level names stay file-scoped
 
+// 2026-12-22 (platform sweep ps): the seeded deck deals the pre-2026-12-22 order these rates were measured on
+// (tests/helpers/legacyDeckOrder.ts; production now derives the order with HMAC, the same seeds deal other hands).
 function detEnv(seed: number): () => void {
   const rb = nodeCrypto.randomBytes, r = Math.random, now = Date.now;
   let ctr = 0;
   nodeCrypto.randomBytes = (n: number) => { const h = nodeCrypto.createHash('sha256').update(`fcd-nl-${seed}-${ctr++}`).digest(); return Buffer.concat([h, h, h]).subarray(0, n); };
   let s = seed >>> 0; Math.random = () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296);
   Date.now = () => 1_700_000_000_000;
-  return () => { nodeCrypto.randomBytes = rb; Math.random = r; Date.now = now; };
+  const unpin = pinLegacyDeckOrder();
+  return () => { unpin(); nodeCrypto.randomBytes = rb; Math.random = r; Date.now = now; };
 }
 const SU: any = { h: 0, d: 1, c: 2, s: 3 }; const RK: any = { A: 14, K: 13, Q: 12, J: 11, T: 10 };
 const C = (x: string) => x.trim().split(/\s+/).map((t) => ({ rank: RK[t[0]] ?? Number(t[0]), suit: SU[t[1]] }));

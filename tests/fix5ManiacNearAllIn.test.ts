@@ -25,9 +25,12 @@
 import { PokerTable, PlayerAction, GamePhase } from '../src/game/PokerTable';
 import { OmahaTable } from '../src/game/variants/OmahaTable';
 import { decideAction } from '../src/ai/AIPlayer';
+import { pinLegacyDeckOrder } from './helpers/legacyDeckOrder';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const nodeCrypto = require('crypto');
+// 2026-12-22 (platform sweep ps): the seeded deck deals the pre-2026-12-22 order these rates were measured on
+// (tests/helpers/legacyDeckOrder.ts; production now derives the order with HMAC, the same seeds deal other hands).
 function seedAll(seed: number): () => void {
   const orig = Math.random, rb = nodeCrypto.randomBytes, now = Date.now;
   let s = seed >>> 0, ctr = 0;
@@ -38,7 +41,8 @@ function seedAll(seed: number): () => void {
     return buf.subarray(0, n);
   };
   Date.now = () => 1_700_000_000_000;
-  return () => { Math.random = orig; nodeCrypto.randomBytes = rb; Date.now = now; };
+  const unpin = pinLegacyDeckOrder();
+  return () => { unpin(); Math.random = orig; nodeCrypto.randomBytes = rb; Date.now = now; };
 }
 const BB = 100;
 const prof = (archetype: string, difficulty = 'hard') =>

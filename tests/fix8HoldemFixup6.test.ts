@@ -32,15 +32,20 @@ const AI = require('../src/ai/AIPlayer');
 const HE = require('../src/game/HandEvaluator');
 const PR = require('../src/ai/preflopRanges');
 const nodeCrypto = require('crypto');
+const { pinLegacyDeckOrder } = require('./helpers/legacyDeckOrder');
 export {};   // a module: its top-level names stay file-scoped
 
+// 2026-12-22 (platform sweep ps): the seeded deck deals the pre-2026-12-22 order these rows were measured on, and live
+// 0dc1b96's level "on the same seeds" with it (tests/helpers/legacyDeckOrder.ts; production now derives the order with
+// HMAC, the same seeds deal other hands).
 function detEnv(seed: number): () => void {
   const rb = nodeCrypto.randomBytes, r = Math.random, now = Date.now;
   let ctr = 0;
   nodeCrypto.randomBytes = (n: number) => { const h = nodeCrypto.createHash('sha256').update(`fix8-${seed}-${ctr++}`).digest(); return Buffer.concat([h, h, h]).subarray(0, n); };
   let s = seed >>> 0; Math.random = () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296);
   Date.now = () => 1_700_000_000_000;
-  return () => { nodeCrypto.randomBytes = rb; Math.random = r; Date.now = now; };
+  const unpin = pinLegacyDeckOrder();
+  return () => { unpin(); nodeCrypto.randomBytes = rb; Math.random = r; Date.now = now; };
 }
 const BB = 100;
 const prof = (a: string, i: number, diff = 'hard') => ({ botName: 'B' + i, difficulty: diff, personality: 'x', archetype: a, vpip: 0.5, pfr: 0.3, aggressionFactor: 2, bluffFrequency: 0.2 });

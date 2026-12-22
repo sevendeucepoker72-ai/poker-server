@@ -32,6 +32,7 @@ import { createPrizeLedger, PRIZE_LEDGER_DDL } from '../src/game/prizeLedger';
 import { addChipsToUser, IDEMPOTENT_CHIP_CREDIT_SQL } from '../src/auth/authManager';
 import { SRC, slice, fnSrc, handlerSrc, load, flush } from './helpers/indexSource';
 import { createFakeLedgerDb } from './helpers/fakeLedgerDb';
+import { pinLegacyDeckOrder } from './helpers/legacyDeckOrder';
 
 const quiet = { log() {}, warn() {}, error() {}, info() {} };
 
@@ -111,6 +112,27 @@ describe('P0 — the pre-hand deck commitment cannot rebuild the deck', () => {
       d.shuffle(n);
       expect(new Set(dealt(d)).size).toBe(52);
     }
+  });
+
+  it('TEST-ONLY pin (tests/helpers/legacyDeckOrder.ts, the bot simulations\' samples): the pre-fix order from the same seed and commitment; restored, the keyed order again', () => {
+    const unpin = pinLegacyDeckOrder();
+    try {
+      for (let n = 0; n < 20; n++) {
+        const d = new CardDeck();
+        const c = d.shuffle(n);
+        expect(c.hash).toBe(createHash('sha256').update(c.seed).digest('hex'));
+        // = the replay of a pre-fix snapshot (the old order), not the production order
+        expect(dealt(d)).toEqual(dealt(CardDeck.deserialize({ commitment: c, currentIndex: 0 })));
+        expect(dealt(d)).not.toEqual(fromSeed(c.seed));
+        // a shuffle without a reset first continues from the current order, as the old shuffle did
+        const prev = ((d as any).cards as C[]).slice();
+        const c2 = d.shuffle(n + 100);
+        expect(dealt(d)).toEqual(fisherYates(xorshift(createHash('sha256').update(c2.seed).digest()), prev));
+      }
+    } finally { unpin(); }
+    const d = new CardDeck();
+    const c = d.shuffle(1);
+    expect(dealt(d)).toEqual(fromSeed(c.seed));
   });
 });
 
