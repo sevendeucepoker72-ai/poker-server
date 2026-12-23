@@ -17071,6 +17071,14 @@ function cleanupQuickTable(tableId: string): void {
 
 // ========== Socket.io Events ==========
 
+/**
+ * The AI post-hand coach's rate limit: 1 request per 10 s per signed-in ACCOUNT.
+ * Platform sweep 2 (2026-12-22, ps-index-2-3) — module scope: it was declared per
+ * connection, so a second socket (another tab, a reconnect) started a fresh limit
+ * and every socket spent a paid model call. Pruned past 5,000 accounts.
+ */
+const coachLastRequest = new Map<number, number>();
+
 io.on('connection', (socket: Socket) => {
   // 2026-10-11 (R1 contract #6) — FIRST, before any socket.on below: every
   // listener registered on this socket runs guarded (socketGuard.ts) — a sync
@@ -18287,8 +18295,7 @@ io.on('connection', (socket: Socket) => {
   });
 
   // ========== LLM Post-Hand Coach ==========
-  // Rate limit: max 1 coach request per 10s per authenticated user
-  const coachLastRequest = new Map<number, number>();
+  // Rate limit: max 1 coach request per 10s per authenticated user (coachLastRequest, module scope).
   socket.on('coachHand', async (data: { handHistory: any; playerName: string }) => {
     try {
       const auth = authSessions.get(socket.id);
@@ -18318,6 +18325,7 @@ io.on('connection', (socket: Socket) => {
         socket.emit('coachResult', { error: 'Please wait a moment before requesting another analysis' });
         return;
       }
+      if (coachLastRequest.size > 5000) for (const [k, t] of coachLastRequest) if (now - t >= 10_000) coachLastRequest.delete(k);
       coachLastRequest.set(auth.userId, now);
 
       const apiKey = process.env.ANTHROPIC_API_KEY;
@@ -18360,7 +18368,10 @@ Give feedback in this JSON format:
       }
       socket.emit('coachResult', { success: true, analysis: result });
     } catch (err: any) {
-      socket.emit('coachResult', { error: err.message || 'Coach error' });
+      // Platform sweep 2 (ps-index-2-4) — the provider's error text (a billing or quota message,
+      // a request id) stays in the log; the player gets the existing fallback.
+      console.error(`[coach] ${JSON.stringify({ event: 'coach_analysis_failed', status: err?.status ?? null, type: err?.error?.type || err?.name || null })}`);
+      socket.emit('coachResult', { error: 'Coach error' });
     }
   });
 
