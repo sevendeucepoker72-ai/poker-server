@@ -1,7 +1,8 @@
 name: Monthly Qualifier Feeders
 
 # 2026-05-05 — Calls the poker-prod-api cron endpoint on the 1st of every
-# month at 06:00 UTC to fire the two qualifier feeders:
+# month (09:00 UTC, plus a backup at 15:00 UTC on the 2nd - see the
+# schedule below) to fire the two qualifier feeders:
 #   1) monthly_venue_points  — top 20% of last month's points per venue
 #                              → that month's monthly online qualifier roster
 #   2) attendance_direct_seats — top 20% of avg attendance per venue
@@ -21,8 +22,22 @@ name: Monthly Qualifier Feeders
 
 on:
   schedule:
-    # 06:00 UTC on the 1st of every month
-    - cron: '0 6 1 * *'
+    # 2026-12-23 sweep2 x3-feeder-schedule: was '0 6 1 * *'. A season's
+    # ends_at is a Denver midnight - 07:00 UTC in winter (fall_2026 ends
+    # 2027-01-01 07:00Z), 06:00 UTC in summer - so an on-time 06:xx UTC run
+    # came BEFORE the season ended and its award found nothing. 09:00 UTC on
+    # the 1st is after the boundary in both MST and MDT and still on the UTC
+    # 1st that the monthly feeder needs. The 15:00 UTC run on the 2nd is a
+    # backup for the season award only: the API skips the monthly feeder off
+    # the 1st and 409s an already-awarded season, so a re-fire is harmless.
+    # With the API's 7-day season catch-up (sweep2 api-seats-1) the 2nd's run
+    # awards a season the 1st missed, or alerts the site admins; an API
+    # without it skips the whole call on the 2nd (a no-op). GitHub often
+    # starts these hours late (the 2026-12-01 run started 2026-12-02 00:30Z)
+    # - that is why the backup exists.
+    # Pinned by tests/sweep2PsFeederSchedule.test.ts.
+    - cron: '0 9 1 * *'
+    - cron: '0 15 2 * *'
   workflow_dispatch:
     inputs:
       reason:
@@ -35,7 +50,7 @@ on:
 # comeback, finish-stale-weeklies, invoice, notification-log-prune,
 # prune-auth-events, prune-pending-welcome-sms, prune-user-audit-log,
 # rank-snapshot, vip-expiring, weekly-digest). Without this, a manual
-# workflow_dispatch run that overlaps the 06:00 UTC schedule could fire
+# workflow_dispatch run that overlaps a scheduled run could fire
 # the qualifier feeders twice and double-populate monthly_venue_points /
 # attendance_direct_seats for the same month.
 concurrency:
@@ -68,7 +83,7 @@ jobs:
           echo "$RESPONSE" | head -c 4000
           # Fail the workflow if the response shape signals failure.
           # Both feeders return success=true when they ran (or skipped because
-          # today isn't the 1st on a manual_dispatch).
+          # today isn't the 1st: the backup run on the 2nd, or a manual_dispatch).
           echo "$RESPONSE" | grep -q '"success":true' || {
             echo "::error::cron-run did not return success=true"
             exit 1
