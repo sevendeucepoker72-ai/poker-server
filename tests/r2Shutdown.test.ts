@@ -65,6 +65,7 @@ function world(opts: { stuckStakingRefund?: boolean; flush?: string } = {}) {
     spinGoMultipliers: new Map<string, number>(), isPrizeFormatTable: (id: string) => (scope.spinGoMultipliers as Map<string, number>).has(id),
     clubLiveTournaments: new Map<string, number>(), quickGames: new Map<string, any>(), qualifierTournaments: new Map<string, any>(),
     prizeLedger: ledger, uuidv4: () => 'INST',
+    qualifierCreditRefunds: { retryPending: async () => 0 },   // platform sweep 2 (ps-index-1-1) — the flush's step 3b
     tellTournamentCancelled: (tid: string, r: any) => told.push([tid, r.playerId]),
     refundStakesOf: (tid: string) => { stakes.push(tid); return opts.stuckStakingRefund ? new Promise(() => {}) : Promise.resolve(0); },
     refundClubTournamentEntrants: async (clubTid: number, liveId: string, entrants: any[]) => { clubRefunds.push({ clubTid, liveId, entrants }); return 'committed'; },

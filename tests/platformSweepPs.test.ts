@@ -494,9 +494,10 @@ describe('ps-game-cashout-single-attempt-loss — a failed cash-out credit is re
   it('wiring: every cash-out and every buy-in refund passes a key and hands a failure to the ledger', () => {
     const keyed = SRC.split('\n').filter((l) => /addChipsToUser\([^)]*, undefined, (credit|refundCredit)\)/.test(l));
     // creditSeatStackToWallet, endCashReservation, the guest stand-up, the quick-game end, the admin
-    // force-close and 12 buy-in / re-entry / rebuy / escrow refunds.
-    expect(keyed.length).toBe(17);
-    expect(SRC.match(/settleFailedWalletCredit\(/g)!.length).toBe(18);   // 17 sites + the definition
+    // force-close and 12 buy-in / re-entry / rebuy / escrow refunds; platform sweep 2: + buyInSocketGone's
+    // refund (ps-index-1-2) and the suspended-at-start entry-fee refund (ps-index-3-1).
+    expect(keyed.length).toBe(19);
+    expect(SRC.match(/settleFailedWalletCredit\(/g)!.length).toBe(20);   // 19 sites + the definition
   });
 });
 

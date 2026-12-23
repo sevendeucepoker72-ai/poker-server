@@ -2421,16 +2421,21 @@ async function buyInSocketGone(
   if (refund && refund.amount > 0) {
     const action = refund.action || 'BUY_IN_REFUND';
     const detail = { userId: refund.userId, tableId: refund.tableId ?? null, amount: refund.amount, reason, via, stage, ...(refund.extra || {}) };   // F15: + extra
+    // Platform sweep 2 (2026-12-22, ps-index-1-2) — one idempotency key; a refund whose credit
+    // failed is settled by the prize ledger under the SAME key (before: a bare credit, audited
+    // _FAILED and lost — or, when only its answer was lost, at risk of a second credit).
+    const refundCredit = walletCreditKey(action, { tableId: refund.tableId ?? null, reason, via, stage, ...(refund.extra || {}) });
     try {
-      const ok = await addChipsToUser(refund.userId, refund.amount);
+      const ok = await addChipsToUser(refund.userId, refund.amount, undefined, refundCredit);
       refundResult = ok ? 'refunded' : 'failed';
-      auditLog(refund.username, ok ? action : `${action}_FAILED`, detail);
+      auditLog(refund.username, ok ? action : `${action}_FAILED`, ok ? detail : { ...detail, retryKey: refundCredit?.key ?? null });
     } catch (e: any) {
       refundResult = 'failed';
       console.error(`[buy-in] ${reason} refund failed for userId=${refund.userId} amount=${refund.amount} (${via}):`, e?.message || e);
       if (Sentry) Sentry.captureException(e, { tags: { area: 'chip.buyInSocketGoneRefund' }, extra: { userId: refund.userId, amount: refund.amount, via, reason } });
-      auditLog(refund.username, `${action}_FAILED`, { ...detail, error: String(e?.message || e) });
+      auditLog(refund.username, `${action}_FAILED`, { ...detail, error: String(e?.message || e), retryKey: refundCredit?.key ?? null });
     }
+    if (refundResult === 'failed') void settleFailedWalletCredit(refund.username, refund.userId, refund.amount, refundCredit);
     if (refundResult === 'refunded') counters.refunded++;
     else counters.refundFailed++;
   }
@@ -30366,7 +30371,17 @@ async function refundClubTournamentEntrants(
  */
 function entryFeeRefunder(tournamentId: string): (userId: number, amount: number) => Promise<boolean> {
   const clubTid = clubLiveTournaments.get(tournamentId);
-  if (clubTid === undefined) return (userId, amount) => addChipsToUser(userId, amount);
+  if (clubTid === undefined) {
+    // Platform sweep 2 (2026-12-22, ps-index-3-1) — one idempotency key; a refund whose credit
+    // failed is settled by the prize ledger under the SAME key (before: a bare credit, audited
+    // TOURNAMENT_ENTRY_REFUND_FAILED and lost).
+    return async (userId, amount) => {
+      const credit = walletCreditKey('TOURNAMENT_ENTRY_REFUND', { tournamentId, reason: 'suspended_at_start' });
+      const ok = await addChipsToUser(userId, amount, undefined, credit);
+      if (!ok) void settleFailedWalletCredit(`user:${userId}`, userId, amount, credit);
+      return ok;
+    };
+  }
   return async (userId, amount) => {
     const r = await prizeLedger.settle({
       label: `club-entry-refund:${clubTid}:${userId}`,

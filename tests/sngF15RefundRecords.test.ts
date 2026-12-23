@@ -39,6 +39,7 @@ function world() {
     spinGoMultipliers: new Map<string, number>(), isPrizeFormatTable: () => false,
     clubLiveTournaments: new Map<string, number>(), quickGames: new Map(), qualifierTournaments: new Map(),
     prizeLedger: ledger, uuidv4: () => 'INST',
+    qualifierCreditRefunds: { retryPending: async () => 0 },   // platform sweep 2 (ps-index-1-1) — the flush's step 3b
     tellTournamentCancelled() {}, refundStakesOf: () => Promise.resolve(0), refundClubTournamentEntrants: async () => 'committed',
     refundQuickEntryFee: async () => {}, finishQuickGame() {}, refundQualifierCreditOnMaster: async () => true,
     progressionManager: { getClientProgress: () => null, getProgress: () => undefined },
