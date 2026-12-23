@@ -104,6 +104,11 @@ export function createFakePokerDb(wallets: Record<number, number> = {}) {
       S.clubRegs = S.clubRegs.filter((r) => !hit.includes(r));
       return res(hit.map((r) => ({ paid: r.paid })));
     }
+    // Platform sweep 2 (ps-rest-8) — a registration locks the tournament row before it counts the field.
+    if (/^SELECT status, maxPlayers FROM club_tournaments WHERE id = \$1 FOR UPDATE$/i.test(q)) {
+      const t = S.clubTournaments.get(Number(params[0]));
+      return res(t ? [{ status: t.status, maxplayers: t.maxplayers }] : []);
+    }
     if (/^SELECT COUNT\(\*\)::int as cnt FROM club_tournament_registrations WHERE tournamentId = \$1$/i.test(q)) {
       return res([{ cnt: S.clubRegs.filter((r) => r.tournamentid === Number(params[0])).length }]);
     }

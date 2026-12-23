@@ -1,4 +1,6 @@
-import { getPool } from '../auth/authManager';
+import { getPool, findUsersByDisplayName } from '../auth/authManager';
+// Platform sweep 2 (2026-12-22, ps-rest-1) — a scheduled table's naive time is Denver wall time.
+import { denverWallTimeToMs } from '../economy/denverTime';
 // 2026-10-11 (R1, ECON-3 / AUTH-7) — club views show the public display name, never users.username.
 import { publicDisplayName } from '../social/publicIdentity';
 // 2026-10-11 (.online R2, TOURNEY-14) — club tournament numbers a manager may set.
@@ -781,7 +783,7 @@ export async function approveMember(
   managerId: number,
   clubId: number,
   userId: number
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; error?: string; referrerUserId?: number; refereeUserId?: number; rewardAmount?: number }> {
   const managerRole = await getMemberRole(clubId, managerId);
   if (!managerRole || (managerRole !== 'owner' && managerRole !== 'manager')) {
     return { success: false, error: 'Only owners and managers can approve members' };
@@ -789,12 +791,29 @@ export async function approveMember(
 
   const pool = getPool();
   const result = await pool.query(
-    'UPDATE club_members SET status = $1 WHERE clubId = $2 AND userId = $3 AND status = $4',
+    'UPDATE club_members SET status = $1 WHERE clubId = $2 AND userId = $3 AND status = $4 RETURNING referred_by',
     ['active', clubId, userId, 'pending']
   );
 
   if (result.rowCount === 0) {
     return { success: false, error: 'No pending request found for this user' };
+  }
+
+  // Platform sweep 2 (2026-12-22, ps-rest-6) — a request that came by a referral earns the
+  // referral reward now (joinByReferral defers it while approval is required): the same
+  // once-per-referee ledger; the caller credits the wallets, as for a referral join.
+  const referredBy = Number((result.rows[0] as any)?.referred_by) || 0;
+  if (referredBy > 0 && referredBy !== userId) {
+    let granted = false;
+    try {
+      const ins = await pool.query(
+        `INSERT INTO referral_reward_grants (refereeId, referrerId, clubId) VALUES ($1, $2, $3)
+         ON CONFLICT (refereeId) DO NOTHING RETURNING refereeId`,
+        [userId, referredBy, clubId]
+      );
+      granted = (ins.rowCount || 0) > 0;
+    } catch { granted = false; }
+    if (granted) return { success: true, referrerUserId: referredBy, refereeUserId: userId, rewardAmount: 500 };
   }
 
   return { success: true };
@@ -1302,25 +1321,23 @@ export async function updateClubStats(
   const pool = getPool();
   const username = await getUsername(userId);
 
-  const existing = (await pool.query('SELECT * FROM club_stats WHERE clubId = $1 AND userId = $2', [clubId, userId])).rows[0] as any;
-
-  if (!existing) {
-    await pool.query(
-      'INSERT INTO club_stats (clubId, userId, username, handsPlayed, chipsWon, chipsLost, biggestPot, tournamentsWon) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
-      [clubId, userId, username, data.handsPlayed || 0, data.chipsWon || 0, data.chipsLost || 0, data.biggestPot || 0, data.tournamentsWon || 0]
-    );
-  } else {
-    const hp = (existing.handsplayed || 0) + (data.handsPlayed || 0);
-    const cw = (existing.chipswon || 0) + (data.chipsWon || 0);
-    const cl = (existing.chipslost || 0) + (data.chipsLost || 0);
-    const bp = Math.max(existing.biggestpot || 0, data.biggestPot || 0);
-    const tw = (existing.tournamentswon || 0) + (data.tournamentsWon || 0);
-
-    await pool.query(
-      "UPDATE club_stats SET handsPlayed = $1, chipsWon = $2, chipsLost = $3, biggestPot = $4, tournamentsWon = $5, username = $6, updatedAt = now() WHERE clubId = $7 AND userId = $8",
-      [hp, cw, cl, bp, tw, username, clubId, userId]
-    );
-  }
+  // Platform sweep 2 (2026-12-22, ps-rest-7) — ONE statement, additive in SQL (biggestPot a
+  // GREATEST ratchet): the SELECT-then-UPDATE lost a hand when two finished at once (both read
+  // the same row and the second write overwrote the first), and two first hands both INSERTed
+  // (the second hit UNIQUE(clubId, userId) and was dropped).
+  await pool.query(
+    `INSERT INTO club_stats (clubId, userId, username, handsPlayed, chipsWon, chipsLost, biggestPot, tournamentsWon)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     ON CONFLICT (clubId, userId) DO UPDATE SET
+       username = EXCLUDED.username,
+       handsPlayed = club_stats.handsPlayed + EXCLUDED.handsPlayed,
+       chipsWon = club_stats.chipsWon + EXCLUDED.chipsWon,
+       chipsLost = club_stats.chipsLost + EXCLUDED.chipsLost,
+       biggestPot = GREATEST(club_stats.biggestPot, EXCLUDED.biggestPot),
+       tournamentsWon = club_stats.tournamentsWon + EXCLUDED.tournamentsWon,
+       updatedAt = now()`,
+    [clubId, userId, username, data.handsPlayed || 0, data.chipsWon || 0, data.chipsLost || 0, data.biggestPot || 0, data.tournamentsWon || 0]
+  );
 
   return { success: true };
 }
@@ -1588,8 +1605,13 @@ export async function registerForClubTournament(
       await client.query('COMMIT');
       return { success: true, registered: false, refunded: paid };
     }
+    // Platform sweep 2 (2026-12-22, ps-rest-8) — the tournament row is LOCKED before the field
+    // is counted: two registrations at once both counted maxPlayers - 1 (READ COMMITTED) and both
+    // went in, a field over its cap. The cap and the status are read from the locked row.
+    const locked = (await client.query('SELECT status, maxPlayers FROM club_tournaments WHERE id = $1 FOR UPDATE', [tournamentId])).rows[0] as any;
+    if (!locked || locked.status !== 'registering') { await client.query('ROLLBACK'); return { success: false, error: 'Tournament is not accepting registrations', code: 'registration_closed' }; }
     const regCount = ((await client.query('SELECT COUNT(*)::int as cnt FROM club_tournament_registrations WHERE tournamentId = $1', [tournamentId])).rows[0] as any).cnt;
-    if (regCount >= tourney.maxplayers) { await client.query('ROLLBACK'); return { success: false, error: 'Tournament is full', code: 'tournament_full' }; }
+    if (regCount >= Number(locked.maxplayers)) { await client.query('ROLLBACK'); return { success: false, error: 'Tournament is full', code: 'tournament_full' }; }
     const buyIn = Math.max(0, Math.floor(Number(tourney.buyin) || 0));
     if (buyIn > 0) {
       const charged = await client.query('UPDATE users SET chips = chips - $1 WHERE id = $2 AND chips >= $1', [buyIn, userId]);
@@ -1920,9 +1942,18 @@ export async function scheduleTable(
   // 2026-07-07 gap-fill [10] — normalize the client's datetime-local string to a
   // full ISO string BEFORE insert. The auto-fire sweep compares scheduledTime <=
   // now.toISOString() lexically, which is only correct when both sides share the
-  // ISO format. A naive datetime-local ("2026-07-07T14:30") is treated as
-  // server-UTC here (Railway runs UTC); acceptable for a play-money social table.
-  const isoTime = (() => { const d = new Date(time); return isNaN(d.getTime()) ? time : d.toISOString(); })();
+  // ISO format. Platform sweep 2 (2026-12-22, ps-rest-1) — a naive datetime-local
+  // ("2026-07-07T14:30", no zone: what the Schedule Table form sends) is the manager's
+  // America/Denver wall time; it was read as server-UTC (Railway runs UTC), so a 7:30 PM
+  // table opened at 12:30 PM and the list showed the wrong start. A time with a zone is kept.
+  const isoTime = (() => {
+    const naive = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(typeof time === 'string' ? time.trim() : '');
+    if (naive) {
+      const ms = denverWallTimeToMs(Number(naive[1]), Number(naive[2]), Number(naive[3]), Number(naive[4]), Number(naive[5])) + Number(naive[6] || 0) * 1000;
+      if (Number.isFinite(ms)) return new Date(ms).toISOString();
+    }
+    const d = new Date(time); return isNaN(d.getTime()) ? time : d.toISOString();
+  })();
   try {
     const result = await pool.query(
       `INSERT INTO scheduled_tables (clubId, tableConfig, scheduledTime, recurring, recurrencePattern, status, createdBy)
@@ -2199,19 +2230,31 @@ export async function inviteToClub(
     return { success: false, error: 'Only owners and managers can invite players' };
   }
 
-  const invitedUserId = await getUserIdByUsername(invitedUsername);
-  if (!invitedUserId) {
+  // Platform sweep 2 (2026-12-22, ps-rest-4) — the invitee is the ONE listable account whose
+  // public display name is what the owner typed (the name players see), never users.username:
+  // that login key (a phone, a slug, m:<id>) is shown to nobody, so invites by name always
+  // failed, and typing phone numbers told an owner which of them had accounts. No match and
+  // two matches answer the same 'User not found'. (getUserIdByUsername is kept, unused.)
+  const pool = getPool();
+  let hits: Array<{ id: number; displayName: string }> = [];
+  try { hits = await findUsersByDisplayName(invitedUsername, 2, pool); } catch (err: any) {
+    console.error('[Clubs] Invite lookup error:', err?.message || err);
+    return { success: false, error: 'Failed to send invitation' };
+  }
+  if (hits.length !== 1) {
     return { success: false, error: 'User not found' };
   }
+  const invitedUserId = hits[0].id;
+  const invitedName = hits[0].displayName;
 
   if (await isClubMember(clubId, invitedUserId)) {
     return { success: false, error: 'User is already a member of this club' };
   }
 
-  const pool = getPool();
+  // ps-rest-4 — a pending invite to the same ACCOUNT, whatever was typed.
   const existing = (await pool.query(
-    'SELECT id FROM club_invitations WHERE clubId = $1 AND invitedUsername = $2 AND status = $3',
-    [clubId, invitedUsername, 'pending']
+    'SELECT id FROM club_invitations WHERE clubId = $1 AND invited_user_id = $2 AND status = $3',
+    [clubId, invitedUserId, 'pending']
   )).rows[0] as any;
   if (existing) {
     return { success: false, error: 'An invitation is already pending for this user' };
@@ -2222,7 +2265,7 @@ export async function inviteToClub(
       // 2026-07-05 audit P3 fix: store the resolved invited_user_id (already looked
       // up above) as the stable join key so the invite survives a display-name change.
       'INSERT INTO club_invitations (clubId, clubName, inviterId, inviterName, invitedUsername, status, invited_user_id) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id',
-      [clubId, club.name, inviterId, inviterName, invitedUsername, 'pending', invitedUserId]
+      [clubId, club.name, inviterId, inviterName, invitedName, 'pending', invitedUserId]   // ps-rest-4: the resolved name
     );
 
     return {
@@ -2233,7 +2276,7 @@ export async function inviteToClub(
         clubName: club.name,
         inviterId,
         inviterName,
-        invitedUsername,
+        invitedUsername: invitedName,
         status: 'pending',
         createdAt: new Date().toISOString(),
       },
@@ -2627,7 +2670,7 @@ export async function generateReferralCode(
 export async function joinByReferral(
   referralCode: string,
   userId: number
-): Promise<{ success: boolean; error?: string; club?: ClubInfo; bonusChips?: number; referrerUserId?: number; refereeUserId?: number; rewardAmount?: number }> {
+): Promise<{ success: boolean; error?: string; status?: 'active' | 'pending'; club?: ClubInfo; bonusChips?: number; referrerUserId?: number; refereeUserId?: number; rewardAmount?: number }> {
   const pool = getPool();
   const referrer = (await pool.query(
     'SELECT cm.clubId, cm.userId as referrerId FROM club_members cm WHERE cm.referral_code = $1',
@@ -2650,12 +2693,17 @@ export async function joinByReferral(
     return { success: false, error: 'This club is full' };
   }
 
+  // Platform sweep 2 (2026-12-22, ps-rest-6) — a club that requires approval gets a PENDING
+  // request from a referral too (any member's code let anyone in as an active member), and
+  // the referral reward waits for the approval (approveMember grants it, once per referee).
+  const status: 'active' | 'pending' = club.settings.requireApproval ? 'pending' : 'active';
+
   try {
     await pool.query(
       // 2026-07-05 audit P3 fix: record who referred this member so getReferralStats
       // can count real referrals instead of hardcoding 0.
       'INSERT INTO club_members (clubId, userId, role, status, referred_by) VALUES ($1, $2, $3, $4, $5)',
-      [referrer.clubid, userId, 'member', 'active', referrer.referrerid]
+      [referrer.clubid, userId, 'member', status, referrer.referrerid]
     );
 
     // Real referral reward: 500 REAL wallet chips to BOTH the referrer and the
@@ -2666,20 +2714,23 @@ export async function joinByReferral(
     // in-memory balance + client update stay in sync. rewardGranted signals a
     // first-time grant; a re-join (referee already in the ledger) grants nothing.
     let rewardGranted = false;
-    try {
-      const ins = await pool.query(
-        `INSERT INTO referral_reward_grants (refereeId, referrerId, clubId) VALUES ($1, $2, $3)
-         ON CONFLICT (refereeId) DO NOTHING RETURNING refereeId`,
-        [userId, referrer.referrerid, referrer.clubid]
-      );
-      rewardGranted = (ins.rowCount || 0) > 0;
-    } catch { rewardGranted = false; }
+    if (status === 'active') {   // ps-rest-6 — a pending request earns nothing until approved
+      try {
+        const ins = await pool.query(
+          `INSERT INTO referral_reward_grants (refereeId, referrerId, clubId) VALUES ($1, $2, $3)
+           ON CONFLICT (refereeId) DO NOTHING RETURNING refereeId`,
+          [userId, referrer.referrerid, referrer.clubid]
+        );
+        rewardGranted = (ins.rowCount || 0) > 0;
+      } catch { rewardGranted = false; }
+    }
 
     const newCount = ((await pool.query('SELECT COUNT(*)::int as cnt FROM club_members WHERE clubId = $1 AND status = $2', [referrer.clubid, 'active'])).rows[0] as any).cnt;
     const rawRow = (await pool.query('SELECT badge, clubXp, clubLevel FROM clubs WHERE id = $1', [referrer.clubid])).rows[0] as any;
 
     return {
       success: true,
+      status,
       bonusChips: rewardGranted ? 500 : 0,
       // Grant metadata for the caller to credit REAL wallets (0 amount when the
       // ledger already had this referee — idempotent).
@@ -2747,19 +2798,25 @@ export async function addClubXp(
   amount: number
 ): Promise<{ success: boolean; newLevel?: number; newXp?: number; leveledUp?: boolean }> {
   const pool = getPool();
-  const club = (await pool.query('SELECT clubXp, clubLevel FROM clubs WHERE id = $1', [clubId])).rows[0] as any;
+  // Platform sweep 2 (2026-12-22, ps-rest-7) — the XP is added IN SQL (the read-then-write lost
+  // XP when two hands finished at once), and the level only rises, through a guarded UPDATE:
+  // exactly one caller sees the level-up (rowCount), never a level written back down.
+  const club = (await pool.query('UPDATE clubs SET clubXp = COALESCE(clubXp, 0) + $1 WHERE id = $2 RETURNING clubXp, clubLevel', [amount, clubId])).rows[0] as any;
   if (!club) return { success: false };
 
-  const currentXp = (club.clubxp || 0) + amount;
-  let currentLevel = club.clublevel || 1;
-  let leveledUp = false;
+  const currentXp = Number(club.clubxp) || 0;
+  let currentLevel = Number(club.clublevel) || 1;
+  const storedLevel = currentLevel;
 
   while (currentLevel < 20 && currentXp >= CLUB_LEVEL_THRESHOLDS[currentLevel]) {
     currentLevel++;
-    leveledUp = true;
   }
 
-  await pool.query('UPDATE clubs SET clubXp = $1, clubLevel = $2 WHERE id = $3', [currentXp, currentLevel, clubId]);
+  let leveledUp = false;
+  if (currentLevel > storedLevel) {
+    const up = await pool.query('UPDATE clubs SET clubLevel = $1 WHERE id = $2 AND COALESCE(clubLevel, 1) < $1 RETURNING clubLevel', [currentLevel, clubId]);
+    leveledUp = (up.rowCount || 0) > 0;
+  }
 
   return { success: true, newLevel: currentLevel, newXp: currentXp, leveledUp };
 }

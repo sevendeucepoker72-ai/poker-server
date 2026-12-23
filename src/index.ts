@@ -17085,6 +17085,24 @@ function cleanupQuickTable(tableId: string): void {
  */
 const coachLastRequest = new Map<number, number>();
 
+/**
+ * A club referral reward to one account: R2 (C5) — DB credit (additive), then the
+ * account's DB-fresh progress to every socket of it (it only reached a SEATED socket).
+ * Moved here unchanged from the joinByReferral handler; platform sweep 2 (ps-rest-6) —
+ * approveMember pays a referral reward deferred while the club required approval.
+ */
+function creditClubReferralReward(uid: number | undefined, amount: number): void {
+  if (!uid || !(amount > 0)) return;
+  addChipsToUser(uid, amount)
+    .then((ok) => {
+      if (!ok) { console.warn(`[referral reward ${uid}] credit failed`); return; }
+      auditEconomyCredit(uid, 'CLUB_REFERRAL_REWARD', amount, 0, {});
+      return pushProgressToUser(uid, { fresh: true });
+    })
+    .catch((e) => console.warn(`[referral reward ${uid}]`, e?.message));
+  auditLog(String(uid), 'CLUB_REFERRAL_CHIP_GRANT', { amount });
+}
+
 io.on('connection', (socket: Socket) => {
   // 2026-10-11 (R1 contract #6) — FIRST, before any socket.on below: every
   // listener registered on this socket runs guarded (socketGuard.ts) — a sync
@@ -20776,6 +20794,12 @@ Give feedback in this JSON format:
     if (!auth) { socket.emit('error', { message: 'Not authenticated' }); return; }
     const result = await approveMember(auth.userId, data.clubId, data.userId);
     if (result.success) {
+      // Platform sweep 2 (ps-rest-6) — a request that came by a referral: its reward, now (once per referee).
+      const referralReward = result.rewardAmount || 0;
+      if (referralReward > 0) {
+        creditClubReferralReward(result.referrerUserId, referralReward);
+        creditClubReferralReward(result.refereeUserId, referralReward);
+      }
       socket.emit('memberApproved', { clubId: data.clubId, userId: data.userId });
     } else {
       socket.emit('error', { message: result.error });
@@ -20974,12 +20998,21 @@ Give feedback in this JSON format:
     const msgText = typeof data.message === 'string' ? data.message.trim().slice(0, 500) : '';
     if (!msgText) { socket.emit('error', { message: 'Empty message' }); return; }
 
-    const msgType = data.type || 'chat';
+    // Platform sweep 2 (2026-12-22, ps-index-2-2) — a client sends 'chat' or 'announcement':
+    // 'system' lines are the server's (any other type is stored as chat), and an announcement
+    // (auto-pinned, in the activity feed) only comes from an owner / manager — anyone else's
+    // is an ordinary chat line (the panel offers the box to managers only).
+    let msgType: 'chat' | 'announcement' = data.type === 'announcement' ? 'announcement' : 'chat';
+    if (msgType === 'announcement') {
+      const senderRole = await getMemberRole(Number(data.clubId), auth.userId);
+      if (senderRole !== 'owner' && senderRole !== 'manager') msgType = 'chat';
+    }
     const result = await sendClubMessage(data.clubId, auth.userId, seatNameForSocket(socket), msgText, msgType);   // R1 contract #3
     if (result.success && result.message) {
       io.to(`club:${data.clubId}`).emit('clubMessage', result.message);
       if (msgType === 'announcement') {
-        await addActivity(data.clubId, 'announcement', { username: seatNameForSocket(socket), message: data.message });
+        // ps-index-2-2 — the trimmed, 500-character text (the raw payload was stored uncapped).
+        await addActivity(data.clubId, 'announcement', { username: seatNameForSocket(socket), message: msgText });
       }
     } else {
       socket.emit('error', { message: result.error });
@@ -21008,6 +21041,9 @@ Give feedback in this JSON format:
   });
 
   socket.on('getClubAnnouncements', async (data: { clubId: number }) => {
+    // Platform sweep 2 (ps-index-2-1 / ps-rest-2) — members only (any socket, signed in or not,
+    // read any club's announcements and pinned messages).
+    if (!(await requireClubMember(data?.clubId))) return;
     const result = await getAnnouncements(data.clubId);
     socket.emit('clubAnnouncements', result);
   });
@@ -21271,6 +21307,9 @@ Give feedback in this JSON format:
   });
 
   socket.on('getScheduledClubTables', async (data: { clubId: number }) => {
+    // Platform sweep 2 (ps-index-2-1 / ps-rest-3) — members only (a club's schedule and its
+    // table settings were readable by any socket).
+    if (!(await requireClubMember(data?.clubId))) return;
     const result = await getScheduledTables(data.clubId);
     socket.emit('scheduledClubTables', result);
   });
@@ -21294,6 +21333,9 @@ Give feedback in this JSON format:
         else socket.emit('error', { message: 'Invalid table settings for this scheduled table', code: 'invalid_table_config' });
         return;
       }
+      // Platform sweep 2 (2026-12-22, ps-rest-5) — the next occurrence, as the auto-fire sweep
+      // queues it (a manual Activate ended the series). It skips a row that is not recurring.
+      await rescheduleRecurring(data.id).catch((e: any) => console.warn('[ClubSweep] reschedule after manual activate failed:', e?.message));
       socket.emit('scheduledClubTableActivated', { success: true, tableId, clubId });
     } else {
       socket.emit('error', { message: result.error });
@@ -21505,23 +21547,12 @@ Give feedback in this JSON format:
       // new member, but ONLY on a first-time grant (rewardAmount is 0 when the
       // idempotency ledger already had this referee). Previously these 500s went
       // to club_stats.chipsWon (a leaderboard stat), never to the wallet.
+      // Platform sweep 2 (ps-rest-6) — 0 for a PENDING request (the club requires approval:
+      // approveMember pays it then).
       const amount = result.rewardAmount || 0;
       if (amount > 0) {
-        const creditReferral = (uid?: number) => {
-          if (!uid) return;
-          // R2 (C5) — DB credit (additive), then the account's DB-fresh
-          // progress to every socket of it (it only reached a SEATED socket).
-          addChipsToUser(uid, amount)
-            .then((ok) => {
-              if (!ok) { console.warn(`[referral reward ${uid}] credit failed`); return; }
-              auditEconomyCredit(uid, 'CLUB_REFERRAL_REWARD', amount, 0, {});
-              return pushProgressToUser(uid, { fresh: true });
-            })
-            .catch((e) => console.warn(`[referral reward ${uid}]`, e?.message));
-          auditLog(String(uid), 'CLUB_REFERRAL_CHIP_GRANT', { amount });
-        };
-        creditReferral(result.referrerUserId);
-        creditReferral(result.refereeUserId);
+        creditClubReferralReward(result.referrerUserId, amount);
+        creditClubReferralReward(result.refereeUserId, amount);
       }
       socket.emit('referralJoined', result);
       socket.emit('myClubs', await getMyClubs(auth.userId));
