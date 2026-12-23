@@ -26373,8 +26373,11 @@ Give feedback in this JSON format:
 
   // ========== Emote System ==========
 
-  socket.on('emote', async (data: { emoteId: string }) => {
-    const session = playerSessions.get(socket.id);
+  // Platform sweep 2 (x-p3d-game-gap-1) — the seat at the table the client NAMES (the
+  // table on screen in multi-table mode; no tableId = the main seat, as before), and the
+  // frame says which table it is for. Silent when not seated there; rate limits stay per socket.
+  socket.on('emote', async (data: { emoteId: string; tableId?: string }) => {
+    const session = seatSessionFor(data?.tableId);
     if (!session) return;
     const emoteId = String(data?.emoteId ?? '').slice(0, 40);
     if (!emoteId) return;
@@ -26399,13 +26402,14 @@ Give feedback in this JSON format:
       seatIndex: session.seatIndex,
       emoteId,
       playerName: seatNameForSocket(socket, session.playerName),
+      tableId: session.tableId,
     });
   });
 
   // ========== Table Reactions ==========
 
-  socket.on('tableReaction', async (data: { reactionId: string }) => {
-    const session = playerSessions.get(socket.id);
+  socket.on('tableReaction', async (data: { reactionId: string; tableId?: string }) => {
+    const session = seatSessionFor(data?.tableId);   // x-p3d-game-gap-1, as 'emote'
     if (!session) return;
 
     // Rate limit: 1 reaction per 2 seconds
@@ -26418,6 +26422,7 @@ Give feedback in this JSON format:
       seatIndex: session.seatIndex,
       reactionId: data.reactionId,
       playerName: seatNameForSocket(socket, session.playerName),
+      tableId: session.tableId,
     });
   });
 
