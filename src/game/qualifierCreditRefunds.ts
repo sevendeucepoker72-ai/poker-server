@@ -25,6 +25,18 @@
  * frees a credit that pays for a new entry. A refund still unanswered after
  * `maxAgeMs` (7 days) is given up and reported for a hand check.
  *
+ * Review fix-up — the same guard across processes: an entry may carry
+ * `redeemedAt`, the master's stamp for the consume the refund undoes. It is
+ * saved with the entry and sent on every retry, so a master that checks it
+ * answers refunded:false ('not_redeemed') when the credit was consumed AGAIN
+ * since (an event that already left the registry, another process during a
+ * deploy overlap, the first retry after a boot): the late retry never frees it.
+ * An entry is keyed by the credit id AND that stamp (`refund_key`): two refunds
+ * of one credit for two consumes (the first answer lost, the player re-entered
+ * with it, that entry released while the master is still slow) are two entries,
+ * each retried with its own stamp, so the newer one is never dropped as a
+ * duplicate of the older one (whose retry the master answers refunded:false).
+ *
  * Only the credit id and its context are stored (no names, no phones).
  * Never throws.
  */
@@ -37,6 +49,8 @@ export interface QualifierCreditRefundEntry {
   /** The audit actor (the registrant's player id / login). */
   actor: string;
   reason: string;
+  /** The master's redeemed_at stamp for the consume this refund undoes (opaque), when known. */
+  redeemedAt?: string | null;
 }
 
 export type QualifierCreditRefundResolution = 'refunded' | 'not_redeemed' | 'held_again' | 'gave_up';
@@ -47,10 +61,12 @@ export interface RefundQueueDb {
 
 /** ASCII-only DDL, run lazily before the first write / read. */
 export const QUALIFIER_CREDIT_REFUND_PENDING_DDL = `CREATE TABLE IF NOT EXISTS qualifier_credit_refund_pending (
-  credit_id TEXT PRIMARY KEY,
+  refund_key TEXT PRIMARY KEY,
+  credit_id TEXT NOT NULL,
   qualifier_id TEXT,
   actor TEXT,
   reason TEXT,
+  redeemed_at TEXT,
   attempts INTEGER NOT NULL DEFAULT 0,
   first_failed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   next_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -81,6 +97,8 @@ export const qualifierCreditRefundStats = {
 };
 
 interface Pending {
+  /** The credit id, plus `|<redeemedAt>` when the entry has a stamp. */
+  key: string;
   entry: QualifierCreditRefundEntry;
   attempts: number;
   firstFailedAt: number;
@@ -89,8 +107,8 @@ interface Pending {
 
 export interface QualifierCreditRefundQueueDeps {
   db: () => RefundQueueDb | null;
-  /** One refund call to the master. */
-  attempt: (creditId: string) => Promise<QualifierCreditRefundOutcome>;
+  /** One refund call to the master (`redeemedAt`: the entry's stamp, null when unknown). */
+  attempt: (creditId: string, redeemedAt: string | null) => Promise<QualifierCreditRefundOutcome>;
   /** true = this process holds the credit for a live registration again. */
   heldLocally?: (creditId: string) => boolean;
   /** Told once per resolved entry (audit, cache reset). */
@@ -116,6 +134,8 @@ export interface QualifierCreditRefundQueue {
 
 const DEFAULT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const defaultBackoff = (attempts: number): number => Math.min(30 * 60_000, 30_000 * 2 ** Math.min(attempts, 10));
+/** One entry per credit AND consume stamp (the credit id alone when the stamp is unknown). */
+const refundKeyOf = (creditId: string, redeemedAt: string | null): string => (redeemedAt ? `${creditId}|${redeemedAt}` : creditId);
 
 export function createQualifierCreditRefundQueue(deps: QualifierCreditRefundQueueDeps): QualifierCreditRefundQueue {
   const now = deps.now ?? (() => Date.now());
@@ -153,7 +173,7 @@ export function createQualifierCreditRefundQueue(deps: QualifierCreditRefundQueu
   }
 
   function resolve(p: Pending, how: QualifierCreditRefundResolution): void {
-    pending.delete(p.entry.creditId);
+    pending.delete(p.key);
     sync();
     if (how === 'refunded') qualifierCreditRefundStats.recovered++;
     else if (how === 'not_redeemed') qualifierCreditRefundStats.alreadyReturned++;
@@ -166,23 +186,26 @@ export function createQualifierCreditRefundQueue(deps: QualifierCreditRefundQueu
   async function enqueue(entry: QualifierCreditRefundEntry): Promise<void> {
     const creditId = String(entry?.creditId || '');
     if (!creditId) return;
-    if (pending.has(creditId)) return;
+    const redeemedAt = entry.redeemedAt ? String(entry.redeemedAt) : null;
+    const key = refundKeyOf(creditId, redeemedAt);
+    if (pending.has(key)) return;
     const t = now();
     const p: Pending = {
-      entry: { creditId, qualifierId: entry.qualifierId ?? null, actor: String(entry.actor || ''), reason: String(entry.reason || '') },
+      key,
+      entry: { creditId, qualifierId: entry.qualifierId ?? null, actor: String(entry.actor || ''), reason: String(entry.reason || ''), redeemedAt },
       attempts: 0,
       firstFailedAt: t,
       nextAt: t + backoff(0),
     };
-    pending.set(creditId, p);
+    pending.set(key, p);
     sync();
     qualifierCreditRefundStats.queued++;
     log(`[qualifier-credit-refund] ${JSON.stringify({ event: 'credit_refund_queued', creditId, qualifierId: p.entry.qualifierId, reason: p.entry.reason })}`);
     const saved = await dbWrite(
       'credit_refund_persist_failed', creditId,
-      `INSERT INTO qualifier_credit_refund_pending (credit_id, qualifier_id, actor, reason, next_at)
-       VALUES ($1, $2, $3, $4, $5) ON CONFLICT (credit_id) DO NOTHING`,
-      [creditId, p.entry.qualifierId, p.entry.actor, p.entry.reason, new Date(p.nextAt)],
+      `INSERT INTO qualifier_credit_refund_pending (refund_key, qualifier_id, actor, reason, next_at, credit_id, redeemed_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (refund_key) DO NOTHING`,
+      [key, p.entry.qualifierId, p.entry.actor, p.entry.reason, new Date(p.nextAt), creditId, redeemedAt],
     );
     if (saved) qualifierCreditRefundStats.persisted++;
   }
@@ -193,29 +216,29 @@ export function createQualifierCreditRefundQueue(deps: QualifierCreditRefundQueu
     try { heldAgain = !!deps.heldLocally?.(creditId); } catch { heldAgain = false; }
     if (heldAgain) {
       resolve(p, 'held_again');
-      await dbWrite('credit_refund_delete_failed', creditId, 'DELETE FROM qualifier_credit_refund_pending WHERE credit_id = $1', [creditId]);
+      await dbWrite('credit_refund_delete_failed', creditId, 'DELETE FROM qualifier_credit_refund_pending WHERE refund_key = $1', [p.key]);
       return true;
     }
     qualifierCreditRefundStats.retried++;
     p.attempts++;
     let outcome: QualifierCreditRefundOutcome = 'failed';
-    try { outcome = await deps.attempt(creditId); } catch { outcome = 'failed'; }
+    try { outcome = await deps.attempt(creditId, p.entry.redeemedAt ?? null); } catch { outcome = 'failed'; }
     if (outcome === 'refunded' || outcome === 'not_redeemed') {
       resolve(p, outcome);
-      await dbWrite('credit_refund_delete_failed', creditId, 'DELETE FROM qualifier_credit_refund_pending WHERE credit_id = $1', [creditId]);
+      await dbWrite('credit_refund_delete_failed', creditId, 'DELETE FROM qualifier_credit_refund_pending WHERE refund_key = $1', [p.key]);
       return true;
     }
     const t = now();
     if (t - p.firstFailedAt >= maxAgeMs) {
       resolve(p, 'gave_up');
-      await dbWrite('credit_refund_delete_failed', creditId, 'DELETE FROM qualifier_credit_refund_pending WHERE credit_id = $1', [creditId]);
+      await dbWrite('credit_refund_delete_failed', creditId, 'DELETE FROM qualifier_credit_refund_pending WHERE refund_key = $1', [p.key]);
       return true;
     }
     p.nextAt = t + backoff(p.attempts);
     await dbWrite(
       'credit_refund_update_failed', creditId,
-      'UPDATE qualifier_credit_refund_pending SET attempts = $2, next_at = $3 WHERE credit_id = $1',
-      [creditId, p.attempts, new Date(p.nextAt)],
+      'UPDATE qualifier_credit_refund_pending SET attempts = $2, next_at = $3 WHERE refund_key = $1',
+      [p.key, p.attempts, new Date(p.nextAt)],
     );
     return false;
   }
@@ -224,7 +247,7 @@ export function createQualifierCreditRefundQueue(deps: QualifierCreditRefundQueu
     let resolved = 0;
     const t = now();
     for (const p of [...pending.values()]) {
-      if (!pending.has(p.entry.creditId)) continue;
+      if (!pending.has(p.key)) continue;
       if (!force && p.nextAt > t) continue;
       try { if (await retryOne(p)) resolved++; } catch { /* never throws */ }
     }
@@ -244,14 +267,17 @@ export function createQualifierCreditRefundQueue(deps: QualifierCreditRefundQueu
     let added = 0;
     try {
       await ready(pool);
-      const r = await pool.query('SELECT credit_id, qualifier_id, actor, reason, attempts, first_failed_at FROM qualifier_credit_refund_pending');
+      const r = await pool.query('SELECT credit_id, refund_key, qualifier_id, actor, reason, redeemed_at, attempts, first_failed_at FROM qualifier_credit_refund_pending');
       const t = now();
       for (const row of r.rows || []) {
         const creditId = String(row.credit_id || '');
-        if (!creditId || pending.has(creditId)) continue;
+        const redeemedAt = row.redeemed_at ? String(row.redeemed_at) : null;
+        const key = String(row.refund_key || '') || refundKeyOf(creditId, redeemedAt);
+        if (!creditId || pending.has(key)) continue;
         const first = new Date(row.first_failed_at).getTime();
-        pending.set(creditId, {
-          entry: { creditId, qualifierId: row.qualifier_id ?? null, actor: String(row.actor || ''), reason: String(row.reason || '') },
+        pending.set(key, {
+          key,
+          entry: { creditId, qualifierId: row.qualifier_id ?? null, actor: String(row.actor || ''), reason: String(row.reason || ''), redeemedAt },
           attempts: Math.max(0, Number(row.attempts) || 0),
           firstFailedAt: Number.isFinite(first) ? first : t,
           nextAt: t,
@@ -272,6 +298,6 @@ export function createQualifierCreditRefundQueue(deps: QualifierCreditRefundQueu
     retryPending,
     loadPersisted,
     pendingCount: () => pending.size,
-    pendingCreditIds: () => [...pending.keys()],
+    pendingCreditIds: () => [...pending.values()].map((p) => p.entry.creditId),
   };
 }

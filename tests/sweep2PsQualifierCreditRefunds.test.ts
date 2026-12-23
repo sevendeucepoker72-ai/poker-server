@@ -30,7 +30,10 @@ function fakeTable() {
       if (q.startsWith('CREATE TABLE IF NOT EXISTS qualifier_credit_refund_pending')) return { rows: [], rowCount: 0 };
       if (q.startsWith('INSERT INTO qualifier_credit_refund_pending')) {
         if (rows.has(params[0])) return { rows: [], rowCount: 0 };
-        rows.set(params[0], { credit_id: params[0], qualifier_id: params[1], actor: params[2], reason: params[3], attempts: 0, first_failed_at: new Date(), next_at: params[4] });
+        rows.set(params[0], {
+          refund_key: params[0], credit_id: params[5] ?? params[0], qualifier_id: params[1], actor: params[2], reason: params[3],
+          redeemed_at: params[6] ?? null, attempts: 0, first_failed_at: new Date(), next_at: params[4],
+        });
         return { rows: [], rowCount: 1 };
       }
       if (q.startsWith('UPDATE qualifier_credit_refund_pending SET attempts')) {
@@ -140,6 +143,52 @@ describe('ps-index-1-1 (1) — the refund queue keeps an unanswered refund until
     expect(w.table.rows.size).toBe(0);
   });
 
+  it('review fix-up — a refund with the consume\'s stamp is saved with it; every retry and a NEW process send it back', async () => {
+    const table = fakeTable();
+    const sent: Array<[string, string | null]> = [];
+    const clock = { now: 1_000_000 };
+    const q = createQualifierCreditRefundQueue({
+      db: () => table.pool, attempt: async (id, stamp) => { sent.push([id, stamp]); return 'failed'; }, now: () => clock.now, log: () => {},
+    });
+    await q.enqueue({ creditId: 'cr-7', qualifierId: 'weekly-3', actor: 'jamie.t', reason: 'cancelled', redeemedAt: 'stamp-A' });
+    expect(table.rows.get('cr-7|stamp-A')).toMatchObject({ credit_id: 'cr-7', redeemed_at: 'stamp-A', qualifier_id: 'weekly-3' });
+    expect(await q.retryPending({ force: true })).toBe(0);
+    expect(sent).toEqual([['cr-7', 'stamp-A']]);
+    const next = createQualifierCreditRefundQueue({
+      db: () => table.pool, attempt: async (id, stamp) => { sent.push([id, stamp]); return 'not_redeemed'; }, now: () => clock.now, log: () => {},
+    });
+    expect(await next.loadPersisted()).toBe(1);
+    expect(next.pendingCreditIds()).toEqual(['cr-7']);
+    expect(await next.retryPending()).toBe(1);
+    expect(sent).toEqual([['cr-7', 'stamp-A'], ['cr-7', 'stamp-A']]);
+    expect(table.rows.size).toBe(0);
+    // No stamp (an older master, an earlier process's credit): null, the row keyed by the credit id alone.
+    await q.enqueue({ creditId: 'cr-8', qualifierId: null, actor: 'jamie.t', reason: 'no_seat' });
+    expect(table.rows.get('cr-8')).toMatchObject({ credit_id: 'cr-8', redeemed_at: null });
+  });
+
+  it('review fix-up — two refunds of ONE credit for two consumes (first answer lost, re-entered, released again) are two entries, each sent with its own stamp: the newer is never dropped as a duplicate', async () => {
+    const table = fakeTable();
+    const sent: Array<[string, string | null]> = [];
+    const resolved: Array<[string, string | null | undefined, string]> = [];
+    // The master holds the credit as used by the SECOND consume: the first's stamp no longer matches.
+    const q = createQualifierCreditRefundQueue({
+      db: () => table.pool,
+      attempt: async (id, stamp) => { sent.push([id, stamp]); return stamp === 'stamp-2' ? 'refunded' : 'not_redeemed'; },
+      onResolved: (e, how) => resolved.push([e.creditId, e.redeemedAt, how]),
+      now: () => 1_000_000, log: () => {},
+    });
+    await q.enqueue({ creditId: 'cr-9', qualifierId: 'weekly-3', actor: 'jamie.t', reason: 'no_seat', redeemedAt: 'stamp-2' });
+    await q.enqueue({ creditId: 'cr-9', qualifierId: 'weekly-3', actor: 'jamie.t', reason: 'absent_at_start', redeemedAt: 'stamp-1' });
+    await q.enqueue({ creditId: 'cr-9', qualifierId: 'weekly-3', actor: 'jamie.t', reason: 'absent_at_start', redeemedAt: 'stamp-1' });
+    expect(q.pendingCount()).toBe(2);
+    expect([...table.rows.keys()].sort()).toEqual(['cr-9|stamp-1', 'cr-9|stamp-2']);
+    expect(await q.retryPending({ force: true })).toBe(2);
+    expect(sent.sort()).toEqual([['cr-9', 'stamp-1'], ['cr-9', 'stamp-2']]);
+    expect(resolved.sort()).toEqual([['cr-9', 'stamp-1', 'not_redeemed'], ['cr-9', 'stamp-2', 'refunded']]);
+    expect(table.rows.size).toBe(0);
+  });
+
   it('the DDL names the table and is plain ASCII', () => {
     expect(QUALIFIER_CREDIT_REFUND_PENDING_DDL).toContain('CREATE TABLE IF NOT EXISTS qualifier_credit_refund_pending');
     expect(/^[\x00-\x7F]*$/.test(QUALIFIER_CREDIT_REFUND_PENDING_DDL)).toBe(true);
@@ -149,31 +198,35 @@ describe('ps-index-1-1 (1) — the refund queue keeps an unanswered refund until
 
 describe('ps-index-1-1 (2) — index.ts: a refund with no answer goes to the queue; an answered one never does', () => {
   const CODE = [
+    fnSrc('function qualifierCreditStamp('),
+    fnSrc('async function consumeQualifierCreditOnMaster('),
     fnSrc('async function attemptQualifierCreditRefund('),
     fnSrc('async function refundQualifierCreditOnMaster('),
     fnSrc('function releaseQualifierRegistration('),
   ].join('\n');
 
-  function world(answer: (creditId: string) => Promise<any>) {
+  function world(answer: (creditId: string) => Promise<any>, consume: () => any = () => ({})) {
     const queued: any[] = [];
     const audits: Array<{ actor: string; action: string; d: any }> = [];
     const fetches: string[] = [];
+    const refundBodies: any[] = [];
     const scope: Record<string, unknown> = {
       process: { env: { MASTER_API_URL: 'https://master.test/poker-api', INTERNAL_NOTIFY_TOKEN: 't' } },
       AbortController, setTimeout, clearTimeout,
       fetch: async (url: string, init: any) => {
         fetches.push(url);
-        if (url.endsWith('/qualifier-credits/refund/internal')) return answer(JSON.parse(init.body).creditId);
+        if (url.endsWith('/qualifier-credits/refund/internal')) { refundBodies.push(JSON.parse(init.body)); return answer(JSON.parse(init.body).creditId); }
+        if (url.endsWith('/qualifier-credits/consume/internal')) { const data = consume(); return { ok: true, json: async () => data }; }
         return { ok: true, json: async () => ({}) };
       },
-      qualifierCreditOwners: new Map(), noteQualifierCreditChange() {},
+      qualifierCreditOwners: new Map(), noteQualifierCreditChange() {}, refusalMessageFromBody: () => '',
       qualifierCreditRefunds: { enqueue: async (e: any) => { queued.push(e); } },
       auditLog: (actor: string, action: string, d: any) => audits.push({ actor, action, d }),
       lastQualifierFetch: 5,
       console: { log() {}, warn() {}, error() {} },
     };
-    const { exports: m, stubbed } = load(CODE, scope, '{ refundQualifierCreditOnMaster, releaseQualifierRegistration, attemptQualifierCreditRefund }');
-    return { m, stubbed, queued, audits, fetches, scope };
+    const { exports: m, stubbed } = load(CODE, scope, '{ refundQualifierCreditOnMaster, releaseQualifierRegistration, attemptQualifierCreditRefund, consumeQualifierCreditOnMaster }');
+    return { m, stubbed, queued, audits, fetches, refundBodies, scope };
   }
   const qt = () => ({ masterQualifierId: null }) as any;
   const reg = () => ({ playerId: 'jamie.t', masterPlayerId: 'm-1', consumedCreditId: 'cr-10', reentryCreditIds: ['cr-11'] }) as any;
@@ -205,6 +258,42 @@ describe('ps-index-1-1 (2) — index.ts: a refund with no answer goes to the que
     expect(await notUsed.m.attemptQualifierCreditRefund('cr-14')).toBe('not_redeemed');
     expect(await notUsed.m.refundQualifierCreditOnMaster('cr-14', { actor: 'jamie.t', qualifierId: 'weekly-1', reason: 'cancelled' })).toBe(false);
     expect([...ok.queued, ...notUsed.queued]).toEqual([]);
+  });
+
+  it('review fix-up — the consume\'s redeemedAt stamp rides on the refund (first attempt AND the queued retry); a re-consume of the same credit gets its own stamp, the earlier queued refund keeps the old one', async () => {
+    const stamps = ['2026-12-22 18:03:01.123456+00', '2026-12-22 18:03:09.654321+00'];
+    const w = world(async () => ({ ok: false, status: 503, json: async () => ({}) }), () => ({ consumed: true, creditId: 'cr-20', redeemedAt: stamps.shift() }));
+    expect(await w.m.consumeQualifierCreditOnMaster('m-1', 'weekly', 'weekly-1', 'entry')).toMatchObject({ consumed: true, creditId: 'cr-20' });
+    expect((w.scope.qualifierCreditOwners as Map<string, any>).get('cr-20')).toEqual({ masterId: 'm-1', tier: 'weekly', redeemedAt: '2026-12-22 18:03:01.123456+00' });
+    expect(await w.m.refundQualifierCreditOnMaster('cr-20', { actor: 'jamie.t', qualifierId: 'weekly-1', reason: 'no_seat' })).toBe(false);
+    // The first refund HAD landed (answer lost); he enters again and the master hands him the same credit.
+    expect(await w.m.consumeQualifierCreditOnMaster('m-1', 'weekly', 'weekly-1', 'entry')).toMatchObject({ consumed: true, creditId: 'cr-20' });
+    expect((w.scope.qualifierCreditOwners as Map<string, any>).get('cr-20').redeemedAt).toBe('2026-12-22 18:03:09.654321+00');
+    expect(await w.m.refundQualifierCreditOnMaster('cr-20', { actor: 'jamie.t', qualifierId: 'weekly-1', reason: 'cancelled' })).toBe(false);
+    expect(w.refundBodies).toEqual([
+      { creditId: 'cr-20', redeemedAt: '2026-12-22 18:03:01.123456+00' },
+      { creditId: 'cr-20', redeemedAt: '2026-12-22 18:03:09.654321+00' },
+    ]);
+    expect(w.queued).toEqual([
+      { creditId: 'cr-20', qualifierId: 'weekly-1', actor: 'jamie.t', reason: 'no_seat', redeemedAt: '2026-12-22 18:03:01.123456+00' },
+      { creditId: 'cr-20', qualifierId: 'weekly-1', actor: 'jamie.t', reason: 'cancelled', redeemedAt: '2026-12-22 18:03:09.654321+00' },
+    ]);
+    // The queue's retry sends the stamp it was given (attemptQualifierCreditRefund's 2nd argument).
+    await w.m.attemptQualifierCreditRefund('cr-20', 'stamp-x');
+    expect(w.refundBodies[2]).toEqual({ creditId: 'cr-20', redeemedAt: 'stamp-x' });
+    expect(SRC).toContain('const qualifierCreditRefunds = createQualifierCreditRefundQueue({\n  db: () => { try { return getPool(); } catch { return null; } },\n  attempt: (creditId, redeemedAt) => attemptQualifierCreditRefund(creditId, redeemedAt),');
+    expect([...w.stubbed]).toEqual([]);
+  });
+
+  it('review fix-up — a master that sends no stamp (or a junk one): the refund body is { creditId } alone and the queued entry has none, as before', async () => {
+    for (const redeemedAt of [undefined, '', 42, 'x'.repeat(65)]) {
+      const w = world(async () => ({ ok: false, status: 500, json: async () => ({}) }), () => ({ consumed: true, creditId: 'cr-21', redeemedAt }));
+      await w.m.consumeQualifierCreditOnMaster('m-1', 'weekly', 'weekly-1', 'entry');
+      expect((w.scope.qualifierCreditOwners as Map<string, any>).get('cr-21')).toEqual({ masterId: 'm-1', tier: 'weekly' });
+      await w.m.refundQualifierCreditOnMaster('cr-21', { actor: 'jamie.t', qualifierId: 'weekly-1', reason: 'no_seat' });
+      expect(w.refundBodies).toEqual([{ creditId: 'cr-21' }]);
+      expect(w.queued).toEqual([{ creditId: 'cr-21', qualifierId: 'weekly-1', actor: 'jamie.t', reason: 'no_seat' }]);
+    }
   });
 
   it('without a retry context (no caller passed one) nothing is queued — the boolean answer is unchanged', async () => {

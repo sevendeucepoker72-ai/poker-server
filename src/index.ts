@@ -4402,8 +4402,21 @@ const onlineLeagueStats = { eventsOpened: 0, listRequests: 0, entries: 0, reEntr
  * gives that account's cached count its credit back (noteQualifierCreditChange).
  * A credit consumed by an earlier process is not here: its refund only marks
  * the list stale.
+ *
+ * Platform sweep 2 review fix-up (ps-index-1-1) — `redeemedAt`: the master's
+ * redeemed_at stamp for THIS consume, when its answer carries one (opaque, sent
+ * back verbatim). Every refund of the credit sends it, the first attempt and
+ * every queued retry, so a master that checks it frees the credit only while
+ * it is still used by THIS consume: a late retry can never free a credit that
+ * was refunded (answer lost) and then consumed again for a new entry. A master
+ * that does not send it / an earlier process's credit: the refund is sent
+ * without one, as before.
  */
-const qualifierCreditOwners = new Map<string, { masterId: string; tier: string }>();
+const qualifierCreditOwners = new Map<string, { masterId: string; tier: string; redeemedAt?: string }>();
+/** A consume answer's redeemedAt stamp, kept only when it is a short non-empty string. */
+function qualifierCreditStamp(v: unknown): string | null {
+  return typeof v === 'string' && v.length > 0 && v.length <= 64 ? v : null;
+}
 
 async function consumeQualifierCreditOnMaster(
   masterId: string,
@@ -4433,7 +4446,10 @@ async function consumeQualifierCreditOnMaster(
     const consumed = !!data.consumed;
     if (consumed) {
       // 2026-10-22 review fix-up — one credit fewer in the cached list NOW (the lobby reads it synchronously).
-      if (data.creditId) qualifierCreditOwners.set(String(data.creditId), { masterId, tier });
+      if (data.creditId) {
+        const redeemedAt = qualifierCreditStamp(data.redeemedAt);
+        qualifierCreditOwners.set(String(data.creditId), { masterId, tier, ...(redeemedAt ? { redeemedAt } : {}) });
+      }
       noteQualifierCreditChange(masterId, tier, -1);
     }
     return { consumed, creditId: data.creditId };
@@ -4449,8 +4465,11 @@ async function consumeQualifierCreditOnMaster(
  * the answer is kept apart: 'refunded' (usable again), 'not_redeemed' (a 200
  * with refunded:false: the master holds the credit as NOT used — a definite
  * answer), 'failed' (no answer, a timeout, a non-2xx: worth retrying).
+ * Review fix-up — `redeemedAt` (the consume's stamp, see qualifierCreditOwners)
+ * is sent when known: a master that checks it answers refunded:false when the
+ * credit was consumed again since (not_redeemed — nothing to free).
  */
-async function attemptQualifierCreditRefund(creditId: string): Promise<QualifierCreditRefundOutcome> {
+async function attemptQualifierCreditRefund(creditId: string, redeemedAt?: string | null): Promise<QualifierCreditRefundOutcome> {
   const base = process.env.MASTER_API_URL || 'https://poker-prod-api-azeg4kcklq-uc.a.run.app/poker-api';
   const tok = process.env.INTERNAL_NOTIFY_TOKEN || '';
   const ac = new AbortController();
@@ -4459,7 +4478,7 @@ async function attemptQualifierCreditRefund(creditId: string): Promise<Qualifier
     const res = await fetch(`${base}/qualifier-credits/refund/internal`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Internal-Token': tok },
-      body: JSON.stringify({ creditId }),
+      body: JSON.stringify({ creditId, ...(redeemedAt ? { redeemedAt } : {}) }),
       signal: ac.signal,
     });
     if (!res.ok) return 'failed';
@@ -4489,9 +4508,12 @@ async function attemptQualifierCreditRefund(creditId: string): Promise<Qualifier
 async function refundQualifierCreditOnMaster(
   creditId: string, retry?: { actor: string; qualifierId: string | null; reason: string },
 ): Promise<boolean> {
-  const outcome = await attemptQualifierCreditRefund(creditId);
+  // Review fix-up — the stamp of the consume this refund undoes, read BEFORE the
+  // call (a re-consume during it stamps the credit anew); the queue keeps it.
+  const redeemedAt = qualifierCreditOwners.get(String(creditId))?.redeemedAt ?? null;
+  const outcome = await attemptQualifierCreditRefund(creditId, redeemedAt);
   if (outcome === 'failed' && retry && creditId) {
-    await qualifierCreditRefunds.enqueue({ creditId: String(creditId), qualifierId: retry.qualifierId, actor: retry.actor, reason: retry.reason });
+    await qualifierCreditRefunds.enqueue({ creditId: String(creditId), qualifierId: retry.qualifierId, actor: retry.actor, reason: retry.reason, ...(redeemedAt ? { redeemedAt } : {}) });
     auditLog(retry.actor, 'QUALIFIER_CREDIT_REFUND_PENDING_RETRY', { qualifierId: retry.qualifierId, creditId, reason: retry.reason });
   }
   return outcome === 'refunded';
@@ -4516,7 +4538,7 @@ function qualifierCreditHeldLocally(creditId: string): boolean {
 }
 const qualifierCreditRefunds = createQualifierCreditRefundQueue({
   db: () => { try { return getPool(); } catch { return null; } },
-  attempt: (creditId) => attemptQualifierCreditRefund(creditId),
+  attempt: (creditId, redeemedAt) => attemptQualifierCreditRefund(creditId, redeemedAt),
   heldLocally: (creditId) => qualifierCreditHeldLocally(creditId),
   onResolved: (entry, how, attempts) => {
     // Usable again (or never used): the cached credit list re-reads.
