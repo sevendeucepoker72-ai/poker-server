@@ -1,4 +1,4 @@
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import { TOURNAMENT_RESULTS_DDL } from '../game/tournamentResults';
 import { PRIZE_LEDGER_PENDING_DDL, PRIZE_LEDGER_DDL } from '../game/prizeLedger';
 import bcrypt from 'bcryptjs';
@@ -19,6 +19,7 @@ import { achievementDayKey, achievementWeekKey } from '../progression/achievemen
 // 2026-12-11 (player discipline step 9) — getAllUsers' masterUserId + banKind (additive).
 import { masterIdFromStats } from './playGate';
 import { banKindOf, type BanKind } from './localBanMirror';
+import { pgErrorLogText, isTransientPgError } from './pgErrors';
 
 // JWT secret. H1 (2026-07-01 audit): the old guard keyed the fatal check on
 // NODE_ENV==='production' ONLY, but Railway uses nixpacks and does NOT set
@@ -156,8 +157,11 @@ export async function initDB(): Promise<void> {
     query_timeout: 8_000,
   });
 
+  // Platform sweep 2 (railway-live-errors-4) — never the raw error: pg-pool attaches the
+  // idle Client (err.client), whose dump printed the DB host, user, database and the
+  // backend cancel key into Railway's logs. Code, severity and a masked message only.
   pool.on('error', (err) => {
-    console.error('[Auth] PostgreSQL pool error:', err);
+    console.error('[Auth] PostgreSQL pool error:', pgErrorLogText(err, dbUrl));
   });
 
   // Create users table
@@ -1817,28 +1821,58 @@ export async function recordHand(userId: number, handId: string, data: any): Pro
   //   (2) INSERT + DELETE wrapped in BEGIN/COMMIT so the 100-row cap is
   //       enforced atomically. Pre-fix, a DELETE failure silently left
   //       the table growing past 100 rows.
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query(
-      `INSERT INTO user_hand_history (user_id, hand_id, data) VALUES ($1, $2, $3)
-       ON CONFLICT (user_id, hand_id) DO NOTHING`,
-      [userId, handId, JSON.stringify(data)]
-    );
-    await client.query(
-      `DELETE FROM user_hand_history WHERE user_id = $1 AND id NOT IN (
-        SELECT id FROM user_hand_history WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100
-      )`,
-      [userId]
-    );
-    await client.query('COMMIT');
-  } catch (e: any) {
-    try { await client.query('ROLLBACK'); } catch (_) {}
-    console.warn(`[recordHand ${userId}] failed:`, e?.message || e);
-  } finally {
-    client.release();
+  // Platform sweep 2 (railway-live-errors-2) — a connection / acquire / timeout
+  // failure is retried (handWriteRetry.delaysMs back-off): 38 copies were lost to
+  // one-attempt "Query read timeout" bursts 12-15..12-18. Safe: the handId is fixed
+  // before the call and the INSERT is ON CONFLICT DO NOTHING (an attempt that
+  // committed on the server despite the client's timeout makes the retry a no-op).
+  // The acquire is inside the try now: its timeout used to reach only the caller's
+  // `.catch(() => {})` (never logged, never retried). Never throws.
+  for (let attempt = 0; ; attempt++) {
+    let client: PoolClient | null = null;
+    let failure: unknown = null;
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO user_hand_history (user_id, hand_id, data) VALUES ($1, $2, $3)
+         ON CONFLICT (user_id, hand_id) DO NOTHING`,
+        [userId, handId, JSON.stringify(data)]
+      );
+      await client.query(
+        `DELETE FROM user_hand_history WHERE user_id = $1 AND id NOT IN (
+          SELECT id FROM user_hand_history WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100
+        )`,
+        [userId]
+      );
+      await client.query('COMMIT');
+    } catch (e: any) {
+      failure = e ?? new Error('recordHand failed');
+      let broken = false;
+      if (client) {
+        try { await client.query('ROLLBACK'); } catch (_) { broken = true; }
+        // A connection whose ROLLBACK failed is destroyed, never handed back to the pool.
+        client.release(broken ? true : undefined);
+        client = null;
+      }
+    }
+    if (client) client.release();
+    if (!failure) return;
+    const delay = handWriteRetry.delaysMs[attempt];
+    if (delay === undefined || !isTransientPgError(failure)) {
+      console.warn(`[recordHand ${userId}] failed:`, pgErrorLogText(failure));
+      return;
+    }
+    console.warn(`[recordHand ${userId}] attempt ${attempt + 1} failed (retrying):`, pgErrorLogText(failure));
+    await new Promise((r) => setTimeout(r, delay));
   }
 }
+
+/**
+ * Platform sweep 2 (railway-live-errors-2) — the back-off (ms) before each retry of
+ * a per-hand write (recordHand): 3 retries. Tests shorten it.
+ */
+export const handWriteRetry: { delaysMs: number[] } = { delaysMs: [500, 2000, 5000] };
 
 /**
  * R3 (H1 / TABLEUI-6) — a stored hand record as it may leave the server: every

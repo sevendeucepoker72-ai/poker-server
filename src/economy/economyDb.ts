@@ -805,7 +805,37 @@ export async function loadProgressBundle(
 // ───────────────────────────── Chips won (C9 / APPUI-50) ─────────────────────────────
 
 /** Add a hand's NET chips won (may be negative) to the user's Denver-day bucket. Additive — never last-writer-wins. */
-export async function recordChipWins(userId: number, dayKey: string, net: number, hands = 1, db: Queryable = defaultPool()): Promise<void> {
+export async function recordChipWins(userId: number, dayKey: string, net: number, hands = 1, db?: Queryable): Promise<void> {
+  if (!db) {
+    // Platform sweep 2 (railway-live-errors-2) — on the server's pool the connection is
+    // ACQUIRED first, retried (chipWinsConnectRetry.delaysMs back-off) only while the
+    // acquire fails: a failed acquire never reached the server, so the retry cannot add
+    // the hand twice (7 winners' rows were lost to one-attempt failures 12-16..12-21).
+    // The upsert itself runs ONCE: a client-side read timeout can still commit on the
+    // server, so it is never retried (chipsWonWriteFailures counts what still fails).
+    const pool = defaultPool();
+    let client: (Queryable & { release(err?: unknown): void }) | null = null;
+    for (let attempt = 0; !client; attempt++) {
+      try {
+        client = await pool.connect();
+      } catch (e) {
+        const delay = chipWinsConnectRetry.delaysMs[attempt];
+        if (delay === undefined) throw e;
+        await new Promise((r) => setTimeout(r, delay));
+      }
+    }
+    let queryErr: unknown = null;
+    try {
+      await recordChipWins(userId, dayKey, net, hands, client);
+    } catch (e) {
+      queryErr = e ?? new Error('recordChipWins failed');
+      throw e;
+    } finally {
+      // A connection whose upsert failed (a timeout may leave it busy) is destroyed.
+      client.release(queryErr ? true : undefined);
+    }
+    return;
+  }
   const n = Math.trunc(Number(net) || 0);
   await db.query(
     `INSERT INTO user_chip_wins (user_id, day, won, hands) VALUES ($1, $2::date, $3, $4)
@@ -813,6 +843,8 @@ export async function recordChipWins(userId: number, dayKey: string, net: number
     [userId, dayKey, n, Math.max(0, Math.trunc(hands))],
   );
 }
+/** Platform sweep 2 (railway-live-errors-2) — back-off (ms) before each re-acquire of recordChipWins' connection. Tests shorten it. */
+export const chipWinsConnectRetry: { delaysMs: number[] } = { delaysMs: [500, 2000, 5000] };
 
 /**
  * Rows the season ranking / period leaderboards may show and pay: listable
