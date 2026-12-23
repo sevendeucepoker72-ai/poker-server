@@ -23,7 +23,7 @@ jest.mock('../src/auth/authManager', () => ({
   addChipsToUser: jest.fn(async () => true), addStarsToUser: jest.fn(async () => true), mergeUserStats: jest.fn(async () => {}),
 }));
 
-import { SRC, fnSrc, load, flush } from './helpers/indexSource';
+import { SRC, fnSrc, load, flush, SEAT_SESSION_FOR_SRC } from './helpers/indexSource';
 import { ProgressionManager, userProgressKey, seasonXpOf } from '../src/progression/ProgressionManager';
 import * as catalog from '../src/economy/catalog';
 import * as denver from '../src/economy/denverTime';
@@ -164,7 +164,7 @@ function world(over: Record<string, unknown> = {}) {
     loadBattlePassClaims: async () => [], loadDurableProgress: async () => null, loadHandHistory: async () => [], loadCareerProgress: async () => [],
     ...over,
   };
-  const code = `${ECON}\n${SEND_PROGRESS}\nfunction wire(socket) {\n${HANDLERS}\n${PROGRESSION_EVENTS}\n${THEME_SHOP}\n${EMOTE}\n${SOCIAL}\n${PROFILE}\n${FRIENDS}\n${BRACKET_BET}\n}`;
+  const code = `${ECON}\n${SEND_PROGRESS}\nfunction wire(socket) {\n${SEAT_SESSION_FOR_SRC}\n${HANDLERS}\n${PROGRESSION_EVENTS}\n${THEME_SHOP}\n${EMOTE}\n${SOCIAL}\n${PROFILE}\n${FRIENDS}\n${BRACKET_BET}\n}`;
   const { exports: m, stubbed } = load(code, scope, `{ wire, pushProgressToUser, sendProgressToPlayer, auditEconomyCredit, seatAccountsOfTable,
     periodLeaderboard, seasonAwardPublicResults, sweepSeasonAwards, predictionWindowClosed, evictIdleProgress, economyStats, persistLevelXp }`);
   const connect = (sid: string, userId?: number) => {
