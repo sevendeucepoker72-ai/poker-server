@@ -28544,6 +28544,13 @@ function restoreSeatReservation(
     ...(keepSitOut && reserved.sitOutHands ? { sitOutHands: reserved.sitOutHands } : {}),
   };
   playerSessions.set(socket.id, session);
+  // Platform sweep 2 (railway-live-errors-1) — `user_<id>` becomes an alias of the
+  // account's ONE progress record (`user-<id>`), and a hydrate starts if one is
+  // needed. Only hydrateAndPushProgress made that alias, and the reaped-claim,
+  // joinTable and invite rejoins never call it: hand-complete's recordHandPlayed /
+  // addXP then missed the record (no XP, hands, missions or achievements) and the
+  // disconnect logged "SKIPPED saveProgress". Idempotent for the sign-in paths.
+  progressionManager.getOrCreateProgress(session.playerId, reserved.playerName, userId);
   socket.join(`table:${reserved.tableId}`);
   if (keepSitOut) {
     if (!sitOutTracker.has(reserved.tableId)) sitOutTracker.set(reserved.tableId, new Set());

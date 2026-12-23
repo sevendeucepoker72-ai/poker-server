@@ -298,7 +298,9 @@ function world(opts: WorldOpts = {}) {
     settleFailedWalletCredit: async () => {},
     auditLog: (actor: string, action: string, d: any) => { audits.push({ actor, action, d }); },
     saveProgress: async () => true,
-    progressionManager: { getClientProgress: () => ({ hydrated: true, xp: 10, level: 3, achievements: [] }) },
+    // Platform sweep 2 (railway-live-errors-1): every restore aliases `user_<id>` to the account's
+    // progress record (tests/sweep2PsRestoredSeatProgress.test.ts tests it with the real manager).
+    progressionManager: { getClientProgress: () => ({ hydrated: true, xp: 10, level: 3, achievements: [] }), getOrCreateProgress() {} },
     // Play gate: the seat-restore lookup (awaitable), the cache the hand loop peeks.
     assertPlayable: async (socket: any) => {
       const a = authSessions.get(socket.id);
