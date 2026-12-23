@@ -22,6 +22,7 @@ import { registrantNamesOf, qualifierResultsPointer, serializeFinishedStandings,
 import { clubTournamentBlindLevels } from './game/clubTournaments';
 import { createPrizeLedger, prizeLedgerStats, LedgerCredit } from './game/prizeLedger';
 import { createQualifierCreditRefundQueue, qualifierCreditRefundStats, type QualifierCreditRefundOutcome } from './game/qualifierCreditRefunds';
+import { positionCategoryOf } from './game/positionCategory';
 import { createTournamentResultsStore, tournamentResultsStats, ResultsEntrant } from './game/tournamentResults';
 import { EscrowBacker, EscrowOffer, normalizeBackers, planEscrowRefund, planCashedSettlement, validateStakeOffer } from './game/stakingEscrow';
 import {
@@ -13472,6 +13473,11 @@ async function handleHandComplete(tableId: string, results: any[]): Promise<void
   // was an ELO loss).
   const dealtInSeats = new Set<number>();
   for (const s of table.seats) if (s.state === 'occupied' && s.holeCards.length > 0) dealtInSeats.add(s.seatIndex);
+  // Platform sweep 2 (ps-index-2-5) — this hand's button and blind seats, read with its dealt-in
+  // seats (the 'Win Rate by Position' bucket of each seat below).
+  const handButtonSeat = table.dealerButtonSeat;
+  const handSmallBlindSeat = table.smallBlindSeat;
+  const handBigBlindSeat = table.previousBigBlindSeat;
   // 2026-11 (bots review E5) — the seats that put a chip in VOLUNTARILY this hand (the
   // 'playerAction' listener's record), taken before any await. null (a world without the
   // hand-rewards block) = every dealt-in seat participated, as before.
@@ -13600,15 +13606,10 @@ async function handleHandComplete(tableId: string, results: any[]): Promise<void
 
     // (Chips won: recorded per dealt-in seat above — R3, S3-2.)
 
-    // Determine position category
-    const totalOccupied = table.seats.filter((s) => s.state === 'occupied').length;
-    const seatPos = session.seatIndex;
-    const dealerSeat = table.dealerButtonSeat;
-    let relativePos = (seatPos - dealerSeat + totalOccupied) % totalOccupied;
-    let posCategory = 'middle';
-    if (relativePos <= 1) posCategory = 'blind';
-    else if (relativePos <= Math.floor(totalOccupied / 3)) posCategory = 'early';
-    else if (relativePos >= totalOccupied - 2) posCategory = 'late';
+    // Determine position category. Platform sweep 2 (ps-index-2-5) — from the ring of the seats
+    // dealt into this hand (it mixed a seat index with a count of occupied seats: the button was
+    // filed as a blind, the big blind as early, and a gap in the seats gave negative positions).
+    const posCategory = positionCategoryOf(session.seatIndex, dealtInSeats, handButtonSeat, handSmallBlindSeat, handBigBlindSeat);
 
     // 2026-11 (bots review E6) — a WALK (won with no voluntary chip and no showdown: the big
     // blind / the Stud bring-in everyone folded to) is not a won hand for rewards. A steal
