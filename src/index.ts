@@ -262,6 +262,7 @@ import {
 import {
   initBracketTables, getBracket, createBracket, eliminatePlayer as eliminateBracketPlayer,
   addSideBet as addBracketSideBet, settleBracketSideBets, refundBracketSideBets, sideBetRefusal,
+  listUnsettledCompleteBrackets, type BracketState,
 } from './social/bracketManager';
 // 2026-10-11 (.online R2, S3) — the economy: every claim / purchase settles its
 // ledger row and its balance change in ONE transaction (economy/economyDb), the
@@ -17091,6 +17092,69 @@ const coachLastRequest = new Map<number, number>();
  * Moved here unchanged from the joinByReferral handler; platform sweep 2 (ps-rest-6) —
  * approveMember pays a referral reward deferred while the club required approval.
  */
+/**
+ * Platform sweep 2 (2026-12-22, ps-rest-9) — settle a COMPLETE bracket's escrowed side bets
+ * and tell each winner / refundee (moved here unchanged from the socialBracketEliminate
+ * handler: audit, large-grant alert, the new balance + toast to every tab), then the
+ * re-fetched state (settled / payouts). settleBracketSideBets is ONE transaction and
+ * idempotent (its sidebets_settled claim), so a retry can never double-pay; it throws when it
+ * rolled back (nothing moved), and the caller retries later. Used by the final elimination,
+ * by getSocialBracket for a complete-but-unsettled bracket, and by the retry sweep.
+ */
+async function settleAndAnnounceBracket(bracketId: string): Promise<BracketState | null> {
+  const movements = await settleBracketSideBets(bracketId);
+  for (const m of movements) {
+    auditLog('SYSTEM', m.reason === 'sidebet_win' ? 'BRACKET_SIDEBET_PAYOUT' : 'BRACKET_SIDEBET_REFUND', { bracketId, userId: m.userId, amount: m.amount, target: m.target });
+    if (m.reason === 'sidebet_win') auditEconomyCredit(m.userId, 'BRACKET_SIDEBET_WIN', m.amount, 0, { bracketId });   // R2 (ECON-18) — large-grant alert
+    // Push the new balance + a toast to every live tab of the winner/refundee.
+    const newChips = await getUserChips(m.userId);
+    for (const [sid, a] of authSessions) {
+      if (a?.userId === m.userId) {
+        io.to(sid).emit('socialSideBetSettled', {
+          bracketId,
+          amount: m.amount,
+          won: m.reason === 'sidebet_win',
+          chips: newChips,
+        });
+      }
+    }
+  }
+  // Re-fetch so the broadcast carries settled/payout state.
+  return getBracket(bracketId);
+}
+
+/** ps-rest-9 — the bracket's live room (the same name the connection handler's bracketRoom builds). */
+function socialBracketRoom(id: string): string { return `bracket:${String(id).toUpperCase()}`; }
+
+let unsettledBracketSweepBusy = false;
+/**
+ * Platform sweep 2 (2026-12-22, ps-rest-9) — retry every complete bracket whose side-bet
+ * settlement rolled back (it was only a console.warn: the escrowed chips stayed deducted and
+ * the winners were never paid). Boot + every 5 minutes; one pass at a time; a bracket that
+ * fails again stays for the next pass. Returns how many it settled.
+ */
+async function sweepUnsettledBrackets(): Promise<number> {
+  if (unsettledBracketSweepBusy) return 0;
+  unsettledBracketSweepBusy = true;
+  let settled = 0;
+  try {
+    const ids = await listUnsettledCompleteBrackets(50);
+    for (const id of ids) {
+      try {
+        const state = await settleAndAnnounceBracket(id);
+        settled++;
+        if (state) io.to(socialBracketRoom(id)).emit('socialBracketState', state);
+        console.log(`[Bracket] {"event":"bracket_sidebets_settled_by_sweep","bracketId":"${id}"}`);
+      } catch (e: any) { console.warn(`[Bracket] sweep settle failed for ${id} (next pass retries):`, e?.message); }
+    }
+  } catch (e: any) {
+    console.warn('[Bracket] unsettled-bracket sweep failed:', e?.message);
+  } finally {
+    unsettledBracketSweepBusy = false;
+  }
+  return settled;
+}
+
 function creditClubReferralReward(uid: number | undefined, amount: number): void {
   if (!uid || !(amount > 0)) return;
   addChipsToUser(uid, amount)
@@ -25108,8 +25172,20 @@ Give feedback in this JSON format:
     const id = String(data?.bracketId || '').toUpperCase();
     if (!id) { socket.emit('socialBracketError', { message: 'No bracket id' }); return; }
     try {
-      const state = await getBracket(id);
+      let state = await getBracket(id);
       if (!state) { socket.emit('socialBracketError', { message: 'Bracket not found' }); return; }
+      // Platform sweep 2 (ps-rest-9) — a complete bracket whose side bets never settled (the
+      // settlement at the final elimination rolled back): settle it now (idempotent), and the
+      // room sees the settled state too. A failure leaves it for the sweep; the view still loads.
+      if (state.status === 'complete' && !state.sidebetsSettled) {
+        try {
+          const settledState = await settleAndAnnounceBracket(state.bracketId);
+          if (settledState) {
+            state = settledState;
+            socket.to(bracketRoom(id)).emit('socialBracketState', settledState);
+          }
+        } catch (e: any) { console.warn('[Bracket] settle on view failed (the sweep retries):', e?.message); }
+      }
       const auth = authSessions.get(socket.id);
       socket.join(bracketRoom(id));
       socket.emit('socialBracketRole', { bracketId: id, isOrganizer: !!auth?.userId && auth.userId === state.createdBy });
@@ -25134,29 +25210,13 @@ Give feedback in this JSON format:
       // settle the escrowed chip side bets (parimutuel). Idempotent inside
       // settleBracketSideBets via sidebets_settled, so a double-fire can't
       // double-pay. Credit + audit + notify each winner/refund.
+      // Platform sweep 2 (ps-rest-9) — the settle + announce is settleAndAnnounceBracket (shared
+      // with getSocialBracket and the retry sweep); a rollback here is retried by the sweep.
       if (res.state.status === 'complete') {
         try {
-          const movements = await settleBracketSideBets(res.state.bracketId);
-          for (const m of movements) {
-            auditLog('SYSTEM', m.reason === 'sidebet_win' ? 'BRACKET_SIDEBET_PAYOUT' : 'BRACKET_SIDEBET_REFUND', { bracketId: res.state.bracketId, userId: m.userId, amount: m.amount, target: m.target });
-            if (m.reason === 'sidebet_win') auditEconomyCredit(m.userId, 'BRACKET_SIDEBET_WIN', m.amount, 0, { bracketId: res.state.bracketId });   // R2 (ECON-18) — large-grant alert
-            // Push the new balance + a toast to every live tab of the winner/refundee.
-            const newChips = await getUserChips(m.userId);
-            for (const [sid, a] of authSessions) {
-              if (a?.userId === m.userId) {
-                io.to(sid).emit('socialSideBetSettled', {
-                  bracketId: res.state.bracketId,
-                  amount: m.amount,
-                  won: m.reason === 'sidebet_win',
-                  chips: newChips,
-                });
-              }
-            }
-          }
-          // Re-fetch so the broadcast carries settled/payout state.
-          const settledState = await getBracket(res.state.bracketId);
+          const settledState = await settleAndAnnounceBracket(res.state.bracketId);
           if (settledState) res.state = settledState;
-        } catch (e: any) { console.warn('[Bracket] settle failed:', e?.message); }
+        } catch (e: any) { console.warn('[Bracket] settle failed (the sweep retries):', e?.message); }
       }
       io.to(bracketRoom(res.state.bracketId)).emit('socialBracketState', res.state);
     } catch { socket.emit('socialBracketError', { message: 'Could not eliminate' }); }
@@ -35459,6 +35519,10 @@ initDB().then(async () => {
   try { await initFriendTables(); } catch (e) { console.error('[friends] initFriendTables failed', e); }
   try { await initPredictionTables(); } catch (e) { console.error('[prediction] initPredictionTables failed', e); }
   try { await initBracketTables(); } catch (e) { console.error('[bracket] initBracketTables failed', e); }
+  // Platform sweep 2 (ps-rest-9) — settle any complete bracket whose side-bet settlement rolled
+  // back (boot, then every 5 minutes). Never awaited; never throws.
+  void sweepUnsettledBrackets();
+  setInterval(() => { void sweepUnsettledBrackets(); }, 5 * 60_000).unref?.();
   // R3 (AUTH-P3-3) — the durable play-ticket replay ledger + its hourly TTL prune.
   try { await initUsedPlayTicketsTable(getPool()); } catch (e: any) { console.error('[ticket-replay] initUsedPlayTicketsTable failed (in-memory guard only until a boot succeeds):', e?.message || e); }
   void playTicketGuard.prune();

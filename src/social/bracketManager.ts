@@ -319,6 +319,20 @@ export async function settleBracketSideBets(bracketId: string): Promise<BracketC
   }
 }
 
+/**
+ * Platform sweep 2 (2026-12-22, ps-rest-9) — the COMPLETE brackets whose escrowed side bets
+ * were never settled (the settlement at the final elimination rolled back: a DB error / pool
+ * timeout). The retry sweep settles them; settleBracketSideBets is idempotent (its claim).
+ */
+export async function listUnsettledCompleteBrackets(limit = 50): Promise<string[]> {
+  const pool = getPool();
+  const r = await pool.query(
+    `SELECT bracket_id FROM social_brackets WHERE status='complete' AND sidebets_settled=FALSE ORDER BY bracket_id LIMIT $1`,
+    [Math.max(1, Math.min(500, Math.floor(limit) || 50))]
+  );
+  return r.rows.map((x: any) => String(x.bracket_id));
+}
+
 // 2026-07-07 gap-fill [24] — refund path for an ABANDONED bracket (never
 // completed). Returns every escrowed bettor their stake and marks the bracket
 // settled so it can't also pay out later. Admin/organizer-invoked. Transactional
