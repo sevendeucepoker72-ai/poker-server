@@ -14899,12 +14899,18 @@ async function cashOutSeatsBeforeGuestClaim(guestUserId: number): Promise<void> 
 }
 
 // ========== Server-wide stats tracking ==========
+// Platform sweep 2 (2026-12-22, ps-index-2-6) — "today" is the America/Denver day (it was the
+// server's UTC date: the count reset at 5 PM / 6 PM local), and a day with no hand yet reads 0
+// (the admin dashboard showed yesterday's total until the first hand after midnight).
 let handsPlayedToday = 0;
-let handsPlayedTodayDate = new Date().toDateString();
+let handsPlayedTodayDate = denverDateKey(Date.now());
 function incrementHandsPlayed(): void {
-  const today = new Date().toDateString();
+  const today = denverDateKey(Date.now());
   if (today !== handsPlayedTodayDate) { handsPlayedToday = 0; handsPlayedTodayDate = today; }
   handsPlayedToday++;
+}
+function handsPlayedTodayCount(): number {
+  return handsPlayedTodayDate === denverDateKey(Date.now()) ? handsPlayedToday : 0;
 }
 
 // ========== Quick-Play & Career Tracking ==========
@@ -19539,7 +19545,7 @@ Give feedback in this JSON format:
         variant: t.variantName,
         isTournament: isTournamentTable(t.tableId),
       })),
-      handsPlayedToday,
+      handsPlayedToday: handsPlayedTodayCount(),
       uptime: `${hours}h ${mins}m`,
       memoryUsage: `${memMB} MB`,
       // R2 (APPUI-34) — the server's maintenance flag, so the toggle shows the
