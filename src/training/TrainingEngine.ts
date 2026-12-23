@@ -442,48 +442,19 @@ export function countOuts(
     if (c.rank === Rank.Ace) ranks.add(1);
   }
 
-  const sortedRanks = [...ranks].sort((a, b) => a - b);
-
-  // Check for open-ended straight draw (4 consecutive cards with room on both ends)
-  let openEnded = false;
-  let gutshot = false;
-
+  // Platform sweep 2 (2026-12-22, ps-rest-gap-3) — a straight draw is the set of RANKS that
+  // would complete a five-card run (the ace high and low), the way the bots count it
+  // (src/ai/AIPlayer.ts). Two or more completing ranks = open-ended (or a double gutter: 8
+  // outs), one = a one-way draw (4). The old window test called J-Q-K-A and A-2-3-4 open-ended
+  // (nothing comes above the ace or below the wheel) and a double gutter a gutshot.
+  const completingRanks = new Set<number>();
   for (let start = 1; start <= 10; start++) {
-    const needed = [start, start + 1, start + 2, start + 3, start + 4];
-    let have = 0;
-    let missing: number[] = [];
-
-    for (const r of needed) {
-      if (ranks.has(r)) {
-        have++;
-      } else {
-        missing.push(r);
-      }
-    }
-
-    if (have === 4 && missing.length === 1) {
-      // Check if it's open-ended or gutshot
-      const missingRank = missing[0];
-      if (missingRank === needed[0] || missingRank === needed[4]) {
-        // Could be open-ended if we have the middle 4
-        // Actually need to check: do we have 4 consecutive?
-        // Open-ended: missing card is at the end of a 4-card run
-        if (!openEnded) {
-          // Check if the other end is also open (not blocked by Ace-high or low)
-          if (missingRank > 1 && missingRank < Rank.Ace) {
-            openEnded = true;
-          } else {
-            gutshot = true;
-          }
-        }
-      } else {
-        // Gutshot: missing card is in the middle
-        if (!openEnded) {
-          gutshot = true;
-        }
-      }
-    }
+    const missing: number[] = [];
+    for (let r = start; r <= start + 4; r++) if (!ranks.has(r)) missing.push(r);
+    if (missing.length === 1) completingRanks.add(missing[0] === 1 ? Rank.Ace : missing[0]);
   }
+  const openEnded = completingRanks.size >= 2;
+  const gutshot = completingRanks.size === 1;
 
   if (openEnded && !drawTypes.includes('flush draw')) {
     totalOuts += 8;
@@ -528,11 +499,36 @@ export function countOuts(
 }
 
 /**
+ * Platform sweep 2 (ps-rest-gap-2) — the best Omaha HIGH hand: exactly 2 of the hole cards
+ * with exactly 3 of the board, and the 2 hole cards it uses.
+ */
+function bestOmahaHighHand(hole: Card[], board: Card[]): { result: ReturnType<typeof evaluateHand>; hole: Card[] } {
+  let best: ReturnType<typeof evaluateHand> | null = null;
+  let bestHole: Card[] = hole.slice(0, 2);
+  for (let i = 0; i < hole.length; i++) {
+    for (let j = i + 1; j < hole.length; j++) {
+      for (let a = 0; a < board.length; a++) {
+        for (let b = a + 1; b < board.length; b++) {
+          for (let c = b + 1; c < board.length; c++) {
+            const r = evaluateHand([hole[i], hole[j], board[a], board[b], board[c]]);
+            if (best === null || compareTo(r, best) > 0) { best = r; bestHole = [hole[i], hole[j]]; }
+          }
+        }
+      }
+    }
+  }
+  return { result: best ?? evaluateHand([...hole, ...board]), hole: bestHole };
+}
+
+/**
  * Create a human-readable description of current hand strength.
  */
 export function describeHandStrength(
   holeCards: Card[],
-  communityCards: Card[]
+  communityCards: Card[],
+  // Platform sweep 2 (2026-12-22, ps-rest-gap-2) — the Omaha family: a hand is EXACTLY 2 hole
+  // cards + 3 board cards (it pooled every hole card: 'Flush' with one heart on the board).
+  omaha: boolean = false
 ): string {
   if (holeCards.length < 2) return 'No cards';
 
@@ -563,9 +559,24 @@ export function describeHandStrength(
     return `${RANK_SINGULAR[highRank]}-${RANK_SINGULAR[lowRank]}${suitedStr}`;
   }
 
-  // Post-flop: evaluate the hand
-  const allCards = [...holeCards, ...communityCards];
-  const result = evaluateHand(allCards);
+  // Post-flop: evaluate the hand. Platform sweep 2 (ps-rest-gap-2) — the hand the player can
+  // MAKE: at Omaha the best exactly-2-hole + 3-board five; with 3 hole cards on a board (the
+  // Crazy Pineapple flop, before the discard) the two the engine keeps (keptHoldemHoleCards,
+  // the cards its equity uses). The draw text below comes from the same outs as the coach's
+  // `outs` (getFullTrainingData).
+  const omahaHand = omaha && holeCards.length > 2 && communityCards.length >= 3;
+  const describedHole = !omaha && holeCards.length === 3 && communityCards.length >= 3
+    ? keptHoldemHoleCards(holeCards, communityCards)
+    : holeCards;
+  let usedHole = describedHole;
+  let result: ReturnType<typeof evaluateHand>;
+  if (omahaHand) {
+    const best = bestOmahaHighHand(holeCards, communityCards);
+    result = best.result;
+    usedHole = best.hole;
+  } else {
+    result = evaluateHand([...describedHole, ...communityCards]);
+  }
 
   // Build the base description
   let description = '';
@@ -605,7 +616,7 @@ export function describeHandStrength(
         description = `Overpair, ${RANK_NAMES[pairRank]}`;
       } else if (pairRank === maxCommunityRank) {
         // Top pair - find kicker from hole cards
-        const kicker = holeCards
+        const kicker = usedHole
           .filter((c) => c.rank !== pairRank)
           .map((c) => c.rank)
           .sort((a, b) => b - a)[0];
@@ -626,7 +637,7 @@ export function describeHandStrength(
   }
 
   // Append draw info
-  const { outs, drawType } = countOuts(holeCards, communityCards);
+  const { outs, drawType } = countOuts(omaha ? holeCards : describedHole, communityCards, omaha);
   if (drawType !== 'none' && outs > 0) {
     description += ` with ${drawType} (${outs} outs)`;
   }
@@ -719,8 +730,13 @@ export function getFullTrainingData(
   // counting — without the flag the coach graded Omaha hands as Hold'em.
   const equity = calculateEquity(holeCards, communityCards, numOpponents, isOmaha, 0, false, 0, isHiLo);
   const potOdds = calculatePotOdds(callAmount, potSize);
-  const { outs, drawType } = countOuts(holeCards, communityCards, isOmaha);
-  const handStrength = describeHandStrength(holeCards, communityCards);
+  // Platform sweep 2 (ps-rest-gap-2) — the Crazy Pineapple flop counts the outs of the two
+  // cards the engine keeps (as its equity and the Hand Strength line do).
+  const outsHole = !isOmaha && holeCards.length === 3 && communityCards.length >= 3
+    ? keptHoldemHoleCards(holeCards, communityCards)
+    : holeCards;
+  const { outs, drawType } = countOuts(outsHole, communityCards, isOmaha);
+  const handStrength = describeHandStrength(holeCards, communityCards, isOmaha);
   const { action, raiseAmount, reasoning } = getSuggestedAction(
     equity,
     potOdds,
