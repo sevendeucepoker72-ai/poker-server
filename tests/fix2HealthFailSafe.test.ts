@@ -18,10 +18,15 @@
  * Fails on d1ec56a: there is no healthSection there (the slice throws), and the same
  * handler with a throwing liveBotChips answers 503 (see CONTROL (4)).
  */
-import { slice, load } from './helpers/indexSource';
+import { slice, fnSrc, load } from './helpers/indexSource';
 import { TournamentManager } from '../src/game/TournamentManager';
 
-const HELPER = slice('const healthSectionStats = { errors: 0 };', '\n}\n');
+// Platform sweep 2 (ps-index-1-3): + the unhealthy-answer logger (a fixed code is sent, the error is logged).
+const HELPER = [
+  slice('const healthSectionStats = { errors: 0 };', '\n}\n'),
+  slice('const healthFailureLoggedAt = new Map', ';\n'),
+  fnSrc('function logHealthFailure('),
+].join('\n');
 const ROUTE = slice("app.get('/api/health', async (_req, res) => {", '\n});\n');
 
 interface Opts { liveBotChips?: () => number; botFlowFormats?: any; joinSeatStats?: any; dbFails?: boolean }
@@ -143,7 +148,13 @@ describe('/api/health — the bots-review sections are built fail-safe; the depl
     const h = health({ dbFails: true });
     const { status, body } = await h.call();
     expect(status).toBe(503);
-    expect(body).toEqual({ status: 'unhealthy', error: 'connect ECONNREFUSED' });
+    // Platform sweep 2 (ps-index-1-3) — a fixed code; the driver's text is only logged (once a minute).
+    expect(body).toEqual({ status: 'unhealthy', error: 'db_or_redis_unavailable' });
+    expect(JSON.stringify(body)).not.toContain('ECONNREFUSED');
+    expect(h.errors.filter((l) => l.startsWith('[health] '))).toHaveLength(1);
+    expect(JSON.parse(h.errors[0].slice('[health] '.length))).toEqual({ event: 'health_unhealthy', code: 'db_or_redis_unavailable', error: 'connect ECONNREFUSED' });
+    await h.call();
+    expect(h.errors.filter((l) => l.startsWith('[health] '))).toHaveLength(1);
   });
 
   it('(5) the d1ec56a handler shape with the same throwing liveBotChips answers 503: what the deploy gate would have seen', async () => {
@@ -157,6 +168,6 @@ describe('/api/health — the bots-review sections are built fail-safe; the depl
     let body: any = null;
     await handler({}, { json: (b: unknown) => { body = b; }, status: (c: number) => ({ json: (b: unknown) => { status = c; body = b; } }) });
     expect(status).toBe(503);
-    expect(body).toEqual({ status: 'unhealthy', error: 'boom' });
+    expect(body).toEqual({ status: 'unhealthy', error: 'health_check_failed' });   // platform sweep 2 (ps-index-1-3): a fixed code
   });
 });

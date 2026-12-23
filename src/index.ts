@@ -3447,11 +3447,25 @@ function healthSection(name: string, build: () => unknown): unknown {
   }
 }
 
+/**
+ * Platform sweep 2 (2026-12-22, ps-index-1-3) — /api/health is public: an unhealthy answer
+ * carries a fixed code, and the real error (a driver's host / port / DB role) is only logged
+ * here, at most once a minute per code.
+ */
+const healthFailureLoggedAt = new Map<string, number>();
+function logHealthFailure(code: string, e: any): void {
+  const now = Date.now();
+  if (now - (healthFailureLoggedAt.get(code) ?? 0) < 60_000) return;
+  healthFailureLoggedAt.set(code, now);
+  console.error(`[health] ${JSON.stringify({ event: 'health_unhealthy', code, error: String(e?.message || e).slice(0, 300) })}`);
+}
+
 app.get('/api/health', async (_req, res) => {
   // A real liveness check: ping the DB + Redis (if configured) under a 1.5s
   // budget. A 200 here means the process can actually serve traffic; the
   // previous always-200 endpoint let Railway happily route requests at an
   // instance whose DB pool had died.
+  let healthPhase: 'ping' | 'body' = 'ping';
   try {
     const tDb = getPool().query('SELECT 1');
     const tRedis = pingRedis();
@@ -3459,6 +3473,7 @@ app.get('/api/health', async (_req, res) => {
       setTimeout(() => rej(new Error('healthcheck timeout')), 1500),
     );
     await Promise.race([Promise.all([tDb, tRedis]), timeout]);
+    healthPhase = 'body';
     // 2026-07-06 P1 — authClient surfaces the last introspection-credential
     // preflight (ok | invalid_client | unreachable | unchecked | http_NNN) so
     // secret drift is externally verifiable with a curl — Railway env isn't
@@ -3918,7 +3933,11 @@ app.get('/api/health', async (_req, res) => {
       healthSectionErrors: healthSectionStats.errors,
     });
   } catch (e: any) {
-    res.status(503).json({ status: 'unhealthy', error: e?.message || String(e) });
+    // Platform sweep 2 (ps-index-1-3) — a fixed code (the 503 is what Railway's healthcheck reads).
+    const code = healthPhase === 'body' ? 'health_check_failed'
+      : /healthcheck timeout/.test(String(e?.message || '')) ? 'healthcheck_timeout' : 'db_or_redis_unavailable';
+    logHealthFailure(code, e);
+    res.status(503).json({ status: 'unhealthy', error: code });
   }
 });
 
