@@ -19,7 +19,7 @@ import { achievementDayKey, achievementWeekKey } from '../progression/achievemen
 // 2026-12-11 (player discipline step 9) — getAllUsers' masterUserId + banKind (additive).
 import { masterIdFromStats } from './playGate';
 import { banKindOf, type BanKind } from './localBanMirror';
-import { pgErrorLogText, isTransientPgError } from './pgErrors';
+import { pgErrorLogText, isTransientPgError, isQueryTimeout } from './pgErrors';
 
 // JWT secret. H1 (2026-07-01 audit): the old guard keyed the fatal check on
 // NODE_ENV==='production' ONLY, but Railway uses nixpacks and does NOT set
@@ -1828,6 +1828,26 @@ export async function recordHand(userId: number, handId: string, data: any): Pro
   // committed on the server despite the client's timeout makes the retry a no-op).
   // The acquire is inside the try now: its timeout used to reach only the caller's
   // `.catch(() => {})` (never logged, never retried). Never throws.
+  // Platform sweep 2 review — hand-complete fires one recordHand per viewer, in
+  // parallel and unawaited, and retries made each one hold a connection longer while
+  // the DB is slow. So: at most handWriteLimit.concurrency of them run at once,
+  // process-wide (the pool has 10 connections; logins and chip credits need the rest),
+  // and a query timeout (an attempt that sat on a connection 8-16 s) is retried at
+  // most handWriteRetry.maxQueryTimeoutRetries times. Acquire / connect failures,
+  // which hold no server connection, keep the full back-off ladder.
+  if (!(await takeHandWriteSlot())) {
+    noteHandWriteDropped();
+    return;
+  }
+  try {
+    await recordHandWithRetries(userId, handId, data);
+  } finally {
+    giveHandWriteSlot();
+  }
+}
+
+async function recordHandWithRetries(userId: number, handId: string, data: any): Promise<void> {
+  let queryTimeoutRetries = 0;
   for (let attempt = 0; ; attempt++) {
     let client: PoolClient | null = null;
     let failure: unknown = null;
@@ -1859,10 +1879,13 @@ export async function recordHand(userId: number, handId: string, data: any): Pro
     if (client) client.release();
     if (!failure) return;
     const delay = handWriteRetry.delaysMs[attempt];
-    if (delay === undefined || !isTransientPgError(failure)) {
+    const queryTimeout = isQueryTimeout(failure);
+    if (delay === undefined || !isTransientPgError(failure)
+        || (queryTimeout && queryTimeoutRetries >= handWriteRetry.maxQueryTimeoutRetries)) {
       console.warn(`[recordHand ${userId}] failed:`, pgErrorLogText(failure));
       return;
     }
+    if (queryTimeout) queryTimeoutRetries++;
     console.warn(`[recordHand ${userId}] attempt ${attempt + 1} failed (retrying):`, pgErrorLogText(failure));
     await new Promise((r) => setTimeout(r, delay));
   }
@@ -1870,9 +1893,55 @@ export async function recordHand(userId: number, handId: string, data: any): Pro
 
 /**
  * Platform sweep 2 (railway-live-errors-2) — the back-off (ms) before each retry of
- * a per-hand write (recordHand): 3 retries. Tests shorten it.
+ * a per-hand write (recordHand): 3 retries. Of those, at most maxQueryTimeoutRetries
+ * may follow a query timeout ("Query read timeout" / statement timeout: that attempt
+ * held a connection for the whole timeout); an acquire / connect failure may use all
+ * three. Tests shorten the delays.
  */
-export const handWriteRetry: { delaysMs: number[] } = { delaysMs: [500, 2000, 5000] };
+export const handWriteRetry: { delaysMs: number[]; maxQueryTimeoutRetries: number } = {
+  delaysMs: [500, 2000, 5000],
+  maxQueryTimeoutRetries: 1,
+};
+
+/**
+ * Platform sweep 2 review (railway-live-errors-2) — recordHand's process-wide gate: at
+ * most `concurrency` hand-history writes hold (or wait for) a pool connection at once,
+ * including their retries and back-off. The rest wait in FIFO order; past `queueMax`
+ * waiting writes a new copy is dropped (counted, logged at most once a minute), so a
+ * long DB outage cannot grow memory without bound. Tests change the numbers.
+ */
+export const handWriteLimit: { concurrency: number; queueMax: number } = { concurrency: 3, queueMax: 500 };
+let handWritesActive = 0;
+const handWriteWaiters: Array<() => void> = [];
+let handWriteDrops = 0;
+let handWriteDropLoggedAt = 0;
+const HAND_WRITE_DROP_LOG_MS = 60_000;
+
+/** Resolves true once the caller holds a write slot; false (at once) when the queue is full. */
+function takeHandWriteSlot(): Promise<boolean> {
+  if (handWritesActive < handWriteLimit.concurrency) {
+    handWritesActive++;
+    return Promise.resolve(true);
+  }
+  if (handWriteWaiters.length >= handWriteLimit.queueMax) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => { handWriteWaiters.push(() => resolve(true)); });
+}
+
+/** Hands the slot straight to the next waiter, or frees it. */
+function giveHandWriteSlot(): void {
+  const next = handWriteWaiters.shift();
+  if (next) next();
+  else handWritesActive = Math.max(0, handWritesActive - 1);
+}
+
+function noteHandWriteDropped(): void {
+  handWriteDrops++;
+  const now = Date.now();
+  if (now - handWriteDropLoggedAt < HAND_WRITE_DROP_LOG_MS) return;
+  console.warn(`[recordHand] write queue full (${handWriteLimit.queueMax} waiting): hand history copies dropped since the last report: ${handWriteDrops}`);
+  handWriteDropLoggedAt = now;
+  handWriteDrops = 0;
+}
 
 /**
  * R3 (H1 / TABLEUI-6) — a stored hand record as it may leave the server: every

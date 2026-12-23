@@ -56,3 +56,20 @@ export function isTransientPgError(err: unknown): boolean {
   if (typeof e.code === 'string' && TRANSIENT_CODES.has(e.code)) return true;
   return typeof e.message === 'string' && TRANSIENT_MESSAGE.test(e.message);
 }
+
+/** Messages of a timeout of a query that was already running on a connection. */
+const QUERY_TIMEOUT_MESSAGE = /Query read timeout|statement timeout/i;
+
+/**
+ * Platform sweep 2 review (railway-live-errors-2) — a timeout of a query that was
+ * already running on a server connection: node-postgres's query_timeout ("Query read
+ * timeout": the server may still be running the query, and the ROLLBACK queues behind
+ * it) or the server's statement_timeout / a cancel (57014). Such an attempt held a pool
+ * connection for the whole timeout (about 8-16 s), so a retry of it is expensive while
+ * the DB is slow. An acquire / connect failure (also transient) held none.
+ */
+export function isQueryTimeout(err: unknown): boolean {
+  const e = (err && typeof err === 'object' ? err : {}) as { code?: unknown; message?: unknown };
+  if (e.code === '57014') return true;
+  return typeof e.message === 'string' && QUERY_TIMEOUT_MESSAGE.test(e.message);
+}

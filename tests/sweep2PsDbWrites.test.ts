@@ -9,6 +9,9 @@
  *        recordChipWins (the season ranking's ledger) retries only while ACQUIRING its
  *        connection fails: that never reached the server, so it cannot count a hand
  *        twice. The upsert itself still runs once (a read timeout may have committed).
+ *        Review: hand-complete fires one recordHand per viewer, unawaited, so at most 3
+ *        run at once (the pool has 10 connections), and a query timeout (that attempt
+ *        held a connection 8-16 s) is retried once; acquire failures keep all three.
  *  railway-live-errors-4  the pool 'error' handler logged the raw error; pg-pool hangs
  *        the idle Client on it, and the dump printed the DB host, user, database and the
  *        backend cancel key. Now: code, severity and a masked message only.
@@ -30,6 +33,9 @@ const mockPg = {
   releases: [] as unknown[],
   hands: new Set<string>(),
   chipWins: new Map<string, number>(),
+  active: 0,                               // connections handed out and not yet released
+  maxActive: 0,
+  insertGate: null as null | Promise<void>, // a hand-history INSERT waits on it (a slow DB)
 };
 const pgErr = (message: string, code?: string): Error => Object.assign(new Error(message), code ? { code } : {});
 
@@ -46,10 +52,13 @@ jest.mock('pg', () => ({
       const cf = mockPg.connectFailures.shift();
       if (cf) throw cf;
       const pendingHands: string[] = [];
+      mockPg.active++;
+      mockPg.maxActive = Math.max(mockPg.maxActive, mockPg.active);
       return {
         query: async (sql: string, params: unknown[] = []) => {
           const q = sql.replace(/\s+/g, ' ').trim();
           mockPg.queries.push({ sql: q, params });
+          if (mockPg.insertGate && /^INSERT INTO user_hand_history/.test(q)) await mockPg.insertGate;
           const at = mockPg.failures.findIndex((f) => f.match.test(q));
           if (at >= 0) { const [f] = mockPg.failures.splice(at, 1); throw f.err; }
           if (/^INSERT INTO user_hand_history/.test(q)) pendingHands.push(`${params[0]}|${params[1]}`);
@@ -61,7 +70,7 @@ jest.mock('pg', () => ({
           }
           return { rows: [], rowCount: 0 };
         },
-        release: (err?: unknown) => { mockPg.releases.push(err); },
+        release: (err?: unknown) => { mockPg.active--; mockPg.releases.push(err); },
       };
     }
     async end(): Promise<void> {}
@@ -74,7 +83,7 @@ const am = require('../src/auth/authManager') as typeof import('../src/auth/auth
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const edb = require('../src/economy/economyDb') as typeof import('../src/economy/economyDb');
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { pgErrorLogText, isTransientPgError } = require('../src/auth/pgErrors') as typeof import('../src/auth/pgErrors');
+const { pgErrorLogText, isTransientPgError, isQueryTimeout } = require('../src/auth/pgErrors') as typeof import('../src/auth/pgErrors');
 
 let savedUrl: string | undefined;
 beforeAll(async () => {
@@ -89,7 +98,10 @@ let warn: jest.SpyInstance;
 beforeEach(() => {
   mockPg.connects = 0; mockPg.connectFailures = []; mockPg.failures = []; mockPg.queries = []; mockPg.releases = [];
   mockPg.hands.clear(); mockPg.chipWins.clear();
+  mockPg.active = 0; mockPg.maxActive = 0; mockPg.insertGate = null;
   am.handWriteRetry.delaysMs = [0, 0, 0];
+  am.handWriteRetry.maxQueryTimeoutRetries = 1;
+  am.handWriteLimit.concurrency = 3; am.handWriteLimit.queueMax = 500;
   edb.chipWinsConnectRetry.delaysMs = [0, 0, 0];
   warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
 });
@@ -133,13 +145,83 @@ describe('railway-live-errors-2 — a Hand History copy survives a DB blip', () 
   });
 
   it('bounded: 1 attempt + 3 retries, then it gives up (logged); a connection whose ROLLBACK failed is destroyed', async () => {
-    for (let i = 0; i < 6; i++) mockPg.failures.push({ match: /^INSERT INTO user_hand_history/, err: pgErr('Query read timeout') });
+    for (let i = 0; i < 6; i++) mockPg.failures.push({ match: /^INSERT INTO user_hand_history/, err: pgErr('Connection terminated unexpectedly') });
     mockPg.failures.push({ match: /^ROLLBACK$/, err: pgErr('Connection terminated unexpectedly') });
     await expect(am.recordHand(41, HAND_ID, { handNumber: 7 })).resolves.toBeUndefined();
     expect(inserts()).toHaveLength(4);
     expect(mockPg.releases).toEqual([true, undefined, undefined, undefined]);
     expect(mockPg.hands.size).toBe(0);
     expect(String(warn.mock.calls[warn.mock.calls.length - 1][0])).toBe('[recordHand 41] failed:');
+  });
+});
+
+describe('railway-live-errors-2 review — hand-history retries never starve the pool', () => {
+  const tick = () => new Promise<void>((r) => setImmediate(r));
+  const gate = () => {
+    let open!: () => void;
+    mockPg.insertGate = new Promise<void>((r) => { open = r; });
+    return () => { mockPg.insertGate = null; open(); };
+  };
+
+  it('a query timeout (that attempt sat on a connection 8-16 s) is retried ONCE, not three times', async () => {
+    for (let i = 0; i < 6; i++) mockPg.failures.push({ match: /^INSERT INTO user_hand_history/, err: pgErr('Query read timeout') });
+    await expect(am.recordHand(41, HAND_ID, { handNumber: 7 })).resolves.toBeUndefined();
+    expect(inserts()).toHaveLength(2);
+    expect(mockPg.hands.size).toBe(0);
+    expect(warn.mock.calls.map((c) => String(c[0]))).toEqual(['[recordHand 41] attempt 1 failed (retrying):', '[recordHand 41] failed:']);
+  });
+
+  it('a statement timeout (57014) on the trim counts the same: two attempts, then it gives up', async () => {
+    for (let i = 0; i < 3; i++) mockPg.failures.push({ match: /^DELETE FROM user_hand_history/, err: pgErr('canceling statement due to statement timeout', '57014') });
+    await am.recordHand(41, HAND_ID, { handNumber: 7 });
+    expect(inserts()).toHaveLength(2);
+    expect(mockPg.hands.size).toBe(0);
+  });
+
+  it('acquire failures (no server connection held) keep the full ladder and do not use up the timeout retry', async () => {
+    mockPg.connectFailures.push(pgErr('timeout exceeded when trying to connect'), pgErr('timeout exceeded when trying to connect'));
+    mockPg.failures.push({ match: /^INSERT INTO user_hand_history/, err: pgErr('Query read timeout') });
+    await am.recordHand(41, HAND_ID, { handNumber: 7 });
+    expect(mockPg.connects).toBe(4);
+    expect(inserts()).toHaveLength(2);
+    expect([...mockPg.hands]).toEqual([`41|${HAND_ID}`]);
+  });
+
+  it('a 9-seat hand end holds at most 3 pool connections at once; every copy still lands', async () => {
+    const open = gate();
+    const writes = Array.from({ length: 9 }, (_, i) => am.recordHand(100 + i, `T1-7-${i}-1766400000000`, { handNumber: 7 }));
+    await tick(); await tick();
+    expect(mockPg.connects).toBe(3);
+    expect(mockPg.active).toBe(3);
+    open();
+    await Promise.all(writes);
+    expect(mockPg.connects).toBe(9);
+    expect(mockPg.maxActive).toBe(3);
+    expect(mockPg.active).toBe(0);
+    expect(mockPg.hands.size).toBe(9);
+  });
+
+  it('the limit holds while copies retry; each failed copy is retried and lands', async () => {
+    for (let i = 0; i < 3; i++) mockPg.failures.push({ match: /^INSERT INTO user_hand_history/, err: pgErr('Query read timeout') });
+    mockPg.connectFailures.push(pgErr('timeout exceeded when trying to connect'));
+    await Promise.all(Array.from({ length: 9 }, (_, i) => am.recordHand(200 + i, `T2-3-${i}-1766400000000`, { handNumber: 3 })));
+    expect(mockPg.maxActive).toBeLessThanOrEqual(3);
+    expect(mockPg.active).toBe(0);
+    expect(mockPg.hands.size).toBe(9);
+  });
+
+  it('past queueMax waiting writes a new copy is dropped (logged once, no user id); the queued ones land', async () => {
+    am.handWriteLimit.concurrency = 1; am.handWriteLimit.queueMax = 2;
+    const open = gate();
+    const writes = Array.from({ length: 5 }, (_, i) => am.recordHand(300 + i, `T3-9-${i}-1766400000000`, { handNumber: 9 }));
+    await tick(); await tick();
+    expect(mockPg.connects).toBe(1);
+    const full = warn.mock.calls.map((c) => String(c[0])).filter((s) => s.includes('write queue full'));
+    expect(full).toEqual(['[recordHand] write queue full (2 waiting): hand history copies dropped since the last report: 1']);
+    open();
+    await Promise.all(writes);
+    expect([...mockPg.hands].sort()).toEqual(['300|T3-9-0-1766400000000', '301|T3-9-1-1766400000000', '302|T3-9-2-1766400000000']);
+    expect(mockPg.maxActive).toBe(1);
   });
 });
 
@@ -216,6 +298,18 @@ describe('railway-live-errors-4 — the pool error log never prints the connecti
     for (const e of [pgErr('duplicate key value violates unique constraint', '23505'), pgErr('invalid input syntax', '22P02'),
       pgErr('relation "x" does not exist', '42P01'), new TypeError('Converting circular structure to JSON'), null, undefined]) {
       expect(isTransientPgError(e)).toBe(false);
+    }
+  });
+
+  it('isQueryTimeout: only a timeout of a query already running on a connection', () => {
+    for (const e of [pgErr('Query read timeout'), pgErr('canceling statement due to statement timeout', '57014'),
+      pgErr('canceling statement due to user request', '57014')]) {
+      expect(isQueryTimeout(e)).toBe(true);
+    }
+    for (const e of [pgErr('timeout exceeded when trying to connect'), pgErr('Connection terminated due to connection timeout'),
+      pgErr('timeout expired'), pgErr('Connection terminated unexpectedly'), pgErr('read ECONNRESET', 'ECONNRESET'),
+      pgErr('deadlock detected', '40P01'), null, undefined]) {
+      expect(isQueryTimeout(e)).toBe(false);
     }
   });
 });
