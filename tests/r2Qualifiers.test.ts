@@ -1490,6 +1490,7 @@ describe('review fix-up (7dad8e0) — the cached credit list follows every consu
     slice('const qualifiedPlayers = new Map<string, QualifiedPlayer[]>();', '\n  return false;\n}\n'),
     slice('const qualifierCreditOwners = new Map', ';\n'),
     fnSrc('async function consumeQualifierCreditOnMaster('),
+    fnSrc('async function attemptQualifierCreditRefund('),   // platform sweep 2 (ps-index-1-1): the one refund call
     fnSrc('async function refundQualifierCreditOnMaster('),
     fnSrc('async function issueQualifierCreditOnMaster('),
   ].join('\n');

@@ -21,6 +21,7 @@ import { samplePresence, partitionByPresence, QUALIFIER_PRESENCE_LEAD_MS, noShow
 import { registrantNamesOf, qualifierResultsPointer, serializeFinishedStandings, parseFinishedStandings, FinishedStandingsPersistence } from './game/lobbyLists';
 import { clubTournamentBlindLevels } from './game/clubTournaments';
 import { createPrizeLedger, prizeLedgerStats, LedgerCredit } from './game/prizeLedger';
+import { createQualifierCreditRefundQueue, qualifierCreditRefundStats, type QualifierCreditRefundOutcome } from './game/qualifierCreditRefunds';
 import { createTournamentResultsStore, tournamentResultsStats, ResultsEntrant } from './game/tournamentResults';
 import { EscrowBacker, EscrowOffer, normalizeBackers, planEscrowRefund, planCashedSettlement, validateStakeOffer } from './game/stakingEscrow';
 import {
@@ -1438,6 +1439,10 @@ const DURABLE_AUDIT_ACTIONS = new Set([
   // under the same idempotency key (RECOVERED), or saved for its retry (PENDING_RETRY -
   // never grant those by hand: the retry pays them).
   'LEAGUE_REENTRY', 'REDEEM_ENTRY_CODE_FAILED', 'WALLET_CREDIT_RECOVERED', 'WALLET_CREDIT_PENDING_RETRY',
+  // Platform sweep 2 (2026-12-22, ps-index-1-1) — a qualifier credit refund the master did not
+  // answer: kept for its retry (PENDING_RETRY), settled by a retry (RECOVERED), or unanswered for
+  // 7 days and handed to a person (GAVE_UP). Rare (a master outage).
+  'QUALIFIER_CREDIT_REFUND_PENDING_RETRY', 'QUALIFIER_CREDIT_REFUND_RECOVERED', 'QUALIFIER_CREDIT_REFUND_GAVE_UP',
 ]);
 let _auditTableReady = false;
 async function _ensureAuditTable(): Promise<void> {
@@ -3831,6 +3836,9 @@ app.get('/api/health', async (_req, res) => {
         qualifiers: {
           // Platform sweep 2026-12-22 — master credit-list reads made / callers that shared one in flight.
           creditReads: { ...qualifierCreditReadStats }, entryCodes: { ...entryCodeRedeemStats },
+          // Platform sweep 2 (ps-index-1-1) — credit refunds the master did not answer: queued /
+          // retried / recovered / pending now; gaveUp > 0 = audited QUALIFIER_CREDIT_REFUND_GAVE_UP (check by hand).
+          qualifierCreditRefunds: { ...qualifierCreditRefundStats },
           sync: { ...qualifierSyncStats }, registry: qualifierTournaments.size, cancellations: { ...qualifierCancellations },
           lateEntries: { ...qualifierLateEntries }, resultPosts: { ...qualifierResultPosts }, noShows: { ...qualifierNoShows },
           // 2026-11-25 (owner) — Online League no-shows seated absent (blinded out), never released: at the start / at the early rooms' deal.
@@ -4378,7 +4386,13 @@ async function consumeQualifierCreditOnMaster(
   }
 }
 
-async function refundQualifierCreditOnMaster(creditId: string): Promise<boolean> {
+/**
+ * One refund call to the master. Platform sweep 2 (2026-12-22, ps-index-1-1) —
+ * the answer is kept apart: 'refunded' (usable again), 'not_redeemed' (a 200
+ * with refunded:false: the master holds the credit as NOT used — a definite
+ * answer), 'failed' (no answer, a timeout, a non-2xx: worth retrying).
+ */
+async function attemptQualifierCreditRefund(creditId: string): Promise<QualifierCreditRefundOutcome> {
   const base = process.env.MASTER_API_URL || 'https://poker-prod-api-azeg4kcklq-uc.a.run.app/poker-api';
   const tok = process.env.INTERNAL_NOTIFY_TOKEN || '';
   const ac = new AbortController();
@@ -4390,7 +4404,7 @@ async function refundQualifierCreditOnMaster(creditId: string): Promise<boolean>
       body: JSON.stringify({ creditId }),
       signal: ac.signal,
     });
-    if (!res.ok) return false;
+    if (!res.ok) return 'failed';
     const data: any = await res.json().catch(() => ({}));
     const refunded = !!data.refunded;
     if (refunded) {
@@ -4400,13 +4414,66 @@ async function refundQualifierCreditOnMaster(creditId: string): Promise<boolean>
       qualifierCreditOwners.delete(String(creditId));
       noteQualifierCreditChange(owner?.masterId, owner?.tier, 1);
     }
-    return refunded;
+    return refunded ? 'refunded' : 'not_redeemed';
   } catch {
-    return false;
+    return 'failed';
   } finally {
     clearTimeout(timer);
   }
 }
+
+/**
+ * true = the master refunded the credit (usable again). Platform sweep 2
+ * (ps-index-1-1) — with `retry` (who, which event, why), a refund the master
+ * did not answer is handed to qualifierCreditRefunds and retried until it is
+ * (before: one try, then only an audit row, and the earned entry stayed used).
+ */
+async function refundQualifierCreditOnMaster(
+  creditId: string, retry?: { actor: string; qualifierId: string | null; reason: string },
+): Promise<boolean> {
+  const outcome = await attemptQualifierCreditRefund(creditId);
+  if (outcome === 'failed' && retry && creditId) {
+    await qualifierCreditRefunds.enqueue({ creditId: String(creditId), qualifierId: retry.qualifierId, actor: retry.actor, reason: retry.reason });
+    auditLog(retry.actor, 'QUALIFIER_CREDIT_REFUND_PENDING_RETRY', { qualifierId: retry.qualifierId, creditId, reason: retry.reason });
+  }
+  return outcome === 'refunded';
+}
+
+/**
+ * Platform sweep 2 (ps-index-1-1) — the retry queue: in memory + poker-server's
+ * qualifier_credit_refund_pending table; retried by the minute sweep (backoff
+ * 30 s doubling to 30 min), the shutdown flush and the next boot; given up after
+ * 7 days (audited for a hand check). A credit a live registration holds again
+ * (the first refund HAD landed, the player re-entered with it) is never refunded.
+ * Health: qualifiers.qualifierCreditRefunds.
+ */
+function qualifierCreditHeldLocally(creditId: string): boolean {
+  for (const qt of qualifierTournaments.values()) {
+    for (const p of qt.players) {
+      if (p.consumedCreditId === creditId) return true;
+      if ((p.reentryCreditIds || []).includes(creditId)) return true;
+    }
+  }
+  return false;
+}
+const qualifierCreditRefunds = createQualifierCreditRefundQueue({
+  db: () => { try { return getPool(); } catch { return null; } },
+  attempt: (creditId) => attemptQualifierCreditRefund(creditId),
+  heldLocally: (creditId) => qualifierCreditHeldLocally(creditId),
+  onResolved: (entry, how, attempts) => {
+    // Usable again (or never used): the cached credit list re-reads.
+    if (how === 'refunded' || how === 'not_redeemed') lastQualifierFetch = 0;
+    auditLog(
+      entry.actor || 'system',
+      how === 'gave_up' ? 'QUALIFIER_CREDIT_REFUND_GAVE_UP' : 'QUALIFIER_CREDIT_REFUND_RECOVERED',
+      { qualifierId: entry.qualifierId, creditId: entry.creditId, reason: entry.reason, how, attempts },
+    );
+  },
+});
+setInterval(() => {
+  if (qualifierCreditRefunds.pendingCount() === 0) return;
+  qualifierCreditRefunds.retryPending().catch((e: any) => console.error('[qualifier-credit-refund] retry sweep failed:', e?.message || e));
+}, 60_000).unref?.();
 
 // Batch 5b — issue a qualifier credit on the master when a player redeems a
 // promo entry code. Deduped on `note` (= the code) master-side. Returns the
@@ -4870,7 +4937,7 @@ function releaseQualifierRegistration(qualId: string, qt: QualifierTournamentReg
   p.consumedCreditId = undefined;
   p.reentryCreditIds = [];
   for (const cid of creditIds) {
-    tasks.push(refundQualifierCreditOnMaster(cid)
+    tasks.push(refundQualifierCreditOnMaster(cid, { actor: p.playerId, qualifierId: qualId, reason })
       .then((refunded) => {
         // 2026-10-20 — the credit is usable again: drop the cached list so a
         // re-registration (late entry after a no-show release, a re-register
@@ -5033,7 +5100,7 @@ function pushQualifierPlayersLeftSoon(tournamentId: string): void {
 /** R2 — give back a FIRST entry's consumed credit (the entry did not happen). Audited; never throws. */
 async function refundQualifierEntryCredit(actor: string, qualId: string, creditId: string, reason: string): Promise<boolean> {
   let refunded = false;
-  try { refunded = await refundQualifierCreditOnMaster(creditId); } catch { refunded = false; }
+  try { refunded = await refundQualifierCreditOnMaster(creditId, { actor, qualifierId: qualId, reason }); } catch { refunded = false; }
   if (refunded) lastQualifierFetch = 0;   // 2026-10-22 — usable again: the cached credit list re-reads
   if (reason === 'no_seat') qualifierLateEntries.refundedNoSeat++;
   auditLog(actor, refunded ? 'QUALIFIER_ENTRY_CREDIT_REFUND' : 'QUALIFIER_ENTRY_CREDIT_REFUND_FAILED', { qualifierId: qualId, creditId, reason });
@@ -5054,7 +5121,7 @@ async function refundQualifierReentryCharges(
   }
   if (creditId) {
     let refunded = false;
-    try { refunded = await refundQualifierCreditOnMaster(creditId); } catch { refunded = false; }
+    try { refunded = await refundQualifierCreditOnMaster(creditId, { actor: username, qualifierId: qualId, reason }); } catch { refunded = false; }
     if (refunded) lastQualifierFetch = 0;   // 2026-10-22 — usable again: the cached credit list re-reads
     auditLog(username, refunded ? 'QUALIFIER_REENTRY_CREDIT_REFUND' : 'QUALIFIER_REENTRY_CREDIT_REFUND_FAILED', { qualifierId: qualId, creditId, reason });
   }
@@ -7736,7 +7803,7 @@ async function screenQualifierRegistrants(qualId: string, qt: QualifierTournamen
     console.warn(`[play-gate] ${JSON.stringify({ event: 'qualifier_registrant_removed_suspended', qualifierId: qualId, masterId: p.masterPlayerId || null })}`);
     if (p.consumedCreditId) {
       const cid = p.consumedCreditId;
-      refundQualifierCreditOnMaster(cid)
+      refundQualifierCreditOnMaster(cid, { actor: p.playerId, qualifierId: qualId, reason: 'suspended' })
         .then((refunded) => auditLog(
           p.playerId,
           refunded ? 'QUALIFIER_SUSPENDED_CREDIT_REFUND' : 'QUALIFIER_SUSPENDED_CREDIT_REFUND_FAILED',
@@ -17577,7 +17644,7 @@ io.on('connection', (socket: Socket) => {
               qualifierLateEntries.sharedCreditKept++;
               auditLog(auth.username, 'QUALIFIER_REENTRY_CREDIT_SHARED_KEPT', { qualifierId: qualId, creditId: consumedCreditId });
             } else if (consumedCreditId) {
-              const refunded = await refundQualifierCreditOnMaster(consumedCreditId);
+              const refunded = await refundQualifierCreditOnMaster(consumedCreditId, { actor: auth.username, qualifierId: qualId, reason: socket.connected ? 'user_changed' : 'socket_gone' });
               if (refunded) lastQualifierFetch = 0;   // 2026-10-22 — usable again: the cached credit list re-reads
               auditLog(
                 auth.username,
@@ -17743,7 +17810,7 @@ io.on('connection', (socket: Socket) => {
             }
           }
           if (consumedCreditId) {
-            const refunded = await refundQualifierCreditOnMaster(consumedCreditId);
+            const refunded = await refundQualifierCreditOnMaster(consumedCreditId, { actor: auth.username, qualifierId: qualId, reason: 'no_seat' });
             if (refunded) lastQualifierFetch = 0;   // 2026-10-22 — usable again: the cached credit list re-reads
             auditLog(
               auth.username,
@@ -35294,6 +35361,14 @@ initDB().then(async () => {
       void prizeLedger.retryPending().catch(() => {});
     }
   });
+  // Platform sweep 2 (ps-index-1-1) — qualifier credit refunds the master had not answered
+  // before the last restart: retried now (then by the minute sweep). Never throws.
+  void qualifierCreditRefunds.loadPersisted().then((n) => {
+    if (n > 0) {
+      console.log(`[qualifier-credit-refund] ${JSON.stringify({ event: 'pending_refunds_restored', count: n })}`);
+      void qualifierCreditRefunds.retryPending().catch(() => {});
+    }
+  });
   // 2026-11-02 (broadcast P2-S4 / P2-S9) — the broadcast keys' revocation list and the
   // channel bindings, from Postgres (tables made by initDB). Never throws; never awaited.
   void broadcastFeed?.loadPersisted();
@@ -36230,6 +36305,9 @@ async function runGracefulShutdown(signal: string): Promise<void> {
 
     // 3. Any settlement still pending (a prize / refund a DB blip delayed): one more try.
     await bounded('pending settlements', prizeLedger.retryPending());
+    // 3b. Platform sweep 2 (ps-index-1-1) — qualifier credit refunds the master did not answer:
+    //     one more try (every one is saved; the next boot retries what is left).
+    await bounded('qualifier credit refunds', qualifierCreditRefunds.retryPending({ force: true }));
 
     // 4. Progress.
     await bounded('progress', flushProgressForShutdown(seats.progress));
