@@ -11,6 +11,7 @@ import {
   WinnerInfo,
   ShowdownHandInfo,
   PokerTableSnapshot,
+  HandHistoryRecord,
 } from '../PokerTable';
 import { SevenCardStudVariant } from './SevenCardStudVariant';
 import { PokerVariant, VariantPhase, StudCardInfo } from './PokerVariant';
@@ -586,16 +587,57 @@ export class SevenStudTable extends PokerTable {
       pots: this.buildPotBreakdown(pots, results, contested ? null : evaluations[0].seatIndex),
     };
 
+    // Platform sweep 2 (2026-12-22, ps-game-1) — the hand's history record, as the base and
+    // Omaha Hi-Lo build it: no Stud 8 hand reached any player's hand history (no live frame,
+    // no Last Hand replay, no stored record, no HUD stats). Cards and the hand's name only for
+    // a non-folded seat at a CONTESTED showdown that was not mucked (F20); 'high / low' as the
+    // showdown shows it.
+    const handNames = new Map(showdownHands.map((h) => [h.seatIndex, h.handName]));
+    const handHistory: HandHistoryRecord = {
+      handNumber: this.handNumber,
+      communityCards: [...this.communityCards],
+      players: this.seats
+        .filter(s => s.state === 'occupied' && !s.eliminated)
+        .map(s => {
+          const muckedHere = !s.folded && this.wentToShowdown && this.showdownMuckedSeats().has(s.seatIndex);
+          const shown = !s.folded && this.wentToShowdown && s.holeCards.length > 0;
+          const showCards = shown && !muckedHere;
+          return {
+            seatIndex: s.seatIndex,
+            name: s.playerName,
+            holeCards: showCards ? [...s.holeCards] : null,
+            startChips: this.startChips.get(s.seatIndex) || 0,
+            endChips: s.chipCount,
+            actions: this.actionLog
+              .filter(a => a.seatIndex === s.seatIndex)
+              .map(a => a.action),
+            folded: s.folded,
+            handName: showCards ? (handNames.get(s.seatIndex) ?? null) : null,
+            ...(muckedHere ? { mucked: true } : {}),
+          };
+        }),
+      winners: winnerInfos.map(w => ({
+        seatIndex: w.seatIndex,
+        name: w.playerName,
+        chipsWon: w.chipsWon,
+        handName: w.handName,
+      })),
+      pots: this.lastHandResult.pots,
+      actionLog: this.actionLog.map(a => ({ ...a })),
+      variant: this.variantId,
+    };
+
     for (const seat of this.seats) {
       seat.totalInvestedThisHand = 0;
+      seat.deadMoneyThisHand = 0;   // ps-game-1 — as the base and Omaha reset it
     }
     this.currentPhase = GamePhase.HandComplete;
     this.activeSeatIndex = -1;
     // 2026-10-10 — through the base completion: emits handResult AND reveals
     // this hand's deck seed (it never did — Stud hi-lo hands could not be
     // verified on /api/fairness), with startNewHand refused meanwhile (P2).
-    // No handHistory record here (unchanged).
-    this.emitHandCompletion(results, null);
+    // Platform sweep 2 (ps-game-1) — and now the handHistory record too.
+    this.emitHandCompletion(results, handHistory);
   }
 
   /**

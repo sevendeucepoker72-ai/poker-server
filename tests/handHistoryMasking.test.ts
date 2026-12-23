@@ -99,7 +99,12 @@ describe('uncontested pots reveal nothing — no cards, no hand name', () => {
     expect(potNames[0]).toBe('Main Pot (High)');            // still the hi-lo override's own award
     expect(t.lastHandResult!.showdownHands).toEqual([]);
     expect(t.lastHandResult!.winners.map((w) => [w.handName, w.bestFiveCards])).toEqual([['Won by fold', []]]);
-    expect(records).toEqual([]);                             // Stud hi-lo records no history (unchanged)
+    // Platform sweep 2 (ps-game-1) — a Stud 8 hand now has its record (it had none): masked like every other.
+    expect(records).toHaveLength(1);
+    expect(records[0].players.every((p) => p.holeCards === null && p.handName === null)).toBe(true);
+    expect(records[0].winners.map((w) => w.handName)).toEqual(['Won by fold']);
+    expect(records[0].variant).toBe(t.variantId);
+    expect(JSON.stringify(records[0])).not.toContain(JSON.stringify(t.seats[records[0].winners[0].seatIndex].holeCards));
   });
 });
 
@@ -150,11 +155,29 @@ describe('contested showdowns still reveal the tabled hands (cards + hand name)'
 
   it('Stud Hi-Lo: the showdown hands are in the result and the engine marks the showdown', () => {
     const t = new SevenStudTable(cfg('S2'), false, true);
-    seat3(t);
+    const records = seat3(t);
     t.startNewHand();
     checkDown(t);
     expect(t.wentToShowdown).toBe(true);
     expect(t.lastHandResult!.showdownHands.length).toBe(3);
+    // Platform sweep 2 (ps-game-1) — and the hand's record: every winner shown with its seven
+    // cards and the showdown's 'high / low' name; a mucked loser shows nothing.
+    expect(records).toHaveLength(1);
+    const names = new Map(t.lastHandResult!.showdownHands.map((h) => [h.seatIndex, h.handName]));
+    const winners = new Set(records[0].winners.map((w: any) => w.seatIndex));
+    expect(winners.size).toBeGreaterThan(0);
+    for (const p of records[0].players) {
+      if ((p as any).mucked) {
+        expect(winners.has(p.seatIndex)).toBe(false);
+        expect([p.holeCards, p.handName]).toEqual([null, null]);
+        continue;
+      }
+      expect(p.holeCards).toHaveLength(7);
+      expect(p.handName).toBe(names.get(p.seatIndex));
+    }
+    expect(records[0].pots).toEqual(t.lastHandResult!.pots);
+    expect(records[0].actionLog!.length).toBeGreaterThan(0);
+    expect(t.seats.every((s) => s.totalInvestedThisHand === 0 && (s as any).deadMoneyThisHand === 0)).toBe(true);
   });
 
   it('a folded seat at a contested showdown stays hidden', () => {
