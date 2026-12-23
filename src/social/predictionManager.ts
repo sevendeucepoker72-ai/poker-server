@@ -17,6 +17,35 @@
 //
 // 2026-06-18 — Phase 3c of the .online remediation (build the mocks for real).
 import { getPool } from '../auth/authManager';
+import { isTransientPgError } from '../auth/pgErrors';
+
+/**
+ * Platform sweep 2 (2026-12-22, railway-live-errors-3) — a bet's status change and
+ * its wallet move commit TOGETHER. One client: BEGIN … COMMIT, ROLLBACK on any error
+ * (a connection whose ROLLBACK failed is destroyed, never handed back to the pool).
+ */
+type TxClient = { query(text: string, params?: unknown[]): Promise<{ rows: any[]; rowCount?: number | null }>; release(err?: unknown): void };
+async function inTx<T>(fn: (c: TxClient) => Promise<T>): Promise<T> {
+  const c = (await getPool().connect()) as unknown as TxClient;
+  let broken = false;
+  try {
+    await c.query('BEGIN');
+    const out = await fn(c);
+    await c.query('COMMIT');
+    return out;
+  } catch (e) {
+    try { await c.query('ROLLBACK'); } catch { broken = true; }
+    throw e;
+  } finally {
+    c.release(broken ? true : undefined);
+  }
+}
+class InsufficientPredictionBalance extends Error {}
+
+/** Platform sweep 2 (railway-live-errors-3) — back-off (ms) before each retry of a hand's settlement. Tests shorten it. */
+export const predictionSettleRetry: { delaysMs: number[] } = { delaysMs: [500, 2000, 5000] };
+/** A bet still 'open' this long after it was placed gets its stake back (stale-bet sweep). */
+export const STALE_OPEN_BET_MINUTES = 30;
 
 const START_BALANCE = 1000;
 const MIN_STAKE = 10;
@@ -150,7 +179,6 @@ export async function placeMarketBet(
   const stake = Math.max(MIN_STAKE, Math.min(MAX_STAKE, Math.floor(Number(stakeRaw) || 0)));
   if (stake < MIN_STAKE) return { ok: false, error: 'Stake too small' };
 
-  const pool = getPool();
   const balance = await getWallet(userId);
   if (stake > balance) return { ok: false, error: 'Insufficient balance' };
 
@@ -158,28 +186,32 @@ export async function placeMarketBet(
   const potentialWin = Math.max(stake, Math.round(stake * (100 / odds)));
 
   // Atomic deduct guarded on sufficient balance; the unique constraint stops
-  // double-betting the same market this hand.
+  // double-betting the same market this hand. Platform sweep 2 (railway-live-errors-3)
+  // — the bet row and its stake deduct are ONE transaction: a bet row exists only
+  // with its stake taken (the stale-bet sweep refunds that stake). A failed deduct
+  // used to leave an 'open' bet whose stake was never taken.
+  let balanceAfter: number;
   try {
-    const ins = await pool.query(
-      `INSERT INTO prediction_bets (user_id, table_id, hand_number, market_id, outcome, stake, odds, potential_win)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-      [userId, tableId, handNumber, marketId, outcome, stake, odds, potentialWin]
-    );
-    if (!ins.rowCount) return { ok: false, error: 'Already bet' };
+    balanceAfter = await inTx(async (c) => {
+      await c.query(
+        `INSERT INTO prediction_bets (user_id, table_id, hand_number, market_id, outcome, stake, odds, potential_win)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [userId, tableId, handNumber, marketId, outcome, stake, odds, potentialWin]
+      );
+      const upd = await c.query(
+        'UPDATE prediction_wallets SET balance = balance - $2, updated_at=now() WHERE user_id=$1 AND balance >= $2 RETURNING balance',
+        [userId, stake]
+      );
+      // Lost the race for balance — the bet rolls back with the transaction.
+      if (!upd.rowCount) throw new InsufficientPredictionBalance();
+      return upd.rows[0].balance as number;
+    });
   } catch (e: any) {
+    if (e instanceof InsufficientPredictionBalance) return { ok: false, error: 'Insufficient balance' };
     if (e?.code === '23505') return { ok: false, error: 'Already bet this market' };
     throw e;
   }
-  const upd = await pool.query(
-    'UPDATE prediction_wallets SET balance = balance - $2, updated_at=now() WHERE user_id=$1 AND balance >= $2 RETURNING balance',
-    [userId, stake]
-  );
-  if (!upd.rowCount) {
-    // Lost the race for balance — roll the bet back.
-    await pool.query('DELETE FROM prediction_bets WHERE user_id=$1 AND table_id=$2 AND hand_number=$3 AND market_id=$4', [userId, tableId, handNumber, marketId]);
-    return { ok: false, error: 'Insufficient balance' };
-  }
-  return { ok: true, balance: upd.rows[0].balance, bet: { marketId, outcome, stake, odds, potentialWin } };
+  return { ok: true, balance: balanceAfter, bet: { marketId, outcome, stake, odds, potentialWin } };
 }
 
 // Spectator pick — upserts (one pick per table+hand). Returns ok.
@@ -225,15 +257,40 @@ export interface SettleResult {
 
 // Resolve every open bet/pick for this table+hand from the authoritative facts.
 // Credits winning bets additively; updates spectator streaks.
+// Platform sweep 2 (2026-12-22, railway-live-errors-3) — each bet's status change and
+// its payout are ONE transaction, the status change guarded on status='open' (a
+// retry, a stale read or a second process never pays a bet twice); each pick's
+// resolve and its streak update likewise. A connection / timeout failure is retried
+// (predictionSettleRetry.delaysMs) with the SAME facts — the table has moved on by
+// then. It used to be two autocommit statements and one attempt: a timeout left the
+// hand's bets 'open' with the stake taken, or 'won' with the payout lost.
 export async function settleHand(
   tableId: string,
   handNumber: number,
   facts: PredictionFacts,
   winnerSeats: number[]
 ): Promise<SettleResult> {
-  const pool = getPool();
   const out: SettleResult = { bets: new Map(), wallets: new Map(), picks: new Map() };
   if (!tableId || !Number.isFinite(handNumber)) return out;
+  const pickOutcomes = new Map<number, boolean>();   // userId -> correct (across attempts)
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await settleOpenRows(tableId, handNumber, facts, winnerSeats, out, pickOutcomes);
+      return out;
+    } catch (e: any) {
+      const delay = predictionSettleRetry.delaysMs[attempt];
+      if (delay === undefined || !isTransientPgError(e)) throw e;
+      console.warn(`[prediction] settle attempt ${attempt + 1} failed (retrying)`, e?.message);
+      await new Promise((r) => setTimeout(r, delay));
+    }
+  }
+}
+
+async function settleOpenRows(
+  tableId: string, handNumber: number, facts: PredictionFacts, winnerSeats: number[],
+  out: SettleResult, pickOutcomes: Map<number, boolean>,
+): Promise<void> {
+  const pool = getPool();
 
   // ── Market bets ──
   const openBets = await pool.query(
@@ -244,19 +301,20 @@ export async function settleHand(
     const result = marketOutcome(facts, b.market_id);
     const won = b.outcome === result;
     const payout = won ? b.potential_win : 0;
-    await pool.query(
-      "UPDATE prediction_bets SET status=$2, resolved_at=now() WHERE id=$1",
-      [b.id, won ? 'won' : 'lost']
-    );
-    if (payout > 0) {
-      await pool.query('UPDATE prediction_wallets SET balance = balance + $2, updated_at=now() WHERE user_id=$1', [b.user_id, payout]);
-    }
+    const settledNow = await inTx(async (c) => {
+      const upd = await c.query(
+        "UPDATE prediction_bets SET status=$2, resolved_at=now() WHERE id=$1 AND status='open'",
+        [b.id, won ? 'won' : 'lost']
+      );
+      if (!upd.rowCount) return false;   // settled / refunded already (another attempt or process)
+      if (payout > 0) {
+        await c.query('UPDATE prediction_wallets SET balance = balance + $2, updated_at=now() WHERE user_id=$1', [b.user_id, payout]);
+      }
+      return true;
+    });
+    if (!settledNow) continue;
     if (!out.bets.has(b.user_id)) out.bets.set(b.user_id, []);
     out.bets.get(b.user_id)!.push({ marketId: b.market_id, result, won, payout });
-  }
-  for (const uid of out.bets.keys()) {
-    const r = await pool.query('SELECT balance FROM prediction_wallets WHERE user_id=$1', [uid]);
-    out.wallets.set(uid, r.rows[0]?.balance ?? START_BALANCE);
   }
 
   // ── Spectator picks ──
@@ -267,23 +325,65 @@ export async function settleHand(
   );
   for (const p of openPicks.rows) {
     const correct = winnerSet.has(p.predicted_seat);
-    await pool.query("UPDATE prediction_picks SET status='resolved', correct=$2, resolved_at=now() WHERE id=$1", [p.id, correct]);
-    // Durable streak update (additive / GREATEST for best_streak).
-    await pool.query(
-      `INSERT INTO prediction_spectator_stats (user_id, correct, total, streak, best_streak, updated_at)
-         VALUES ($1, $2, 1, $3, $3, now())
-       ON CONFLICT (user_id) DO UPDATE SET
-         correct = prediction_spectator_stats.correct + $2,
-         total   = prediction_spectator_stats.total + 1,
-         streak  = CASE WHEN $4 THEN prediction_spectator_stats.streak + 1 ELSE 0 END,
-         best_streak = GREATEST(prediction_spectator_stats.best_streak,
-                                CASE WHEN $4 THEN prediction_spectator_stats.streak + 1 ELSE prediction_spectator_stats.best_streak END),
-         updated_at = now()`,
-      [p.user_id, correct ? 1 : 0, correct ? 1 : 0, correct]
-    );
-    const stats = await getSpectatorStats(p.user_id);
-    out.picks.set(p.user_id, { winnerSeat: winnerSeats[0] ?? null, correct, stats });
+    const resolvedNow = await inTx(async (c) => {
+      const upd = await c.query(
+        "UPDATE prediction_picks SET status='resolved', correct=$2, resolved_at=now() WHERE id=$1 AND status='open'",
+        [p.id, correct]
+      );
+      if (!upd.rowCount) return false;
+      // Durable streak update (additive / GREATEST for best_streak).
+      await c.query(
+        `INSERT INTO prediction_spectator_stats (user_id, correct, total, streak, best_streak, updated_at)
+           VALUES ($1, $2, 1, $3, $3, now())
+         ON CONFLICT (user_id) DO UPDATE SET
+           correct = prediction_spectator_stats.correct + $2,
+           total   = prediction_spectator_stats.total + 1,
+           streak  = CASE WHEN $4 THEN prediction_spectator_stats.streak + 1 ELSE 0 END,
+           best_streak = GREATEST(prediction_spectator_stats.best_streak,
+                                  CASE WHEN $4 THEN prediction_spectator_stats.streak + 1 ELSE prediction_spectator_stats.best_streak END),
+           updated_at = now()`,
+        [p.user_id, correct ? 1 : 0, correct ? 1 : 0, correct]
+      );
+      return true;
+    });
+    if (resolvedNow) pickOutcomes.set(p.user_id, correct);
   }
 
-  return out;
+  // What the players are told (re-read on every attempt, after the writes committed).
+  for (const uid of out.bets.keys()) {
+    const r = await pool.query('SELECT balance FROM prediction_wallets WHERE user_id=$1', [uid]);
+    out.wallets.set(uid, r.rows[0]?.balance ?? START_BALANCE);
+  }
+  for (const [uid, correct] of pickOutcomes) {
+    const stats = await getSpectatorStats(uid);
+    out.picks.set(uid, { winnerSeat: winnerSeats[0] ?? null, correct, stats });
+  }
+}
+
+/**
+ * Platform sweep 2 (railway-live-errors-3) — a bet still 'open' STALE_OPEN_BET_MINUTES
+ * after it was placed (its hand's settlement failed every retry, or a restart dropped
+ * the table: table ids are fresh every boot) gets its stake back, status 'refunded'.
+ * Guarded like a settlement (status='open', one transaction per bet): a late
+ * settlement or a second process never pays it twice. Returns the bets refunded.
+ */
+export async function refundStaleOpenBets(maxAgeMinutes = STALE_OPEN_BET_MINUTES, limit = 200): Promise<number> {
+  const pool = getPool();
+  const stale = await pool.query(
+    `SELECT id, user_id, stake FROM prediction_bets
+      WHERE status='open' AND created_at < now() - ($1::int * interval '1 minute')
+      ORDER BY id LIMIT $2`,
+    [Math.max(1, Math.floor(maxAgeMinutes)), Math.max(1, Math.floor(limit))]
+  );
+  let refunded = 0;
+  for (const b of stale.rows) {
+    const done = await inTx(async (c) => {
+      const upd = await c.query("UPDATE prediction_bets SET status='refunded', resolved_at=now() WHERE id=$1 AND status='open'", [b.id]);
+      if (!upd.rowCount) return false;
+      await c.query('UPDATE prediction_wallets SET balance = balance + $2, updated_at=now() WHERE user_id=$1', [b.user_id, b.stake]);
+      return true;
+    });
+    if (done) refunded++;
+  }
+  return refunded;
 }

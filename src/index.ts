@@ -256,7 +256,7 @@ import {
 import { initFriendTables, listFriends, sendFriendRequest, acceptFriendRequest, removeFriend, areAcceptedFriends, pendingFriendRequestCount } from './social/friendManager';
 import {
   initPredictionTables, getWallet as getPredictionWallet, placeMarketBet, placePick,
-  getSpectatorStats, settleHand as settlePredictions, MARKET_ODDS,
+  getSpectatorStats, settleHand as settlePredictions, refundStaleOpenBets as refundStalePredictionBets, MARKET_ODDS,
   type PredictionFacts,
 } from './social/predictionManager';
 import {
@@ -35608,6 +35608,16 @@ initDB().then(async () => {
   try { await initClubTables(); } catch (e) { console.error('[Clubs] initClubTables failed', e); }
   try { await initFriendTables(); } catch (e) { console.error('[friends] initFriendTables failed', e); }
   try { await initPredictionTables(); } catch (e) { console.error('[prediction] initPredictionTables failed', e); }
+  // Platform sweep 2 (railway-live-errors-3) — a prediction bet still 'open' 30 minutes after
+  // it was placed (its hand's settlement failed every retry, or a restart dropped its table)
+  // gets its stake back (boot, then every 5 minutes). Never awaited; never throws.
+  const sweepStalePredictionBets = (): void => {
+    refundStalePredictionBets()
+      .then((n) => { if (n > 0) console.log(`[prediction] ${JSON.stringify({ event: 'stale_open_bets_refunded', count: n })}`); })
+      .catch((e: any) => console.warn('[prediction] stale-bet sweep failed', e?.message));
+  };
+  sweepStalePredictionBets();
+  setInterval(sweepStalePredictionBets, 5 * 60_000).unref?.();
   try { await initBracketTables(); } catch (e) { console.error('[bracket] initBracketTables failed', e); }
   // Platform sweep 2 (ps-rest-9) — settle any complete bracket whose side-bet settlement rolled
   // back (boot, then every 5 minutes). Never awaited; never throws.
