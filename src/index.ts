@@ -2930,6 +2930,14 @@ function blockedByMaintenance(socket: Socket): boolean {
 function maintenanceBlocksLogin(isAdmin: boolean): boolean {
   return maintenanceMode && !isAdmin;
 }
+/**
+ * Platform sweep 2 (2026-12-22, ps-index-2-gap-1) — maintenance pauses NEW seats for everyone
+ * (the same rule as blockedByMaintenance on joinTable / quickPlay, admins included). For a
+ * path that must answer on its own frame (the waitlist link answers loginResult).
+ */
+function maintenanceBlocksNewSeat(): boolean {
+  return maintenanceMode;
+}
 
 // Resolve the REAL client IP. Railway (and most PaaS) put an edge proxy in
 // front, so socket.handshake.address is the proxy hop, not the client — an IP
@@ -3373,6 +3381,28 @@ function markTicketUsed(token: string): Promise<boolean> {
   return playTicketGuard.claim(token);
 }
 
+/**
+ * Platform sweep 2 (2026-12-22, ps-index-1-gap-1) — the deep-link sign-ins (authWithTicket,
+ * joinWithWaitlistContext) had no rate limit: a script emitting junk tickets burned a
+ * used_play_tickets row and a master /online-link-token/verify POST per emit, and the
+ * master's verify bucket is ONE shared 30-a-minute bucket (keyed by poker-server's address),
+ * so it 429'd every real player's link. Now 6 a minute per socket and 20 a minute per client
+ * IP, checked BEFORE the ticket is burned (a limited attempt keeps its ticket) and before any
+ * master call. Answered 'rate_limited' with resumeSession's text (poker-3d maps the code).
+ */
+const ticketSignInSocketLimiter = createWindowRateLimiter(6, 60_000);
+const ticketSignInIpLimiter = createWindowRateLimiter(20, 60_000);
+const ticketSignInStats = { rateLimited: 0 };
+const TICKET_SIGN_IN_RATE_LIMITED_MESSAGE = 'Too many sign-in attempts — please wait a moment.';
+/** true = refuse this ticket sign-in now (counts one attempt for the socket AND the IP). */
+function ticketSignInRateLimited(socket: Socket): boolean {
+  const socketOk = ticketSignInSocketLimiter.hit(`s:${socket.id}`);
+  const ipOk = ticketSignInIpLimiter.hit(`ip:${realClientIp(socket)}`);
+  if (socketOk && ipOk) return false;
+  ticketSignInStats.rateLimited++;
+  return true;
+}
+
 // Keep seats reserved for 6 hours of wall-clock time (was 30 minutes).
 // The real limiter on involuntary stand-up is DISCONNECT_HANDS_LIMIT (20 hands)
 // — this TTL is only the absolute hard cap for a silent/idle disconnect, and
@@ -3727,6 +3757,8 @@ app.get('/api/health', async (_req, res) => {
       // used before a restart or by the other process of a deploy overlap) /
       // durableErrors (claims the DB could not answer: in-memory guard only).
       ticketReplayGuard: { ...ticketReplayStats },
+      // Platform sweep 2 (ps-index-1-gap-1) — deep-link sign-ins refused rate_limited (socket / IP window).
+      ticketSignIn: { ...ticketSignInStats },
       // 2026-10-09 — R2 guest carry-over. 2026-11-26 (ON-12, DEC-22) — + closesAt (peek / claim answer
       // carry_over_closed from then on), closed, and the retire boot op's counts (RETIRE_UNCLAIMED_GUESTS).
       guestClaims: { ...guestClaimStats, closesAt: GUEST_CARRY_OVER_CLOSES_AT_ISO, closed: guestCarryOverClosed(), retire: { ...guestRetireStats } },
@@ -22928,6 +22960,11 @@ Give feedback in this JSON format:
           failTicket('ticket_missing', 'Missing token');
           return;
         }
+        // Platform sweep 2 (ps-index-1-gap-1) — before the burn and the master verify.
+        if (ticketSignInRateLimited(socket)) {
+          failTicket('rate_limited', TICKET_SIGN_IN_RATE_LIMITED_MESSAGE);
+          return;
+        }
         // Ticket replay guard — reject if this exact token has been used already
         // (R3, AUTH-P3-3: durable across restarts and a deploy overlap).
         if (!(await markTicketUsed(data.token))) {
@@ -23621,6 +23658,11 @@ Give feedback in this JSON format:
           failWaitlist('ticket_missing', 'Missing token');
           return;
         }
+        // Platform sweep 2 (ps-index-1-gap-1) — before the burn and the master verify.
+        if (ticketSignInRateLimited(socket)) {
+          failWaitlist('rate_limited', TICKET_SIGN_IN_RATE_LIMITED_MESSAGE);
+          return;
+        }
         // Ticket replay guard for the waitlist path (R3, AUTH-P3-3: durable).
         if (!(await markTicketUsed(data.token))) {
           failWaitlist('ticket_replayed', 'Token already used — please request a new link');
@@ -23715,6 +23757,7 @@ Give feedback in this JSON format:
         // login) has its own refresh flow and gets none.
         let wlBootstrapSession: { userId: number; username: string; masterUserId: string; displayName?: string | null } | null = null;
         let wlBootstrapBanned = false;   // AUTH-12 (2026-10-11)
+        let wlBootstrapMaintenance = false;   // Platform sweep 2 (ps-index-2-gap-1)
         try {
           if (!authSessions.has(socket.id)) {
             try {
@@ -23770,6 +23813,10 @@ Give feedback in this JSON format:
                 // AUTH-12 (2026-10-11) — a BANNED row signs in nowhere: no session,
                 // the link is refused below (nothing seated, nothing deducted).
                 wlBootstrapBanned = true;
+              } else if (wlRow && maintenanceBlocksLogin(!!wlRow.is_admin)) {
+                // Platform sweep 2 (ps-index-2-gap-1) — maintenance: no session, as authWithTicket
+                // (admins exempt); the link is refused below (nothing seated, nothing deducted).
+                wlBootstrapMaintenance = true;
               } else if (wlRow && !authSessions.has(socket.id)) {
                 // 2026-10-07 — masterUserId = the VERIFIED ticket's user id (the
                 // same attestation authWithTicket stamps on its session).
@@ -23796,6 +23843,11 @@ Give feedback in this JSON format:
         if (loginSocketGone(socket, 'joinWithWaitlistContext', 'auth_bootstrap', { localUserId: wlBootstrapSession?.userId })) return;
         if (wlBootstrapBanned) {
           failWaitlist('player_suspended', LOCAL_BAN_MESSAGE);
+          return;
+        }
+        if (wlBootstrapMaintenance) {
+          failWaitlist('maintenance', 'The server is under maintenance. Please try again shortly.');
+          socket.emit('maintenanceMode', { enabled: true });
           return;
         }
 
@@ -23834,6 +23886,15 @@ Give feedback in this JSON format:
               return;
             }
           }
+        }
+
+        // Platform sweep 2 (2026-12-22, ps-index-2-gap-1) — maintenance pauses new seats (joinTable /
+        // quickPlay refuse them): a socket already signed in, or a flag flipped during the awaits
+        // above. BEFORE the scrub / leave below (his current seat is kept) and the buy-in deduct.
+        if (maintenanceBlocksNewSeat()) {
+          failWaitlist('maintenance', 'The server is under maintenance. Please try again shortly.');
+          socket.emit('maintenanceMode', { enabled: true });
+          return;
         }
 
         // 2026-05-12 round-5 audit P1: spectator dual-membership scrub.

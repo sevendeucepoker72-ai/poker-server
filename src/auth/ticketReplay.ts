@@ -27,6 +27,13 @@ import { createHash } from 'crypto';
 
 /** 2h: longer than any ticket we issue, so a retry inside a ticket's window is still refused. */
 export const TICKET_HASH_TTL_MS = 2 * 60 * 60 * 1000;
+/**
+ * Platform sweep 2 (2026-12-22, ps-index-1-gap-1) — the in-memory fast path holds at most
+ * this many hashes. A flood of junk tickets grew it without bound for 2 h (and every claim
+ * scanned all of it). Past the cap the OLDEST entry goes; a replay of an evicted ticket is
+ * still refused by the durable ledger.
+ */
+export const TICKET_MEMORY_MAX = 50_000;
 
 export interface TicketDb {
   query: (sql: string, params?: unknown[]) => Promise<{ rows: unknown[]; rowCount?: number | null }>;
@@ -43,6 +50,8 @@ export const ticketReplayStats = {
   durableErrors: 0,
   /** Expired ledger rows deleted by prune(). */
   pruned: 0,
+  /** ps-index-1-gap-1 — unexpired memory entries dropped at the cap (the ledger still answers for them). */
+  memoryEvicted: 0,
 };
 
 /** The ledger key of a ticket: SHA-256 (hex) of the raw token — the token itself is never stored. */
@@ -73,9 +82,10 @@ export interface TicketReplayGuard {
 
 export function createTicketReplayGuard(
   getDb: () => TicketDb | null,
-  opts: { ttlMs?: number; now?: () => number; warn?: (msg: string) => void } = {},
+  opts: { ttlMs?: number; now?: () => number; warn?: (msg: string) => void; maxMemory?: number } = {},
 ): TicketReplayGuard {
   const ttlMs = opts.ttlMs ?? TICKET_HASH_TTL_MS;
+  const maxMemory = Math.max(1, Math.floor(opts.maxMemory ?? TICKET_MEMORY_MAX));
   const now = opts.now ?? (() => Date.now());
   const warn = opts.warn ?? ((msg: string) => console.warn(msg));
   const memory = new Map<string, number>(); // ticket hash -> expiresAt (ms)
@@ -87,9 +97,19 @@ export function createTicketReplayGuard(
   return {
     async claim(token: string): Promise<boolean> {
       const t = now();
-      for (const [k, exp] of memory) if (exp <= t) memory.delete(k);
+      // ps-index-1-gap-1 — the map is in insertion order and every entry lives the same TTL,
+      // so the expired ones are at the FRONT: drop them and stop at the first live one (this
+      // scanned the WHOLE map on every claim — a junk flood stalled the event loop).
+      for (const [k, exp] of memory) { if (exp > t) break; memory.delete(k); }
       const hash = ticketHash(token);
       if (memory.has(hash)) { ticketReplayStats.refusedMemory++; return false; }
+      // ps-index-1-gap-1 — bounded: at the cap the oldest entry goes (the ledger still refuses it).
+      while (memory.size >= maxMemory) {
+        const oldest = memory.keys().next().value as string | undefined;
+        if (oldest === undefined) break;
+        memory.delete(oldest);
+        ticketReplayStats.memoryEvicted++;
+      }
       // Synchronous: a second claim in THIS process is refused even while the
       // durable insert below is still in flight.
       memory.set(hash, t + ttlMs);
