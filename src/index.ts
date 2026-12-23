@@ -36037,7 +36037,8 @@ function gracefulShutdown(signal: string, exitCode: number = 0): Promise<void> {
  *      settlement (idempotent keys, retried; the prize_payouts rows are the
  *      durable audit); club tournaments through their own (one outcome);
  *   2. staking escrow, Spin & Go fees, qualifier credits — concurrently;
- *   3. one more try for any pending settlement; 4. progress; 5. snapshots —
+ *   3. one more try for any pending settlement; 4. progress; 5. snapshots;
+ *   6. one more try for the qualifier credit refunds the master did not answer —
  *   every phase bounded (SHUTDOWN_FLUSH_BUDGET_MS in all, inside the crash
  *   handler's 20s and Railway's ~30s).
  */
@@ -36513,9 +36514,6 @@ async function runGracefulShutdown(signal: string): Promise<void> {
 
     // 3. Any settlement still pending (a prize / refund a DB blip delayed): one more try.
     await bounded('pending settlements', prizeLedger.retryPending());
-    // 3b. Platform sweep 2 (ps-index-1-1) — qualifier credit refunds the master did not answer:
-    //     one more try (every one is saved; the next boot retries what is left).
-    await bounded('qualifier credit refunds', qualifierCreditRefunds.retryPending({ force: true }));
 
     // 4. Progress.
     await bounded('progress', flushProgressForShutdown(seats.progress));
@@ -36538,6 +36536,13 @@ async function runGracefulShutdown(signal: string): Promise<void> {
     } catch (e: any) {
       console.warn('[Shutdown] hand-snapshot flush failed:', e?.message);
     }
+
+    // 6. Platform sweep 2 (ps-index-1-1) — qualifier credit refunds the master did not answer:
+    //    one more try (every one is saved; the next boot retries what is left). LAST on
+    //    purpose (review fix-up): a forced pass tries each pending credit in turn, up to 6 s
+    //    each, so on a slow master it would use up the budget the progress and snapshot
+    //    flushes need. Cut short here, it loses nothing.
+    await bounded('qualifier credit refunds', qualifierCreditRefunds.retryPending({ force: true }));
 
     auditLog('SYSTEM', 'SHUTDOWN_FLUSH', { signal, instance: PROCESS_INSTANCE_ID, ...shutdownFlushStats });
     console.log('[Shutdown] State preserved. Exiting.');

@@ -32,7 +32,7 @@ const A = 101;
 const B = 102;
 const C = 103;
 
-function world(opts: { stuckStakingRefund?: boolean; flush?: string } = {}) {
+function world(opts: { stuckStakingRefund?: boolean; flush?: string; stuckCreditRetry?: boolean; slowSaveMs?: number } = {}) {
   const db = createFakePokerDb({ [A]: 0, [B]: 0, [C]: 0 });
   const tm = new TournamentManager();
   const tables = new Map<string, PokerTable>();
@@ -51,6 +51,8 @@ function world(opts: { stuckStakingRefund?: boolean; flush?: string } = {}) {
   const quickFinished: Array<[string, any]> = [];
   const creditRefunds: string[] = [];
   const saved: number[] = [];
+  // Review fix-up (ps-index-1-1) — the order the flush reached progress / snapshots / the credit retry.
+  const order: string[] = [];
   const directCredits: Array<[number, number]> = [];
   // R3 — the sweep's buyer aliases (seat playerId -> account), frames to a master's live sockets, io-wide frames.
   const buyers = new Map<string, number>();
@@ -65,7 +67,8 @@ function world(opts: { stuckStakingRefund?: boolean; flush?: string } = {}) {
     spinGoMultipliers: new Map<string, number>(), isPrizeFormatTable: (id: string) => (scope.spinGoMultipliers as Map<string, number>).has(id),
     clubLiveTournaments: new Map<string, number>(), quickGames: new Map<string, any>(), qualifierTournaments: new Map<string, any>(),
     prizeLedger: ledger, uuidv4: () => 'INST',
-    qualifierCreditRefunds: { retryPending: async () => 0 },   // platform sweep 2 (ps-index-1-1) — the flush's step 3b
+    // Platform sweep 2 (ps-index-1-1) — the flush's last step; `stuckCreditRetry`: a master that never answers.
+    qualifierCreditRefunds: { retryPending: (o?: { force?: boolean }) => { order.push(`creditRetry:${o?.force === true}`); return opts.stuckCreditRetry ? new Promise<number>(() => {}) : Promise.resolve(0); } },
     tellTournamentCancelled: (tid: string, r: any) => told.push([tid, r.playerId]),
     refundStakesOf: (tid: string) => { stakes.push(tid); return opts.stuckStakingRefund ? new Promise(() => {}) : Promise.resolve(0); },
     refundClubTournamentEntrants: async (clubTid: number, liveId: string, entrants: any[]) => { clubRefunds.push({ clubTid, liveId, entrants }); return 'committed'; },
@@ -81,8 +84,12 @@ function world(opts: { stuckStakingRefund?: boolean; flush?: string } = {}) {
     progressionManager: { getClientProgress: (pid: string) => ({ hydrated: true, xp: 10, level: 2, achievements: [], pid }), getProgress: (pid: string) => (buyers.has(pid) ? { userId: buyers.get(pid) } : undefined) },
     socketsOfMaster: (master: string) => [{ emit: (ev: string, p: any) => masterFrames.push([master, ev, p]) }],
     io: { emit: (ev: string, p: any) => ioEmits.push([ev, p]) },
-    saveProgress: async (uid: number) => { saved.push(uid); },
-    snapshotHand() {}, flushAllHandSnapshots: async () => {},
+    saveProgress: async (uid: number) => {
+      if (opts.slowSaveMs) await new Promise((r) => setTimeout(r, opts.slowSaveMs));
+      saved.push(uid);
+      order.push(`progress:${uid}`);
+    },
+    snapshotHand() {}, flushAllHandSnapshots: async () => { order.push('snapshots'); },
     addChipsToUser: async (uid: number, amt: number) => { directCredits.push([uid, amt]); return true; },
     auditLog: (actor: string, action: string, d: any) => audits.push({ actor, action, d }),
     fetch: async () => ({ ok: true }),
@@ -92,7 +99,7 @@ function world(opts: { stuckStakingRefund?: boolean; flush?: string } = {}) {
   };
   const code = `${BROKEN}\n${IS_TOURNAMENT_RESERVATION}\n${CREDIT_SEAT}\n${RELEASE_QUALIFIER}\n${BUY_IN_GONE}\n${opts.flush ?? FLUSH}`;
   const { exports: m } = load(code, scope, '{ gracefulShutdown, shutdownFlushActive, shutdownFlushStats, creditSeatStackToWallet, buyInSocketGone }');
-  return { db, tm, tables, mk, scope, m, exits, audits, told, stakes, clubRefunds, quickRefunds, quickFinished, creditRefunds, saved, directCredits, buyers, masterFrames, ioEmits };
+  return { db, tm, tables, mk, scope, m, exits, audits, told, stakes, clubRefunds, quickRefunds, quickFinished, creditRefunds, saved, order, directCredits, buyers, masterFrames, ioEmits };
 }
 
 const S = (w: ReturnType<typeof world>) => w.scope as any;
@@ -289,6 +296,58 @@ describe('item 1 — the money that lives only in this process: entry fees, club
       expect(w.m.shutdownFlushStats.phasesCutShort).toBe(1);
       expect(w.exits).toEqual([1]);
     } finally { jest.useRealTimers(); }
+  });
+});
+
+describe('platform sweep 2 review fix-up (ps-index-1-1) — the qualifier credit retry runs LAST: a master that never answers cannot starve the progress flush', () => {
+  /** Two seated humans (both hydrated), a progress save that takes 3 s each, a credit retry that never answers. */
+  async function runFlush(flushSrc?: string) {
+    const w = world({ stuckCreditRetry: true, slowSaveMs: 3_000, ...(flushSrc ? { flush: flushSrc } : {}) });
+    const t = w.mk('cash');
+    t.sitDown(0, 'A', 4000, 'pA', false);
+    t.sitDown(1, 'B', 1500, 'pB', false);
+    S(w).authSessions.set('SA', { userId: A, username: 'a' });
+    S(w).authSessions.set('SB', { userId: B, username: 'b' });
+    S(w).playerSessions.set('SA', { socketId: 'SA', tableId: 'cash', seatIndex: 0, playerId: 'pA' });
+    S(w).playerSessions.set('SB', { socketId: 'SB', tableId: 'cash', seatIndex: 1, playerId: 'pB' });
+    let savedWhenDone: number[] | null = null;
+    const p = w.m.gracefulShutdown('SIGTERM').then(() => { savedWhenDone = [...w.saved]; });
+    for (let i = 0; i < 25 && savedWhenDone === null; i++) { await flush(); jest.advanceTimersByTime(1_000); }
+    await p;
+    return { w, savedWhenDone: savedWhenDone as number[] | null };
+  }
+
+  it('every seat\'s progress is saved and the snapshots flushed BEFORE the retry; only the retry is cut short by the budget; the process exits', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
+    try {
+      const { w, savedWhenDone } = await runFlush();
+      expect(savedWhenDone).toEqual([A, B]);
+      expect(w.order).toEqual([`progress:${A}`, `progress:${B}`, 'snapshots', 'creditRetry:true']);
+      expect(w.m.shutdownFlushStats.phasesCutShort).toBe(1);
+      expect(w.audits.find((a) => a.action === 'SHUTDOWN_FLUSH')).toBeTruthy();
+      jest.advanceTimersByTime(600);
+      expect(w.exits).toEqual([0]);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it('CONTROL — with the retry back BEFORE the progress step, the hung retry takes the whole budget and the flush ends with no progress saved', async () => {
+    const step = FLUSH.slice(FLUSH.indexOf('    // 6. Platform sweep 2 (ps-index-1-1)'), FLUSH.indexOf("    auditLog('SYSTEM', 'SHUTDOWN_FLUSH'"));
+    expect(step).toContain("await bounded('qualifier credit refunds', qualifierCreditRefunds.retryPending({ force: true }));");
+    const before = FLUSH.replace(step, '').replace('    // 4. Progress.', `${step}    // 4. Progress.`);
+    expect(before.indexOf("bounded('qualifier credit refunds'")).toBeLessThan(before.indexOf("bounded('progress'"));
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
+    try {
+      const { savedWhenDone } = await runFlush(before);
+      expect(savedWhenDone).toEqual([]);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it('wiring: the retry is the flush\'s last bounded step (after progress and the snapshots), forced', () => {
+    const run = fnSrc('async function runGracefulShutdown(');
+    const at = (s: string) => run.indexOf(s);
+    expect(at("await bounded('qualifier credit refunds', qualifierCreditRefunds.retryPending({ force: true }));")).toBeGreaterThan(at("await bounded('hand snapshots', flushAllHandSnapshots());"));
+    expect(at("await bounded('hand snapshots', flushAllHandSnapshots());")).toBeGreaterThan(at("await bounded('progress', flushProgressForShutdown(seats.progress));"));
+    expect(at("auditLog('SYSTEM', 'SHUTDOWN_FLUSH'")).toBeGreaterThan(at("await bounded('qualifier credit refunds'"));
   });
 });
 
