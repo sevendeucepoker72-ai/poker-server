@@ -13,6 +13,7 @@
  *  ps-rest-6      a referral join honors Require Approval (pending, no reward until approved).
  *  ps-rest-7      club stats and club XP are single atomic statements.
  *  ps-rest-8      a club tournament registration locks the tournament row before it counts.
+ *  crons-gap-3    a recurring table steps 1 or 7 days on the Denver calendar (DST keeps its wall time).
  *
  * clubManager runs against in-memory stand-ins; index.ts handlers are the REAL source
  * (sliced + transpiled). Names and ids are invented.
@@ -344,5 +345,53 @@ describe('ps-rest-5 — a manual Activate keeps a recurring series going', () =>
     made = null;
     await mgr.activateScheduledClubTable({ id: 42, clubId: 7 });
     expect(rescheduled).toEqual([41]);
+  });
+});
+
+describe('crons-gap-3 — a recurring club table keeps its Denver wall time across DST', () => {
+  /** rescheduleRecurring on one row, with Date.now() pinned at `nowIso`; returns the next row's scheduledTime. */
+  async function nextOf(scheduledtime: string, pattern: 'daily' | 'weekly', nowIso: string): Promise<string[]> {
+    const d = createFakePokerDb({});
+    mockDb.current = d;
+    d.scheduledTables.set(900, {
+      id: 900, clubid: 7, tableconfig: '{"name":"Tuesday Game"}', scheduledtime, recurring: 1, recurrencepattern: pattern,
+      status: 'active', createdby: OWNER, clubtableid: 12,
+    });
+    const now = jest.spyOn(Date, 'now').mockReturnValue(Date.parse(nowIso));
+    try { await clubs.rescheduleRecurring(900); } finally { now.mockRestore(); }
+    const made = [...d.scheduledTables.values()].filter((r) => r.id !== 900);
+    for (const r of made) expect(r).toMatchObject({ clubid: 7, recurring: 1, recurrencepattern: pattern, status: 'scheduled', clubtableid: 12 });
+    return made.map((r) => r.scheduledtime);
+  }
+
+  it('weekly Wed 7:30 PM MST (3-10) -> Wed 3-17 7:30 PM MDT (01:30Z), not 8:30 PM (the old 7 x 24 h step)', async () => {
+    expect(await nextOf('2027-03-11T02:30:00.000Z', 'weekly', '2027-03-11T02:31:00.000Z')).toEqual(['2027-03-18T01:30:00.000Z']);
+  });
+
+  it('daily Sat 10-31 7:30 PM MDT -> Sun 11-01 7:30 PM MST (02:30Z), not 6:30 PM', async () => {
+    expect(await nextOf('2026-11-01T01:30:00.000Z', 'daily', '2026-11-01T01:31:00.000Z')).toEqual(['2026-11-02T02:30:00.000Z']);
+  });
+
+  it('a backlog walks past now to the first FUTURE occurrence, at the same Denver wall time', async () => {
+    // Tuesdays 7:30 PM from 1-5-2027 (MST); now is Wed 3-31 6 PM MDT: Tue 3-30 has passed -> Tue 4-6 7:30 PM MDT.
+    expect(await nextOf('2027-01-06T02:30:00.000Z', 'weekly', '2027-04-01T00:00:00.000Z')).toEqual(['2027-04-07T01:30:00.000Z']);
+    // Daily, years behind: still the next 7:30 PM Denver after now.
+    expect(await nextOf('2023-06-01T01:30:00.000Z', 'daily', '2026-12-23T10:00:00.000Z')).toEqual(['2026-12-24T02:30:00.000Z']);
+  });
+
+  it('no DST change in between: the same answer as before; the seconds of the typed time are kept', async () => {
+    expect(await nextOf('2026-12-24T02:30:15.000Z', 'daily', '2026-12-24T02:31:00.000Z')).toEqual(['2026-12-25T02:30:15.000Z']);
+    expect(await nextOf('2026-07-08T01:30:00.000Z', 'weekly', '2026-07-08T01:31:00.000Z')).toEqual(['2026-07-15T01:30:00.000Z']);
+  });
+
+  it('a non-recurring row queues nothing', async () => {
+    const d = createFakePokerDb({});
+    mockDb.current = d;
+    d.scheduledTables.set(901, {
+      id: 901, clubid: 7, tableconfig: '{}', scheduledtime: '2027-03-11T02:30:00.000Z', recurring: 0, recurrencepattern: null,
+      status: 'active', createdby: OWNER, clubtableid: null,
+    });
+    await clubs.rescheduleRecurring(901);
+    expect(d.scheduledTables.size).toBe(1);
   });
 });

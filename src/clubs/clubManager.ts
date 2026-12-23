@@ -1,6 +1,7 @@
 import { getPool, findUsersByDisplayName } from '../auth/authManager';
-// Platform sweep 2 (2026-12-22, ps-rest-1) — a scheduled table's naive time is Denver wall time.
-import { denverWallTimeToMs } from '../economy/denverTime';
+// Platform sweep 2 (2026-12-22, ps-rest-1) — a scheduled table's naive time is Denver wall time;
+// crons-gap-3 — a recurring series steps on the Denver calendar.
+import { denverWallTimeToMs, denverParts, denverDateKey, addDaysToDateKey } from '../economy/denverTime';
 // 2026-10-11 (R1, ECON-3 / AUTH-7) — club views show the public display name, never users.username.
 import { publicDisplayName } from '../social/publicIdentity';
 // 2026-10-11 (.online R2, TOURNEY-14) — club tournament numbers a manager may set.
@@ -2104,15 +2105,32 @@ export async function rescheduleRecurring(id: number): Promise<void> {
   if (!row || row.recurring !== 1) return;
   const base = new Date(row.scheduledtime).getTime();
   if (isNaN(base)) return;
-  const stepMs = (row.recurrencepattern === 'weekly' ? 7 : 1) * 24 * 60 * 60 * 1000;
+  // Platform sweep 2 (2026-12-22, crons-gap-3) — the step is 1 or 7 days on the
+  // America/Denver CALENDAR, at the row's Denver wall time: the next occurrence used
+  // to be the previous UTC instant + 24 h / 7 x 24 h, so every DST change moved the
+  // table an hour (a winter 7:30 PM series opened at 8:30 PM MDT from March on).
+  const stepDays = row.recurrencepattern === 'weekly' ? 7 : 1;
+  const wall = denverParts(base);
+  const subMinuteMs = wall.ss * 1000 + (((base % 1000) + 1000) % 1000);
+  const occurrenceMs = (dateKey: string): number => {
+    const [y, m, d] = dateKey.split('-').map(Number);
+    return denverWallTimeToMs(y, m, d, wall.hh, wall.mm) + subMinuteMs;
+  };
   // 2026-07-07 review fix — advance PAST now, not just one step from the old
   // time. Otherwise a row whose scheduledTime is already in the past (server
   // downtime, or a backlog) would produce a next occurrence that is STILL in the
   // past, so the 60s sweep re-fires it every minute — spawning a spurious live
   // table each pass — until the series slowly walks forward to the present.
-  let nextMs = base + stepMs;
+  // A long backlog starts about one step before now (the same calendar occurrences, fewer walks).
   const now = Date.now();
-  while (nextMs <= now) nextMs += stepMs;
+  const behind = Math.floor((now - base) / (stepDays * 86_400_000)) - 1;
+  let dayKey = addDaysToDateKey(denverDateKey(base), stepDays * Math.max(1, behind));
+  let nextMs = occurrenceMs(dayKey);
+  while (Number.isFinite(nextMs) && nextMs <= now) {
+    dayKey = addDaysToDateKey(dayKey, stepDays);
+    nextMs = occurrenceMs(dayKey);
+  }
+  if (!Number.isFinite(nextMs)) return;
   const nextTime = new Date(nextMs).toISOString();
   // F104 (2026-10-21) — the next occurrence fires as the same club table (clubTableId).
   await pool.query(
