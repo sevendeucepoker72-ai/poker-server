@@ -5716,20 +5716,20 @@ describe('2026-12-27 — the end-of-hand window: a table break waits for it', ()
   });
 
   it("the players of a broken table fill empty and old busted seats first; a busted seat whose cards are still on TA's screen only when nothing else is left", () => {
-    // TA: 9 seats, 5 alive; a5, a6 busted EARLIER (no cards), a7, a8 busted in the hand on screen.
+    // TA: 9 seats, 5 alive; a7, a8 busted EARLIER (no cards), a5, a6 busted in the hand on screen.
     const w = world({ layout: { TA: field('a', 9, 5000, 100), TB: field('b', 2, 5000, 200) } });
-    bust(w, 'TA', [5, 6]);
+    bust(w, 'TA', [7, 8]);
     seatEveryoneLiveExcept(w, 'nobody');
     const TA = endHandWithWindow(w, 'TA');
-    for (const i of [5, 6]) TA.seats[i].holeCards = [];
-    bust(w, 'TA', [7, 8]);
-    expect(TA.seats[7].holeCards.length).toBe(2);
+    for (const i of [7, 8]) TA.seats[i].holeCards = [];
+    bust(w, 'TA', [5, 6]);
+    expect(TA.seats[5].holeCards.length).toBe(2);
     (w.tables.get('TB') as any).currentPhase = GamePhase.HandComplete;
     w.m.handleTableRebalance(w.tid);
     expect(w.tm.getTournament(w.tid)!.tableIds).toEqual(['TA']);
     expect(w.seatless()).toEqual([]);
-    expect([5, 6, 7, 8].map((i) => TA.seats[i].playerId)).toEqual(['b0', 'b1', 'a7', 'a8']);
-    expect(TA.seats[7].holeCards.length).toBe(2);                            // still there to see
+    expect([5, 6, 7, 8].map((i) => TA.seats[i].playerId)).toEqual(['a5', 'a6', 'b0', 'b1']);
+    expect(TA.seats[5].holeCards.length).toBe(2);                            // still there to see
   });
 
   it('no room but those: the break still seats everybody (a player without a seat is worse than a hidden hand)', () => {

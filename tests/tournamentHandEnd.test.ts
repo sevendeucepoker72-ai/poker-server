@@ -192,6 +192,7 @@ describe('the next hand waits for the whole window, whoever ended the hand', () 
     expect(untilDealt(w)).toBe(3000);
     expect(w.table.handNumber).toBe(2);
     expect(w.pendingAutoStartTimers.has(T)).toBe(false);
+    expect(w.m.handEndWindowStats.dealsWaited).toBe(0);   // his own path armed the right time, not the gate
   });
 
   it('a bot ends it (its path deals after 1.5 s at a cash table): the whole 3 s', () => {
@@ -203,6 +204,7 @@ describe('the next hand waits for the whole window, whoever ended the hand', () 
     w.m.executeAIAction(T, bot, { difficulty: 'medium' });
     expect(w.handOver()).toBe(true);
     expect(untilDealt(w)).toBe(3000);
+    expect(w.m.handEndWindowStats.dealsWaited).toBe(0);
   });
 
   it('a timeout ends it: the last player to act lets 20 s run out, then the whole 3 s', () => {
@@ -222,6 +224,7 @@ describe('the next hand waits for the whole window, whoever ended the hand', () 
     expect(two.table.wentToShowdown).toBe(true);
     expect(two.m.handEndWindowOf(T, two.table).ms).toBe(6000);
     expect(untilDealt(two)).toBe(6000);
+    expect(two.m.handEndWindowStats.dealsWaited).toBe(0);   // the human path armed 6 s itself (3 s at a cash table)
     const three = world();
     three.deal();
     checkDown(three);
@@ -484,17 +487,18 @@ describe('the turn clock: 20 s at a tournament table, 30 s everywhere else', () 
     expect(w.table.activeSeatIndex).not.toBe(seat);
   });
 
-  it('the wedge watchdog waits for the clock of THIS turn + 15 s: a dead clock is recovered after 35 s at a tournament table, 45 s at a cash table', () => {
-    for (const [tournament, limit] of [[true, 35_000], [false, 45_000]] as const) {
+  it('the wedge watchdog waits for the clock of THIS turn + 15 s: a dead clock is recovered at its first look past 35 s at a tournament table, past 45 s at a cash table', () => {
+    // It looks every 15 s: dealt 8 s after its start, the looks fall 7, 22, 37 and 52 s into the turn.
+    for (const [tournament, recovered] of [[true, 37_000], [false, 52_000]] as const) {
       const w = world({ tournament });
+      jest.advanceTimersByTime(8000);
       w.deal();
       const seat = w.table.activeSeatIndex;
       const started = Date.now();
       clearTimeout(w.turnTimers.get(T).timeout);          // the clock died; its entry still says when the turn began
       let movedAt = 0;
       for (let t = 0; t < 120_000 && !movedAt; t += 1000) { jest.advanceTimersByTime(1000); if (w.table.activeSeatIndex !== seat || !w.table.isHandInProgress()) movedAt = Date.now() - started; }
-      expect(movedAt).toBeGreaterThanOrEqual(limit);
-      expect(movedAt).toBeLessThanOrEqual(limit + 30_000);
+      expect({ tournament, movedAt }).toEqual({ tournament, movedAt: recovered });
     }
   });
 
