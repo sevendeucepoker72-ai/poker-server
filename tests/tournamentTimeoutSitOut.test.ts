@@ -29,6 +29,8 @@ const constOf = (name: string): number => {
   return Number(m[1].replace(/_/g, ''));
 };
 const TURN_TIMEOUT_MS = constOf('TURN_TIMEOUT_MS');
+// Owner 2026-12-27: a tournament table's full clock is 20 s (cash stays at TURN_TIMEOUT_MS).
+const TOURNAMENT_TURN_TIMEOUT_MS = constOf('TOURNAMENT_TURN_TIMEOUT_MS');
 const SHORT_MS = constOf('ABSENT_TOURNAMENT_SEAT_TURN_MS');
 
 const P = {
@@ -68,7 +70,7 @@ function world(opts: { tournament: boolean }) {
     tableManager: { getTable: (id: string) => (id === 't1' ? table : undefined) },
     tournamentTables, playerSessions, multiTableSessions, sitOutTracker, reservedSeats,
     tournamentHandStartSafety: { allAbsentAutoCalls: 0 }, challengeTables: new Map(),
-    MAX_SEATS: 9, TURN_TIMEOUT_MS, ABSENT_TOURNAMENT_SEAT_TURN_MS: SHORT_MS, DrawPhases: [], GamePhase,
+    MAX_SEATS: 9, TURN_TIMEOUT_MS, TOURNAMENT_TURN_TIMEOUT_MS, ABSENT_TOURNAMENT_SEAT_TURN_MS: SHORT_MS, DrawPhases: [], GamePhase,
     turnTimers, turnWarningTimers: new Map(), turnStartedAtMap: new Map(), turnStartedSeatMap: new Map(),
     turnStartedHandMap: new Map(), turnStartedPhaseMap: new Map(), globalTurnId: 0,
     qualifierIdOfTable: () => null,
@@ -106,7 +108,7 @@ function aliceDisconnects(w: ReturnType<typeof world>, sittingOut: boolean) {
 function nextHand(w: ReturnType<typeof world>) {
   for (let g = 0; g < 40 && w.table.isHandInProgress(); g++) {
     const a = w.table.activeSeatIndex;
-    if (a === 0) { w.m.armTurnTimer('t1'); jest.advanceTimersByTime(TURN_TIMEOUT_MS); continue; }
+    if (a === 0) { w.m.armTurnTimer('t1'); jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS); continue; }
     if (!w.table.playerCheck(a)) w.table.playerCall(a);
   }
   expect(w.table.startNewHand()).toBe(true);
@@ -146,7 +148,7 @@ describe('2026-10-26 — ONE timeout sits a tournament player out (owner: "After
   it('tournament: Alice (connected) lets her clock run out -> acted for at the FULL clock, then sat out + told (reason timeout)', () => {
     const w = world({ tournament: true });
     const acted = aliceToAct(w);
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS - 1);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS - 1);
     expect(acted()).toBe(false);                                   // the full clock, as before
     jest.advanceTimersByTime(1);
     expect(acted()).toBe(true);
@@ -163,7 +165,7 @@ describe('2026-10-26 — ONE timeout sits a tournament player out (owner: "After
   it(`…and her NEXT turn runs on the short absent clock (${SHORT_MS} ms), she stays dealt in`, () => {
     const w = world({ tournament: true });
     let acted = aliceToAct(w);
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS);
     expect(acted()).toBe(true);
     // finish the hand (Bob plays it out), deal the next, bring it to Alice
     for (let g = 0; g < 20 && w.table.isHandInProgress(); g++) {
@@ -177,7 +179,7 @@ describe('2026-10-26 — ONE timeout sits a tournament player out (owner: "After
     jest.advanceTimersByTime(SHORT_MS - 1);
     expect(acted()).toBe(false);
     jest.advanceTimersByTime(1);
-    expect(acted()).toBe(true);                                     // 3 s, not 30 s
+    expect(acted()).toBe(true);                                     // 3 s, not 20 s
     expect(w.m.tournamentTimeoutSitOutStats.satOut).toBe(1);        // already out: not counted again
     expect(w.emitted.filter(([s, ev, d]) => s === 'S-A' && ev === 'sitOutToggled' && d.reason === 'timeout')).toHaveLength(1);
   });
@@ -186,7 +188,7 @@ describe('2026-10-26 — ONE timeout sits a tournament player out (owner: "After
     const w = world({ tournament: true });
     const h = w.wireSocket('S-A');
     const acted = aliceToAct(w);
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS);
     expect(acted()).toBe(true);
     h.playerBack({ tableId: 't1' });
     expect(w.playerSessions.get('S-A').sittingOut).toBe(false);
@@ -198,7 +200,7 @@ describe('2026-10-26 — ONE timeout sits a tournament player out (owner: "After
   it('acting herself while sat out also brings her back (returnTournamentSessionFromSitOut, reason action)', () => {
     const w = world({ tournament: true });
     const acted = aliceToAct(w);
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS);
     expect(acted()).toBe(true);
     const s = w.playerSessions.get('S-A');
     w.m.returnTournamentSessionFromSitOut({ emit: (ev: string, d: any) => w.emitted.push(['S-A', ev, d]) }, s, 'action');
@@ -217,7 +219,10 @@ describe('2026-10-26 — ONE timeout sits a tournament player out (owner: "After
   it('CASH table: a timeout folds her and she is NOT sat out (unchanged)', () => {
     const w = world({ tournament: false });
     const acted = aliceToAct(w);
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS);
+    expect(w.m.currentTurnTimeoutMs('t1')).toBe(30000);            // owner 2026-12-27: only tournaments went to 20 s
+    jest.advanceTimersByTime(TURN_TIMEOUT_MS - 1);
+    expect(acted()).toBe(false);
+    jest.advanceTimersByTime(1);
     expect(acted()).toBe(true);
     expect(w.playerSessions.get('S-A').sittingOut).toBe(false);
     expect(w.emitted.filter(([, ev]) => ev === 'sitOutToggled')).toEqual([]);
@@ -228,7 +233,7 @@ describe('2026-10-26 — ONE timeout sits a tournament player out (owner: "After
     const w = world({ tournament: true });
     w.playerSessions.delete('S-A');
     const acted = aliceToAct(w);
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS);
     expect(acted()).toBe(true);
     expect(w.m.tournamentTimeoutSitOutStats.satOut).toBe(0);
     expect(w.emitted.filter(([, ev]) => ev === 'sitOutToggled')).toEqual([]);
@@ -251,7 +256,7 @@ describe('2026-10-26 review fix-ups — the short clock from the VERY next turn,
     w.table.on('turnChanged', () => w.m.armTurnTimer('t1'));   // as production (table listener)
     aliceBigBlindWithFreeCheck(w);
     w.m.armTurnTimer('t1');
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS);                    // her pre-flop clock runs out: checked
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS);                    // her pre-flop clock runs out: checked
     expect(w.table.currentPhase).toBe(GamePhase.Flop);
     expect(w.table.activeSeatIndex).toBe(0);                      // first to act on the flop
     expect(w.playerSessions.get('S-A').sittingOut).toBe(true);
@@ -260,7 +265,7 @@ describe('2026-10-26 review fix-ups — the short clock from the VERY next turn,
     jest.advanceTimersByTime(SHORT_MS - 1);
     expect(w.table.currentPhase === GamePhase.Flop && w.table.activeSeatIndex === 0).toBe(true);
     jest.advanceTimersByTime(1);
-    expect(w.table.activeSeatIndex).toBe(1);                      // checked for her at 3 s, not 30 s
+    expect(w.table.activeSeatIndex).toBe(1);                      // checked for her at 3 s, not 20 s
   });
 
   it('CONTROL — handed back a turn ALREADY on the short clock (Back to Lobby keep, handsRemaining 0): not re-armed, not counted', () => {
@@ -282,7 +287,7 @@ describe('2026-10-26 review fix-ups — the short clock from the VERY next turn,
   it('CONTROL — the timeout hands the turn to someone else: nothing is re-armed', () => {
     const w = world({ tournament: true });
     const acted = aliceToAct(w);
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS);
     expect(acted()).toBe(true);
     if (w.table.isHandInProgress()) expect(w.table.activeSeatIndex).not.toBe(0);
     expect(w.m.tournamentTimeoutSitOutStats.shortClockRearmed).toBe(0);
@@ -291,7 +296,7 @@ describe('2026-10-26 review fix-ups — the short clock from the VERY next turn,
   it('sat out by a timeout, then her socket drops: her reservation keeps the SHORT clock (was: full clock for 20 hands)', () => {
     const w = world({ tournament: true });
     const acted = aliceToAct(w);
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS);
     expect(acted()).toBe(true);
     aliceDisconnects(w, true);                                    // reserveSeatForDeparture snapshots sittingOut: true
     expect(w.m.isAbsentTournamentSeatPastHandLimit('t1', 0)).toBe(true);
@@ -308,7 +313,7 @@ describe('2026-10-26 review fix-ups — the short clock from the VERY next turn,
     const { r } = aliceDisconnects(w, false);
     expect(w.m.isAbsentTournamentSeatPastHandLimit('t1', 0)).toBe(false);
     const acted = aliceToAct(w);
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS - 1);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS - 1);
     expect(acted()).toBe(false);
     jest.advanceTimersByTime(1);
     expect(acted()).toBe(true);
@@ -336,20 +341,20 @@ describe('2026-10-26 review fix-ups — the short clock from the VERY next turn,
     expect(old.sittingOut).toBe(false);
   });
 
-  it("the countdown shows the clock the turn is really on: 3 s while she is away, 30 s after I'm back or for anyone else", () => {
+  it("the countdown shows the clock the turn is really on: 3 s while she is away, 20 s after I'm back or for anyone else", () => {
     const w = world({ tournament: true });
     const h = w.wireSocket('S-A');
-    expect(w.m.currentTurnTimeoutMs('t1')).toBe(TURN_TIMEOUT_MS);   // no turn armed
+    expect(w.m.currentTurnTimeoutMs('t1')).toBe(TOURNAMENT_TURN_TIMEOUT_MS);   // no turn armed
     w.wireSocket('S-B');
     let acted = aliceToAct(w);
-    expect(w.m.currentTurnTimeoutMs('t1')).toBe(TURN_TIMEOUT_MS);   // she plays: full clock
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS);
+    expect(w.m.currentTurnTimeoutMs('t1')).toBe(TOURNAMENT_TURN_TIMEOUT_MS);   // she plays: full clock
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS);
     expect(acted()).toBe(true);
     nextHand(w);
     acted = aliceToAct(w);
     expect(w.m.currentTurnTimeoutMs('t1')).toBe(SHORT_MS);          // sat out: the 3 s she really has
     h.playerBack({ tableId: 't1' });
-    expect(w.m.currentTurnTimeoutMs('t1')).toBe(TURN_TIMEOUT_MS);   // back: the fire-time re-check gives her the rest of 30 s
+    expect(w.m.currentTurnTimeoutMs('t1')).toBe(TOURNAMENT_TURN_TIMEOUT_MS);   // back: the fire-time re-check gives her the rest of 20 s
     jest.advanceTimersByTime(SHORT_MS);
     expect(acted()).toBe(false);
     expect(w.turnTimers.get('t1')).toMatchObject({ short: false });

@@ -30,6 +30,8 @@ const constOf = (name: string): number => {
   return Number(m[1].replace(/_/g, ''));
 };
 const TURN_TIMEOUT_MS = constOf('TURN_TIMEOUT_MS');
+// Owner 2026-12-27: a tournament table's full clock is 20 s (cash stays at TURN_TIMEOUT_MS).
+const TOURNAMENT_TURN_TIMEOUT_MS = constOf('TOURNAMENT_TURN_TIMEOUT_MS');
 const ABSENT_TOURNAMENT_SEAT_TURN_MS = constOf('ABSENT_TOURNAMENT_SEAT_TURN_MS');
 
 const P = {
@@ -60,7 +62,7 @@ function world(opts: { tournament: boolean; over?: Partial<typeof P> }) {
   const scope: Record<string, unknown> = {
     tableManager: { getTable: (id: string) => (id === 't1' ? table : undefined) },
     tournamentTables, playerSessions, sitOutTracker, reservedSeats, tournamentHandStartSafety, challengeTables: new Map(),
-    MAX_SEATS: 9, TURN_TIMEOUT_MS, ABSENT_TOURNAMENT_SEAT_TURN_MS, DrawPhases: [], GamePhase,
+    MAX_SEATS: 9, TURN_TIMEOUT_MS, TOURNAMENT_TURN_TIMEOUT_MS, ABSENT_TOURNAMENT_SEAT_TURN_MS, DrawPhases: [], GamePhase,
     turnTimers: new Map(), turnWarningTimers: new Map(), turnStartedAtMap: new Map(), turnStartedSeatMap: new Map(),
     turnStartedHandMap: new Map(), turnStartedPhaseMap: new Map(), globalTurnId: 0,
     broadcastGameState() {}, scheduleAIAction() {}, log: { debug() {}, info() {} },
@@ -133,7 +135,7 @@ describe('P-j (round 6) — sitting out on a TOURNAMENT table never takes the se
     return { acted, actions };
   }
 
-  it(`her turn is acted for on the SHORT absent clock (${ABSENT_TOURNAMENT_SEAT_TURN_MS}ms, not ${TURN_TIMEOUT_MS}ms), as P-i says (Bob is present: check when free, else fold)`, () => {
+  it(`her turn is acted for on the SHORT absent clock (${ABSENT_TOURNAMENT_SEAT_TURN_MS}ms, not ${TOURNAMENT_TURN_TIMEOUT_MS}ms), as P-i says (Bob is present: check when free, else fold)`, () => {
     const w = world({ tournament: true });
     w.aliceSitsOut();
     expect(w.m.tournamentSeatSitsOut('t1', 0)).toBe(true);
@@ -154,7 +156,7 @@ describe('P-j (round 6) — sitting out on a TOURNAMENT table never takes the se
     w.playerSessions.get('S-A').sittingOut = false;                           // 'sitOut' toggled back / 'playerBack'
     jest.advanceTimersByTime(ABSENT_TOURNAMENT_SEAT_TURN_MS);
     expect(acted()).toBe(false);
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS - 1000 - ABSENT_TOURNAMENT_SEAT_TURN_MS - 1);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS - 1000 - ABSENT_TOURNAMENT_SEAT_TURN_MS - 1);
     expect(acted()).toBe(false);
     jest.advanceTimersByTime(1);
     expect(acted()).toBe(true);
@@ -168,7 +170,7 @@ describe('P-j (round 6) — sitting out on a TOURNAMENT table never takes the se
     const { acted } = aliceToAct(w);
     jest.advanceTimersByTime(ABSENT_TOURNAMENT_SEAT_TURN_MS);
     expect(acted()).toBe(false);
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS - ABSENT_TOURNAMENT_SEAT_TURN_MS);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS - ABSENT_TOURNAMENT_SEAT_TURN_MS);
     expect(acted()).toBe(true);
   });
 });
@@ -207,7 +209,7 @@ describe('round 6 — a seat that acts LAST on one street and FIRST on the next 
     expect(P.armTurnTimer).toContain(STREET);
     const w = bigBlindToFlop({ armTurnTimer: P.armTurnTimer.replace(STREET, '    const seatChanged = priorSeatForStart !== activeSeat || handChanged;') });
     expect(w.table.activeSeatIndex).toBe(0);                                  // still Alice, still the flop
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS * 2);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS * 2);
     expect(w.table.activeSeatIndex).toBe(0);
   });
 });

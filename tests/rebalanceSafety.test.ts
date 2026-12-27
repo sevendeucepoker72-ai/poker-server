@@ -52,6 +52,8 @@ import { cleanReason, NO_REASON_TEXT } from '../src/auth/localBanMirror';
 import { OmahaTable } from '../src/game/variants/OmahaTable';
 import { SevenStudTable } from '../src/game/variants/SevenStudTable';
 import { SRC, slice, fnSrc, handlerSrc, load, flush, deferred, SEAT_TEARDOWN_SRC, SEAT_SESSION_FOR_SRC, SEAT_RESTORE_SRC, JOIN_PRECHECK_SRC } from './helpers/indexSource';
+// 2026-12-27 — the end-of-hand window (its arithmetic, real).
+import { handEndLeftMs, openHandEndWindow, runoutFromBoard } from '../src/game/handEndWindow';
 // 2026-10-22 — the overflow-table manifest lock (C9).
 import fs from 'fs';
 import path from 'path';
@@ -63,6 +65,8 @@ const P = {
   absentSeatMasterId: fnSrc('function absentSeatMasterId('),
   brokenTables: slice('const brokenTournamentTables = new Map', 'brokenTournamentTables.has(tableId);\n}\n'),
   isTournamentReservation: fnSrc('function isTournamentReservation('),
+  // 2026-12-27 — the end-of-hand window. No record is made unless a test notes one (noteHandEndWindow).
+  handEndWindow: slice('// ===== End-of-hand window (owner 2026-12-27) =====', '// ===== end end-of-hand window =====\n'),
   gateState: slice('const playGateHandStart = {', '\n}\n'),
   rebalanceIsHeld: fnSrc('function tournamentRebalanceIsHeld('),
   releaseRebalance: fnSrc('function releaseTournamentRebalance('),
@@ -161,6 +165,7 @@ function compile(over: Partial<typeof P> = {}): string {
 ${p.absentIds}
 ${p.absentSeatMasterId}
 ${p.brokenTables}
+${p.handEndWindow}
 ${p.isTournamentReservation}
 ${p.gateState}
 ${p.rebalanceIsHeld}
@@ -261,7 +266,7 @@ function world(opts: {
     // no qualifier here, so a room copy's ids are opaque tokens (createHmac / randomBytes real).
     qualifierOfTournament: () => null, qualifierEngineTournamentIds: new Set<string>(), createHmac, randomBytes,
     tableManager: { getTable: (id: string) => tables.get(id), removeTable: (id: string) => tables.delete(id) },
-    DEFAULT_BLIND_LEVELS, GamePhase,
+    DEFAULT_BLIND_LEVELS, GamePhase, handEndLeftMs, openHandEndWindow, runoutFromBoard,
     reservedSeats, playerSessions, authSessions, multiTableSessions, spectators, aiProfiles: new Map(),
     tableProgressListeners: new Set(), sitOutTracker: new Map(), pendingSeatRemovalAfterHand: new Map(),
     pendingAutoStartTimers, scheduleAutoStart: (id: string) => { scheduled.push(id); },
@@ -315,6 +320,7 @@ function world(opts: {
     detachSocketFromOtherTables, tableViewDetaches, disqualifyAwayTournamentEntriesOnAdminRemoval,
     finishedTournamentRecords, tournamentFinishedNotices,
     qualifierOverflowTables, qualifierOverflow, serviceQualifierOverflowTables, startFreshTournamentTable, feedLoneQualifierTable,
+    noteHandEndWindow, handEndWindowOf, handEndWindowLeftMs, handEndWindowStats, handEndWindows,
   }`);
   m.registerEvents(tid);
   for (const [id, t] of tables) {
@@ -5583,6 +5589,184 @@ s2x.tableHoldForState = tournamentTableHoldForState;
       expect({ tok, listed: manifest.includes(tok), inSource: SRC.includes(tok) }).toEqual({ tok, listed: true, inSource: true });
     }
   });
+
+  // Owner 2026-12-27 — the end-of-hand window: a player is never moved off a table whose finished
+  // hand is still on screen; the pre-deal passes (sweep, resume, round start) skip it as a source.
+  it('2026-12-27 — [9,2]: while TA\'s finished hand is on screen neither the short-table fill nor the balance takes anybody from it (sweep, pre-deal pass, a second boundary); when it is over its own boundary moves them as before', async () => {
+    const x = bal({ layout: { TA: field('a', 9, 5000, 100), TB: field('b', 2, 5000, 200) } });
+    handOn(x.t('TA'));
+    handOn(x.t('TB'));
+    x.w.m.noteHandEndWindow('TA', x.t('TA'));
+    expect(x.w.m.handEndWindowLeftMs('TA')).toBe(3000);
+    const total = x.w.chipsInPlay();
+    x.s2x.sweep();
+    expect(x.s2x.fillNow(x.w.tid, 'sweep')).toBe(0);
+    expect(x.s2x.balanceNow(x.w.tid)).toBe(0);
+    expect(x.s2x.balance(x.w.tid, 'TA', x.t('TA'))).toBe(false);
+    await boundary(x, 'TA');                                                 // the gate: nothing at all happens there
+    expect(x.counts()).toEqual([9, 2]);
+    expect(x.t('TA').handNumber).toBe(1);
+    jest.advanceTimersByTime(3000);
+    await boundary(x, 'TA');
+    expect(x.counts()).toEqual([6, 5]);
+    expect(x.t('TA').handNumber).toBe(2);
+    invariants(x, ['TA', 'TB'], total);
+  });
+
+  it('2026-12-27 — a mover never gets a busted seat whose cards are still on the target\'s screen: the next free seat, else the next pass', async () => {
+    const x = bal({ layout: { TA: field('a', 9, 5000, 100), TB: field('b', 6, 5000, 200) } });
+    handOn(x.t('TA'));
+    handOn(x.t('TB'));
+    x.w.m.noteHandEndWindow('TB', x.t('TB'));
+    // b0 and b1 lost the hand on TB's screen (dealt in, 0 chips, eliminated) and sit in its first seats.
+    const TB = x.t('TB');
+    const players = x.w.tm.getTournament(x.w.tid)!.players;
+    for (const i of [0, 1]) {
+      TB.seats[4].chipCount += TB.seats[i].chipCount;
+      TB.seats[i].chipCount = 0;
+      TB.seats[i].eliminated = true;
+      const p = players.find((q) => q.playerId === `b${i}`)!;
+      p.eliminated = true;
+      p.finishPosition = 15 - i;
+      expect(TB.seats[i].holeCards.length).toBe(2);
+    }
+    await boundary(x, 'TA');
+    expect(x.counts()).toEqual([8, 5]);
+    expect(TB.seats[0].playerId).toBe('b0');                                 // untouched
+    expect(TB.seats[1].playerId).toBe('b1');
+    expect(TB.seats[6]).toMatchObject({ state: 'occupied', playerId: 'a3' });
+    jest.advanceTimersByTime(3000);                                          // TB's window is over: its first busted seat is free again
+    x.s2x.balance(x.w.tid, 'TA', x.t('TA'));
+    if (x.t('TA').currentPhase !== GamePhase.HandComplete) foldOut(x.t('TA'));
+    x.s2x.balance(x.w.tid, 'TA', x.t('TA'));
+    expect(x.counts()).toEqual([7, 6]);
+    expect(TB.seats[0].playerId).not.toBe('b0');
+  });
+});
+
+/**
+ * Owner 2026-12-27 ("the end of hand thing is sometimes way too fast and people can't see what
+ * happened") — a table whose finished hand is still on screen (the end-of-hand window) is treated
+ * like a mid-hand one: not broken, nobody moved off it, no seat with cards on screen given away.
+ * The hand itself is settled at once: busts, places and prizes never wait.
+ */
+describe('2026-12-27 — the end-of-hand window: a table break waits for it', () => {
+  /** `id` plays one real hand, folded out; its window opens (3 s: someone is there). */
+  function endHandWithWindow(w: ReturnType<typeof world>, id: string): PokerTable {
+    const t = w.tables.get(id)!;
+    expect(t.startNewHand()).toBe(true);
+    foldOut(t);
+    expect(t.currentPhase).toBe(GamePhase.HandComplete);
+    w.m.noteHandEndWindow(id, t);
+    return t;
+  }
+
+  it("another table's bust wants to break TB 1 s into TB's window: deferred, everybody stays; TB's own next step breaks it when the window is over, not before", () => {
+    const w = world({ layout: { TA: field('a', 5, 5000, 100), TB: field('b', 4, 5000, 200) } });
+    seatEveryoneLiveExcept(w, 'nobody');
+    const TB = endHandWithWindow(w, 'TB');
+    const total = w.chipsInPlay();
+    expect(w.m.handEndWindowLeftMs('TB')).toBe(3000);
+    jest.advanceTimersByTime(1000);
+    w.m.handleTableRebalance(w.tid);                                         // TA's bust / the 5 s sweep
+    w.m.handleTableRebalance(w.tid);
+    expect(w.tm.getTournament(w.tid)!.tableIds).toEqual(['TA', 'TB']);
+    expect(TB.seats.filter((s) => s.state === 'occupied')).toHaveLength(4);
+    expect(w.m.tournamentBreaksAwaitingHandEnd.get('TB')).toBe(w.tid);
+    expect(w.m.handEndWindowStats).toMatchObject({ breaksWaited: 1, errors: 0 });   // one table, one wait
+    expect(w.scheduled).toContain('TB');                                     // its next step is armed
+    // A stray timer / 'Deal now' inside the window: no break, no deal.
+    w.m.autoStartNextHand('TB');
+    expect(w.tm.getTournament(w.tid)!.tableIds).toEqual(['TA', 'TB']);
+    expect(TB.handNumber).toBe(1);
+    jest.advanceTimersByTime(2000);
+    w.m.autoStartNextHand('TB');
+    expect(w.tm.getTournament(w.tid)!.tableIds).toEqual(['TA']);
+    expect(w.m.brokenTournamentTables.has('TB')).toBe(true);
+    expect(w.seatless()).toEqual([]);
+    expect(w.couldNotPlace()).toEqual([]);
+    expect(w.chipsInPlay()).toBe(total);
+    expect(TB.handNumber).toBe(1);                                           // a broken table never deals again
+    // Its record leaves with the table (removed 5 s after the break).
+    expect(w.m.handEndWindows.has('TB')).toBe(true);
+    jest.advanceTimersByTime(5000);
+    expect(w.tables.has('TB')).toBe(false);
+    expect(w.m.handEndWindows.has('TB')).toBe(false);
+  });
+
+  it('CONTROL — without the window the same rebalance breaks TB at once (the behaviour before 2026-12-27)', () => {
+    const w = world({ layout: { TA: field('a', 5, 5000, 100), TB: field('b', 4, 5000, 200) } });
+    seatEveryoneLiveExcept(w, 'nobody');
+    const TB = w.tables.get('TB')!;
+    expect(TB.startNewHand()).toBe(true);
+    foldOut(TB);
+    w.m.handleTableRebalance(w.tid);
+    expect(w.tm.getTournament(w.tid)!.tableIds).toEqual(['TA']);
+  });
+
+  it('nobody there (no live session, no watcher): the break waits 1.5 s only', () => {
+    const w = world({ layout: { TA: field('a', 5, 5000, 100), TB: field('b', 4, 5000, 200) } });
+    endHandWithWindow(w, 'TB');
+    expect(w.m.handEndWindowLeftMs('TB')).toBe(1500);
+    w.m.handleTableRebalance(w.tid);
+    expect(w.tm.getTournament(w.tid)!.tableIds).toEqual(['TA', 'TB']);
+    jest.advanceTimersByTime(1500);
+    w.m.autoStartNextHand('TB');
+    expect(w.tm.getTournament(w.tid)!.tableIds).toEqual(['TA']);
+  });
+
+  it("the players of a broken table fill empty and old busted seats first; a busted seat whose cards are still on TA's screen only when nothing else is left", () => {
+    // TA: 9 seats, 5 alive; a5, a6 busted EARLIER (no cards), a7, a8 busted in the hand on screen.
+    const w = world({ layout: { TA: field('a', 9, 5000, 100), TB: field('b', 2, 5000, 200) } });
+    bust(w, 'TA', [5, 6]);
+    seatEveryoneLiveExcept(w, 'nobody');
+    const TA = endHandWithWindow(w, 'TA');
+    for (const i of [5, 6]) TA.seats[i].holeCards = [];
+    bust(w, 'TA', [7, 8]);
+    expect(TA.seats[7].holeCards.length).toBe(2);
+    (w.tables.get('TB') as any).currentPhase = GamePhase.HandComplete;
+    w.m.handleTableRebalance(w.tid);
+    expect(w.tm.getTournament(w.tid)!.tableIds).toEqual(['TA']);
+    expect(w.seatless()).toEqual([]);
+    expect([5, 6, 7, 8].map((i) => TA.seats[i].playerId)).toEqual(['b0', 'b1', 'a7', 'a8']);
+    expect(TA.seats[7].holeCards.length).toBe(2);                            // still there to see
+  });
+
+  it('no room but those: the break still seats everybody (a player without a seat is worse than a hidden hand)', () => {
+    const w = world({ layout: { TA: field('a', 9, 5000, 100), TB: field('b', 2, 5000, 200) } });
+    seatEveryoneLiveExcept(w, 'nobody');
+    const TA = endHandWithWindow(w, 'TA');
+    bust(w, 'TA', [7, 8]);
+    (w.tables.get('TB') as any).currentPhase = GamePhase.HandComplete;
+    w.m.handleTableRebalance(w.tid);
+    expect(w.tm.getTournament(w.tid)!.tableIds).toEqual(['TA']);
+    expect(w.seatless()).toEqual([]);
+    expect([7, 8].map((i) => TA.seats[i].playerId)).toEqual(['b0', 'b1']);
+  });
+
+  it("a player's 'startHand' inside the window deals nothing (the REAL handler); after it, it deals", async () => {
+    const w = world({ layout: { TA: field('a', 6, 5000, 100), TB: field('b', 6, 5000, 200) } });
+    seatEveryoneLiveExcept(w, 'nobody');
+    const TA = endHandWithWindow(w, 'TA');
+    const s = w.wireSocket('S-a0');
+    await s.handlers.startHand({});
+    expect(TA.handNumber).toBe(1);
+    jest.advanceTimersByTime(3000);
+    await s.handlers.startHand({});
+    expect(TA.handNumber).toBe(2);
+  });
+
+  it('places never wait: the bust check of the hand on screen runs inside the window', async () => {
+    const w = world({ layout: { TA: field('a', 6, 5000, 100), TB: field('b', 6, 5000, 200) }, scope: persistenceScope(null) });
+    seatEveryoneLiveExcept(w, 'nobody');
+    const TA = endHandWithWindow(w, 'TA');
+    TA.seats[0].chipCount += TA.seats[5].chipCount;
+    TA.seats[5].chipCount = 0;
+    await w.m.handleHandComplete('TA', [{ seatIndex: 0, amount: 1 }]);
+    expect(w.m.handEndWindowLeftMs('TA')).toBe(3000);
+    expect(w.tm.getTournament(w.tid)!.players.find((p) => p.playerId === 'a5')).toMatchObject({ eliminated: true, finishPosition: 12 });
+    expect(w.tm.getAliveCount(w.tid)).toBe(11);
+  });
 });
 
 // ═══════════════════════ 2026-10-24 — H: HAND-FOR-HAND at the qualifier seat bubble ══
@@ -6884,5 +7068,66 @@ hx.short = tournamentShortTableHolds;
     expect(x.hx.clock(x.w.tid)).toEqual({});
     expect(x.hx.health()).toMatchObject({ noticesQuiet: { on: 1, off: 0 } });
     expect(x.hx.stats).toMatchObject({ errors: 0 });
+  });
+
+  // Owner 2026-12-27 — the end-of-hand window: a round's busts are placed and told at once; the next
+  // round starts for every table together when no table has a finished hand on screen any more.
+  it('2026-12-27 — the next round waits for the LAST open window, then deals every table once (its own boundary, or the sweep alone)', async () => {
+    for (const via of ['boundary', 'sweep'] as const) {
+      const x = hfh();
+      await toRound1(x);
+      await endHand(x, 'TA');
+      x.w.m.noteHandEndWindow('TA', x.t('TA'));                              // TA: on screen until 3 s
+      x.w.m.autoStartNextHand('TA');                                         // the gate: re-armed, nothing else
+      jest.advanceTimersByTime(1000);
+      await endHand(x, 'TB');
+      x.w.m.noteHandEndWindow('TB', x.t('TB'));                              // TB: on screen until 4 s
+      x.w.m.autoStartNextHand('TB');
+      await flush();
+      x.hx.serviceAll();                                                     // the 5 s sweep, inside both windows
+      await flush();
+      expect(x.lines('qualifier_hand_for_hand_round')).toHaveLength(1);
+      jest.advanceTimersByTime(2000);                                        // 3 s: TA's window is over, TB's is not
+      x.w.scheduled.length = 0;
+      x.w.m.autoStartNextHand('TA');
+      await flush();
+      x.hx.serviceAll();
+      await flush();
+      expect(x.lines('qualifier_hand_for_hand_round')).toHaveLength(1);
+      expect(x.w.scheduled).toEqual([]);
+      expect([x.t('TA').handNumber, x.t('TB').handNumber]).toEqual([1, 1]);
+      jest.advanceTimersByTime(1000);                                        // 4 s: both over
+      if (via === 'boundary') x.w.m.autoStartNextHand('TB'); else x.hx.serviceAll();
+      await flush();
+      expect(x.lines('qualifier_hand_for_hand_round')).toHaveLength(2);
+      expect(runScheduled(x)).toEqual(['TA', 'TB']);
+      expect([x.t('TA').handNumber, x.t('TB').handNumber]).toEqual([2, 2]);
+      expect(x.hx.stats).toMatchObject({ rounds: 2, errors: 0, watchdogReleases: 0 });
+    }
+  });
+
+  it('2026-12-27 — the bust that ends hand-for-hand is placed and told inside the open windows; then each table deals at the end of its OWN window', async () => {
+    const x = hfh();
+    await toRound1(x);
+    await endHand(x, 'TA', ['a5']);
+    x.w.m.noteHandEndWindow('TA', x.t('TA'));                                // until 3 s
+    jest.advanceTimersByTime(1000);
+    await endHand(x, 'TB');
+    x.w.m.noteHandEndWindow('TB', x.t('TB'));                                // until 4 s
+    x.w.scheduled.length = 0;
+    x.hx.serviceAll();
+    await flush();
+    expect(x.tp('a5')).toMatchObject({ eliminated: true, finishPosition: 11 });
+    expect(roomBusts(x, 'a5').length).toBeGreaterThan(0);
+    expect(x.w.m.handEndWindowLeftMs('TA')).toBe(2000);
+    for (const id of ['TA', 'TB']) x.w.m.autoStartNextHand(id);              // whatever the release kicked: the gate holds both
+    expect([x.t('TA').handNumber, x.t('TB').handNumber]).toEqual([1, 1]);
+    jest.advanceTimersByTime(2000);
+    for (const id of ['TA', 'TB']) x.w.m.autoStartNextHand(id);
+    expect([x.t('TA').handNumber, x.t('TB').handNumber]).toEqual([2, 1]);
+    jest.advanceTimersByTime(1000);
+    x.w.m.autoStartNextHand('TB');
+    expect([x.t('TA').handNumber, x.t('TB').handNumber]).toEqual([2, 2]);
+    expect(x.hx.stats).toMatchObject({ errors: 0, watchdogReleases: 0 });
   });
 });

@@ -751,6 +751,7 @@ function qualWorld() {
     tableManager: { getTable: () => undefined },
     qualifierWindows, qualifierStatusOf, seatsForTopWith, qualifierStructure, QUALIFIER_BASE_STACK,
     QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, qualifiedPlayers: new Map(), qualifierEventConfig, qualifierLateRegCloseRule,
+    TOURNAMENT_TURN_TIMEOUT_MS: 20000,   // owner 2026-12-27 - the item says turnSeconds, built from the clock
     registrantNamesOf, qualifierResultsPointer, publicNameOf, createHash,
     onlineLeagueStats: { listRequests: 0 },
     app: { get: (p: string, fn: any) => { routes.set(p, fn); } },
@@ -807,6 +808,7 @@ describe('index.ts (REAL) — the qualifier lobby list: registrantNames + the re
     // The anonymous REST list / item: the pointer, never names.
     const restItem = w.rest('/api/qualifier-tournaments').tournaments[0];
     expect(restItem).toMatchObject({ qualifierId: 'W1', resultsTournamentId: null, resultsQualifierId: null });
+    expect(restItem.turnSeconds).toBe(20);                                    // owner 2026-12-27: 20 seconds a turn, not 30
     expect(restItem).not.toHaveProperty('registrantNames');
     const restOne = w.rest('/api/qualifier-tournaments/:qualifierId', { qualifierId: 'W1' }).tournament;
     expect(restOne).toMatchObject({ qualifierId: 'W1', resultsTournamentId: null });

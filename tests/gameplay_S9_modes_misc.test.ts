@@ -93,6 +93,7 @@ describe('F49 — All-In or Fold holds the BOTS to the format too', () => {
         tableManager: { getTable: () => table }, decideAction, PlayerAction, GamePhase,
         broadcastGameState() {}, scheduleAIAction() {}, clearHandSnapshot: async () => {}, autoStartNextHand() {},
         pendingAutoStartTimers: new Map(), console: quiet, allInOrFoldTables: new Set(aof ? ['aof'] : []),
+        handEndWindowLeftMs: () => 0,   // no tournament table here: no end-of-hand window (owner 2026-12-27)
       }, 'executeAIAction');
       let stuck = 0;
       for (let h = 0; h < hands; h++) {

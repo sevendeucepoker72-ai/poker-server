@@ -2937,3 +2937,15 @@ mirrorCatchUp
 # Health r2Play.qualifiers.fairnessHold.privateEntriesServed. Pinned by tests/cashSeedsPrivate.test.ts.
 seedPrivate: true
 privateEntriesServed
+# 2026-12-27 (owner: "The turn timer needs to be changed to 20 seconds instead of 30 - the end of hand
+# thing is sometimes way too fast and people can't see what happened"; AGENT rules 57 / 58) - TOURNAMENT
+# tables only: a 20 s turn clock, and a finished hand that stays on screen before the next deal, a table
+# break or a move off the table (handEndMs / runoutFrom / runoutStepMs in every game state). Cash and
+# quick tables keep 30 s and 1.5 / 3 s. Hand records: endedAt, tableName, tournamentName, buttonSeat,
+# runoutFrom and winners[].bestFive (only next to hole cards the same record shows). Pinned by
+# tests/handEndWindow, tournamentHandEnd, handRecordFields and rebalanceSafety ("2026-12-27").
+TOURNAMENT_TURN_TIMEOUT_MS = 20000
+noteHandEndWindow(tableId, table)
+stateObj.handEndMs
+hand_end_window_failed
+winnersOfRecord(handHistory)

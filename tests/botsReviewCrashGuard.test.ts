@@ -107,6 +107,7 @@ function world(table: PokerTable, opts: WorldOpts = {}) {
     broadcastGameState: (id: string) => { if (opts.broadcast) opts.broadcast(id); },
     clearHandSnapshot: async () => {}, pendingAutoStartTimers, fastModeTables: new Map(), tableWantsFastBots: () => false,
     getThinkingDelay, TURN_TIMEOUT_MS: 30000, drawClockStart: () => now, armAbsentDrawerStandPat: () => {},
+    handEndWindowLeftMs: () => 0,   // cash tables: no end-of-hand window (owner 2026-12-27)
     studDrawKindOf, chooseBotDiscards, Sentry: null,
     setTimeout: setTimeoutF, clearTimeout: clearTimeoutF,
     console: { log() {}, warn() {}, error: (m: unknown) => errors.push(String(m)) },

@@ -21,6 +21,8 @@ const constOf = (name: string): number => {
   return Number(m[1].replace(/_/g, ''));
 };
 const TURN_TIMEOUT_MS = constOf('TURN_TIMEOUT_MS');
+// Owner 2026-12-27: a tournament table's full clock is 20 s (cash stays at TURN_TIMEOUT_MS).
+const TOURNAMENT_TURN_TIMEOUT_MS = constOf('TOURNAMENT_TURN_TIMEOUT_MS');
 
 function table(n = 2, chips = 5000): PokerTable {
   const t = new PokerTable({ tableId: 't1', tableName: 't1', smallBlind: 25, bigBlind: 50, minBuyIn: 100, maxBuyIn: 100000, maxPlayers: 9 } as any);
@@ -92,7 +94,7 @@ describe("F3 — index.ts: the server's action for a seat is stamped (autoActFor
       tableManager: { getTable: (id: string) => (id === 't1' ? t : undefined) },
       tournamentTables, brokenTournamentTables: new Map(), playerSessions, sitOutTracker: new Map(), reservedSeats: new Map(),
       tournamentHandStartSafety: { allAbsentAutoCalls: 0 }, challengeTables: new Map(), MAX_SEATS: 9,
-      TURN_TIMEOUT_MS, ABSENT_TOURNAMENT_SEAT_TURN_MS: 3000, DrawPhases: [], GamePhase,
+      TURN_TIMEOUT_MS, TOURNAMENT_TURN_TIMEOUT_MS, ABSENT_TOURNAMENT_SEAT_TURN_MS: 3000, DrawPhases: [], GamePhase,
       turnTimers: new Map(), turnWarningTimers: new Map(), turnStartedAtMap: new Map(), turnStartedSeatMap: new Map(),
       turnStartedHandMap: new Map(), turnStartedPhaseMap: new Map(), globalTurnId: 0,
       broadcastGameState() {}, scheduleAIAction() {}, log: { debug() {}, info() {} },

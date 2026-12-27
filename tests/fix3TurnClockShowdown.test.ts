@@ -139,6 +139,8 @@ const constOf = (name: string): number => {
   return Number(m[1].replace(/_/g, ''));
 };
 const TURN_TIMEOUT_MS = constOf('TURN_TIMEOUT_MS');
+// Owner 2026-12-27: a tournament table's full clock is 20 s (cash stays at TURN_TIMEOUT_MS).
+const TOURNAMENT_TURN_TIMEOUT_MS = constOf('TOURNAMENT_TURN_TIMEOUT_MS');
 const SHORT_MS = constOf('ABSENT_TOURNAMENT_SEAT_TURN_MS');
 const P = {
   broken: slice('const brokenTournamentTables = new Map', 'brokenTournamentTables.has(tableId);\n}\n'),
@@ -166,7 +168,7 @@ function tournamentWorld(opts: { broadcast?: () => void } = {}) {
     tableManager: { getTable: (id: string) => (id === 't1' ? table : undefined) },
     tournamentTables, playerSessions, multiTableSessions: new Map(), sitOutTracker, reservedSeats: new Map(),
     tournamentHandStartSafety: { allAbsentAutoCalls: 0 }, challengeTables: new Map(),
-    MAX_SEATS: 9, TURN_TIMEOUT_MS, ABSENT_TOURNAMENT_SEAT_TURN_MS: SHORT_MS, DrawPhases: [], GamePhase, FiveCardDrawTable,
+    MAX_SEATS: 9, TURN_TIMEOUT_MS, TOURNAMENT_TURN_TIMEOUT_MS, ABSENT_TOURNAMENT_SEAT_TURN_MS: SHORT_MS, DrawPhases: [], GamePhase, FiveCardDrawTable,
     turnTimers: new Map(), turnWarningTimers: new Map(), turnStartedAtMap: new Map(), turnStartedSeatMap: new Map(),
     turnStartedHandMap: new Map(), turnStartedPhaseMap: new Map(), globalTurnId: 0,
     qualifierIdOfTable: () => null, tournamentIdOfTable: () => 'T-1',
@@ -208,7 +210,7 @@ describe('requirement 5 — a turn clock that threw still applies the timeout\'s
     const w = tournamentWorld();
     w.aliceToAct();
     w.throwOnAlicesTimedOutAction();
-    expect(() => jest.advanceTimersByTime(TURN_TIMEOUT_MS)).not.toThrow();
+    expect(() => jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS)).not.toThrow();
     expect(w.m.gameTimerGuardStats).toMatchObject({ turnClockThrows: 1, recoveryThrows: 0 });
     expect(w.tagged()[0]).toMatchObject({ kind: 'turn_clock', tableId: 't1', seatIndex: 0, error: 'injected playerAction listener fault' });
     expect(w.table.activeSeatIndex).not.toBe(0);                          // the turn moved on
@@ -226,7 +228,7 @@ describe('requirement 5 — a turn clock that threw still applies the timeout\'s
     w.playerSessions.delete('S-A');
     w.aliceToAct();
     w.throwOnAlicesTimedOutAction();
-    expect(() => jest.advanceTimersByTime(TURN_TIMEOUT_MS)).not.toThrow();
+    expect(() => jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS)).not.toThrow();
     expect(w.m.gameTimerGuardStats.turnClockThrows).toBe(1);
     const rec = w.m.absentTimeoutStreaks.get(`t1:0:p-alice`);
     expect(rec).toEqual({ hand: w.table.handNumber, streak: 1 });        // 2b5ac52: undefined
@@ -235,7 +237,7 @@ describe('requirement 5 — a turn clock that threw still applies the timeout\'s
   it('CONTROL — a clock that does not throw: the same consequences, exactly once', () => {
     const w = tournamentWorld();
     w.aliceToAct();
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS);
     expect(w.m.gameTimerGuardStats.turnClockThrows).toBe(0);
     expect(w.playerSessions.get('S-A').sittingOut).toBe(true);
     expect(w.emitted.filter(([s, ev]) => s === 'S-A' && ev === 'sitOutToggled')).toHaveLength(1);
@@ -246,7 +248,7 @@ describe('requirement 5 — a turn clock that threw still applies the timeout\'s
     let armed = true;
     const w = tournamentWorld({ broadcast: () => { if (armed) { armed = false; throw new TypeError('injected broadcast fault'); } } });
     w.aliceToAct();
-    expect(() => jest.advanceTimersByTime(TURN_TIMEOUT_MS)).not.toThrow();
+    expect(() => jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS)).not.toThrow();
     expect(w.m.gameTimerGuardStats).toMatchObject({ turnClockThrows: 1, recoveryThrows: 0 });
     expect(w.playerSessions.get('S-A').sittingOut).toBe(true);
     expect(w.m.tournamentTimeoutSitOutStats.satOut).toBe(1);

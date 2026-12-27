@@ -200,7 +200,12 @@ export interface HandHistoryRecord {
     /** 2026-10-24 (Sit & Go fix-all F20) — true: tabled at the showdown but mucked (auto-muck; holeCards null). */
     mucked?: boolean;
   }[];
-  winners: { seatIndex: number; name: string; chipsWon: number; handName: string }[];
+  /**
+   * 2026-12-27 — `bestFive` (additive): the winner's own best five cards, ONLY
+   * when this same record shows his hole cards (a contested showdown he did not
+   * muck). Never for a pot won because everyone folded, nor for a mucked hand.
+   */
+  winners: { seatIndex: number; name: string; chipsWon: number; handName: string; bestFive?: Card[] }[];
   pots: { amount: number; winners: number[] }[];
   // 2026-06-19 Phase 5: full street-tagged action sequence (chronological)
   // for client-side opponent-stat tracking (3-bet%, fold-to-cbet%, AF).
@@ -220,6 +225,10 @@ export interface HandHistoryRecord {
   smallBlind?: number;
   bigBlind?: number;
   ante?: number;
+  /** 2026-12-27 — the dealer button's seat index in that hand. Additive; stamped by emitHandCompletion. */
+  buttonSeat?: number;
+  /** 2026-12-27 — board cards out when the betting closed and the rest was dealt in one go; null = no run-out. */
+  runoutFrom?: number | null;
 }
 
 /**
@@ -391,6 +400,15 @@ export class PokerTable extends EventEmitter {
    * showed and their cards must stay hidden. 2026-07-05 audit fix.
    */
   public wentToShowdown: boolean = false;
+  /**
+   * Owner 2026-12-27 — how many board cards were out when the betting closed and
+   * runOutBoard began to deal the rest in one go (0, 3 or 4); null = this hand had
+   * no run-out (or not yet). Reset each hand. While an insurance or a Crazy
+   * Pineapple discard decision holds the board nothing is recorded: the count is
+   * taken when the rest is really dealt (Crazy Pineapple's flop is on the table by
+   * then, so it reads 3). Draw and Stud games have no board: always null.
+   */
+  public boardAtRunout: number | null = null;
   /** F20 — showdownMuckedSeats() memo (one answer per finished hand). */
   private _muckMemo: { handNumber: number; result: LastHandResult; mucked: Set<number> } | null = null;
 
@@ -995,6 +1013,7 @@ export class PokerTable extends EventEmitter {
     this.clearBetIncreases();             // F22 fix-up — a new betting round
     this.wentToShowdown = false; // set true only on a contested showdown (>= 2 tabled)
     this._runoutHeld = false;    // R1 insurance window — never carried into a new hand
+    this.boardAtRunout = null;   // 2026-12-27 — this hand's own run-out only
 
     this.payoutStartMark = null;  // SR2-2 (fix round 3) — taken again by this hand's payout
 
@@ -2745,6 +2764,8 @@ export class PokerTable extends EventEmitter {
         return;
       }
     }
+    // 2026-12-27 — the run-out starts here: what was on the board (display only).
+    if (this.communityCards.length < 5) this.boardAtRunout = this.communityCards.length;
     // Deal remaining community cards without betting
     while (this.communityCards.length < 5) {
       const before = this.communityCards.length;
@@ -3350,6 +3371,20 @@ export class PokerTable extends EventEmitter {
   }
 
   /**
+   * 2026-12-27 — a hand record's winners, each with `bestFive` when (and only when)
+   * the SAME record already shows that seat's hole cards: its own row decides, so a
+   * mucked hand, a folded one and a pot nobody contested can never get cards out here.
+   */
+  protected winnersOfRecord(handHistory: HandHistoryRecord): HandHistoryRecord['winners'] {
+    return handHistory.winners.map((w) => {
+      const row = handHistory.players.find((p) => p.seatIndex === w.seatIndex);
+      if (!this.wentToShowdown || !row || row.folded || !row.holeCards) return w;
+      const five = this.lastHandResult?.winners.find((x) => x.seatIndex === w.seatIndex)?.bestFiveCards ?? [];
+      return five.length > 0 ? { ...w, bestFive: five.map((c) => ({ ...c })) } : w;
+    });
+  }
+
+  /**
    * Bots review 2026-11-04 (A-crash) — the end of a hand whose showdown code THREW
    * (index.ts game timer crash guard). It never pays: the caller has already put
    * every stack right. `refundTo` (per seat index, -1 = none) voids the hand: each
@@ -3413,7 +3448,14 @@ export class PokerTable extends EventEmitter {
       return { ...r, playerId: seat?.playerId || '', isAI: !!seat?.isAI, chipsWon: r.amount };
     });
     // C1 review fix-up (2026-10-24) — every record says the level the hand was played at.
-    const record: HandHistoryRecord | null = handHistory ? { ...handHistory, ...this.handLevelOfRecord() } : null;
+    // 2026-12-27 — and where the button was, how the board was run out, and the winners' best five.
+    const record: HandHistoryRecord | null = handHistory ? {
+      ...handHistory,
+      winners: this.winnersOfRecord(handHistory),
+      ...this.handLevelOfRecord(),
+      buttonSeat: this.dealerButtonSeat,
+      runoutFrom: this.boardAtRunout,
+    } : null;
     this.whileCompletingHand(() => {
       this.emit('handResult', { results, handNumber: this.handNumber });
       if (record) this.emit('handHistory', record);

@@ -22,6 +22,8 @@ import { SRC, slice, fnSrc, load } from './helpers/indexSource';
 
 const constOf = (name: string): number => Number(new RegExp(`const ${name} = ([0-9_]+);`).exec(SRC)![1].replace(/_/g, ''));
 const TURN_TIMEOUT_MS = constOf('TURN_TIMEOUT_MS');
+// Owner 2026-12-27: a tournament table's full clock is 20 s (cash stays at TURN_TIMEOUT_MS).
+const TOURNAMENT_TURN_TIMEOUT_MS = constOf('TOURNAMENT_TURN_TIMEOUT_MS');
 const SHORT_MS = constOf('ABSENT_TOURNAMENT_SEAT_TURN_MS');
 
 const P = {
@@ -69,7 +71,7 @@ function world(opts: { seats?: number } = {}) {
     tournamentTables: new Map([['t1', 'T-1']]), playerSessions, multiTableSessions: new Map(), sitOutTracker,
     reservedSeats: new Map(), spectators,
     tournamentHandStartSafety: { allAbsentAutoCalls: 0 }, challengeTables: new Map(),
-    MAX_SEATS: 9, TURN_TIMEOUT_MS, ABSENT_TOURNAMENT_SEAT_TURN_MS: SHORT_MS, DrawPhases: [], GamePhase,
+    MAX_SEATS: 9, TURN_TIMEOUT_MS, TOURNAMENT_TURN_TIMEOUT_MS, ABSENT_TOURNAMENT_SEAT_TURN_MS: SHORT_MS, DrawPhases: [], GamePhase,
     turnTimers, turnWarningTimers: new Map(), turnStartedAtMap, turnStartedSeatMap: new Map(),
     turnStartedHandMap: new Map(), turnStartedPhaseMap: new Map(), globalTurnId: 0,
     qualifierIdOfTable: () => 'wq-1',
@@ -109,7 +111,7 @@ describe('2026-10-26 — the first turn of a table dealt BEFORE its first broadc
     for (const c of critical) expect([...w.stubbed].some((s) => s === c || s.startsWith(`${c}.`))).toBe(false);
   });
 
-  it('bootstrapTournamentTables deals hand 1 then broadcasts: EVERY frame (seated + spectator) carries the real turnStartedAt; one timer, the full 30 s deadline', () => {
+  it('bootstrapTournamentTables deals hand 1 then broadcasts: EVERY frame (seated + spectator) carries the real turnStartedAt; one timer, the full 20 s deadline', () => {
     const w = world();
     const t0 = Date.now();
     w.m.bootstrapTournamentTables('T-1', ['t1']);   // the qualifier non-held start / registered MTT / multi-table sim
@@ -121,13 +123,13 @@ describe('2026-10-26 — the first turn of a table dealt BEFORE its first broadc
       expect(f).toHaveLength(1);
       expect(f[0].state.activeSeatIndex).toBe(first);
       expect(f[0].state.turnStartedAt).toBe(t0);                 // was 0 (a frozen countdown)
-      expect(f[0].state.turnTimeout).toBe(TURN_TIMEOUT_MS);
+      expect(f[0].state.turnTimeout).toBe(TOURNAMENT_TURN_TIMEOUT_MS);
     }
     expect(w.framesOf('SPEC')[0].state.turnStartedAt).toBe(t0);
     const entry = w.turnTimers.get('t1');
     w.m.broadcastGameState('t1');                                 // the tail / a later broadcast: no re-arm
     expect(w.turnTimers.get('t1')).toBe(entry);
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS - 1);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS - 1);
     expect(w.table.activeSeatIndex).toBe(first);
     jest.advanceTimersByTime(1);
     expect(w.table.seats[first].folded).toBe(true);

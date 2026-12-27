@@ -25,6 +25,8 @@ const constOf = (name: string): number => {
   return Number(m[1].replace(/_/g, ''));
 };
 const TURN = constOf('TURN_TIMEOUT_MS');
+// Owner 2026-12-27: a tournament table's full clock is 20 s (cash stays at TURN).
+const TOURNAMENT_TURN = constOf('TOURNAMENT_TURN_TIMEOUT_MS');
 const SHORT = constOf('ABSENT_TOURNAMENT_SEAT_TURN_MS');
 
 function world(opts: { qualifier?: boolean; cash?: boolean } = {}) {
@@ -41,7 +43,7 @@ function world(opts: { qualifier?: boolean; cash?: boolean } = {}) {
     tableManager: { getTable: (id: string) => (id === 't1' ? table : undefined) },
     tournamentTables, playerSessions, reservedSeats, multiTableSessions: new Map(), sitOutTracker: new Map(),
     tournamentHandStartSafety: { allAbsentAutoCalls: 0 }, challengeTables: new Map(), MAX_SEATS: 9,
-    TURN_TIMEOUT_MS: TURN, ABSENT_TOURNAMENT_SEAT_TURN_MS: SHORT, DrawPhases: [], GamePhase,
+    TURN_TIMEOUT_MS: TURN, TOURNAMENT_TURN_TIMEOUT_MS: TOURNAMENT_TURN, ABSENT_TOURNAMENT_SEAT_TURN_MS: SHORT, DrawPhases: [], GamePhase,
     turnTimers: new Map(), turnWarningTimers: new Map(), turnStartedAtMap: new Map(), turnStartedSeatMap: new Map(),
     turnStartedHandMap: new Map(), turnStartedPhaseMap: new Map(), globalTurnId: 0,
     broadcastGameState() {}, scheduleAIAction() {}, log: { debug() {}, info() {} },
@@ -84,10 +86,10 @@ function handClock(w: ReturnType<typeof world>): number {
   return first;
 }
 const isShort = (ms: number) => ms <= SHORT + 250;
-const isFull = (ms: number) => ms >= TURN - 250;
+const isFull = (ms: number, clock = TOURNAMENT_TURN) => ms >= clock - 250 && ms <= clock + 250;
 
 describe('F10 — after 2 timed-out hands an absent seat gets the short clock (non-qualifier tournaments)', () => {
-  it(`Sit & Go table: hands 1 and 2 on the ${TURN} ms clock, hand 3 on ${SHORT} ms (e038f7b: ${TURN} for 20 hands)`, () => {
+  it(`Sit & Go table: hands 1 and 2 on the ${TOURNAMENT_TURN} ms clock, hand 3 on ${SHORT} ms (e038f7b: the full clock for 20 hands)`, () => {
     const w = world();
     expect(isFull(handClock(w))).toBe(true);
     expect(isFull(handClock(w))).toBe(true);
@@ -116,7 +118,7 @@ describe('F10 — after 2 timed-out hands an absent seat gets the short clock (n
 
   it('a cash table is unchanged (the full clock every hand)', () => {
     const w = world({ cash: true });
-    for (let h = 0; h < 3; h++) expect(isFull(handClock(w))).toBe(true);
+    for (let h = 0; h < 3; h++) expect(isFull(handClock(w), TURN)).toBe(true);
   });
 });
 

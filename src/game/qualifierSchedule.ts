@@ -544,7 +544,7 @@ export function qualifierBreakConfig(timeScale: number = 1): { everyLevels: numb
  * The WATCHDOG (QUALIFIER_HAND_FOR_HAND_WATCHDOG_MS) releases every held table
  * when a round has not settled in time — fail OPEN; never during a break or a
  * director pause. Review fix-up: a round still MAKING PROGRESS at that point (a
- * slow hand: 30 s per decision, players tanking at the bubble) is given more
+ * slow hand: 20 s per decision, players tanking at the bubble) is given more
  * time, every table checked for progress, until QUALIFIER_HAND_FOR_HAND_HARD_CAP_MS;
  * a table with no progress for QUALIFIER_HAND_FOR_HAND_STALL_MS fails it open
  * at once. Railway env QUALIFIER_HAND_FOR_HAND at boot ('0' = off, unset
@@ -556,15 +556,17 @@ export const QUALIFIER_HAND_FOR_HAND_MIN_WATCHDOG_MS = 5_000;
 /**
  * Review fix-up (2026-10-24) — the watchdog's HARD cap from a round's start
  * (paused time never counts): a round still making progress after the 4-minute
- * watchdog keeps its tables held, but never past this. 10 minutes = 20 decisions
- * on the full 30 s clock (a worst-case hand is about 15) plus slack.
+ * watchdog keeps its tables held, but never past this. 10 minutes = 30 decisions
+ * on the full 20 s clock (owner 2026-12-27; a worst-case hand is about 15) plus
+ * slack. The end-of-hand window (at most 12.2 s) runs after a table's hand has
+ * settled: it never counts as a table without progress.
  */
 export const QUALIFIER_HAND_FOR_HAND_HARD_CAP_MS = 600_000;
 /**
  * Review fix-up (2026-10-24) — a table of an unsettled round with NO progress
  * (no action, street, hand, bust check or hand-state change) for this long is
  * STALLED and fails the round open. Never scaled by the rig: the turn clock
- * (30 s + 15 s grace) and the wedge watchdog (~20-25 s, sampled every 15 s) that
+ * (20 s + 15 s grace) and the wedge watchdog (~20-25 s, sampled every 15 s) that
  * bound a legitimate pause between two actions are not scaled either.
  */
 export const QUALIFIER_HAND_FOR_HAND_STALL_MS = 90_000;

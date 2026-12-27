@@ -893,6 +893,7 @@ describe('review fix-up: the qualifier card follows the break switch (structure.
     const { exports: m, stubbed } = load(fnSrc('function qualifierListItem('), {
       tournamentManager: tm, qualifierWindows, qualifierStatusOf, seatsForTopWith, qualifierStructure, QUALIFIER_BASE_STACK,
       QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, qualifiedPlayers: new Map(), qualifierEventConfig, qualifierLateRegCloseRule,
+      TOURNAMENT_TURN_TIMEOUT_MS: 20000,   // owner 2026-12-27 - the item says turnSeconds, built from the clock
     }, '{ qualifierListItem }');
     return { tm, qt, item: () => m.qualifierListItem('Q1', qt, Date.now(), null), stubbed };
   }
@@ -915,6 +916,7 @@ describe('review fix-up: the qualifier card follows the break switch (structure.
     const { exports: m } = load(fnSrc('function qualifierListItem('), {
       tournamentManager: r.tm, qualifierWindows, qualifierStatusOf, seatsForTopWith, qualifierStructure, QUALIFIER_BASE_STACK,
       QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, qualifiedPlayers: new Map(), qualifierEventConfig, qualifierLateRegCloseRule,
+      TOURNAMENT_TURN_TIMEOUT_MS: 20000,   // owner 2026-12-27 - the item says turnSeconds, built from the clock
     }, '{ qualifierListItem }');
     const item = () => m.qualifierListItem('Q1', w.qt, Date.now(), null);
     expect(item().structure.breaks.on).toBe(true);

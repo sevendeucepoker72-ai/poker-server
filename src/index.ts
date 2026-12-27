@@ -16,6 +16,7 @@ import {
   PokerTableSnapshot,
 } from './game/PokerTable';
 import { quickGameOutcome, QuickFormat, spinGoMultiplierFor } from './game/quickGames';
+import { HandEndWindow, RUNOUT_STEP_MS, handEndLeftMs, openHandEndWindow, runoutFromBoard } from './game/handEndWindow';
 import { parseMasterSchedule, MasterScheduleEntry, qualifierEventConfig, leagueFinishFrameFields, qualifierWindows, qualifierStatusOf, seatsForTopWith, seatsWonAt, qualifierStructure, qualifierBlindLevels, QUALIFIER_BASE_STACK, QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, QUALIFIER_OVERFLOW_TABLES_MAX, qualifierOverflowTablesCap, parseQualifierOverflowCapUpdate, qualifierOverflowCapLabel, qualifierTestTimeScale, qualifierBreakConfig, QUALIFIER_BREAK_EVERY_LEVELS, QUALIFIER_BREAK_MINUTES, qualifierTablesOpenBeforeMin, parseQualifierTablesOpenUpdate, handForHandApplies, qualifierHandForHandOnAtBoot, qualifierHandForHandWatchdogMs, qualifierHandForHandHardCapMs, QUALIFIER_HAND_FOR_HAND_STALL_MS, qualifierHandForHandOnText, QUALIFIER_HAND_FOR_HAND_TEXT, QUALIFIER_HAND_FOR_HAND_OFF_TEXT, handForHandNoticePops, QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT, qualifierLateRegClosedText, qualifierLateRegCloseRule, QUALIFIER_HELP_TOOLS_OFF_TEXT, notQualifiedText, onlineLeagueGivesWeeklyCredits, QUALIFIER_LATE_REG_SWITCH_MAX_MS, denverClockText, qualifierLateRegReopenedText, qualifierLateRegExtendedText, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT, parseQualifierLateRegUntil, cleanQualifierLateRegBy, qualifierLateRegClosedTimeText } from './game/qualifierSchedule';
 import { samplePresence, partitionByPresence, QUALIFIER_PRESENCE_LEAD_MS, noShowsSeatedAbsent, presentNeededToStart } from './game/qualifierNoShow';
 import { registrantNamesOf, qualifierResultsPointer, serializeFinishedStandings, parseFinishedStandings, FinishedStandingsPersistence } from './game/lobbyLists';
@@ -993,11 +994,19 @@ interface PlayerSession {
 
 const playerSessions = new Map<string, PlayerSession>();
 
-// Turn timeout: tableId -> { timeout, seatIndex, turnId, short }
+// Turn timeout: tableId -> { timeout, seatIndex, turnId, short, fullMs }
 // 2026-10-26 — `short`: armed on the short absent clock (currentTurnTimeoutMs).
-const turnTimers = new Map<string, { timeout: ReturnType<typeof setTimeout>; seatIndex: number; turnId: number; short?: boolean }>();
+// 2026-12-27 — `fullMs`: the FULL clock of this turn, fixed when it was armed
+// (20 s at a tournament table, else 30 s): the frame, the "I'm back" rest of the
+// clock and the wedge watchdog all read it from here.
+const turnTimers = new Map<string, { timeout: ReturnType<typeof setTimeout>; seatIndex: number; turnId: number; short?: boolean; fullMs?: number }>();
 let globalTurnId = 0;
 const TURN_TIMEOUT_MS = 30000; // 30 seconds
+// Owner 2026-12-27 ("The turn timer needs to be changed to 20 seconds instead of
+// 30") — a TOURNAMENT table's full clock (isTournamentTable: weekly / monthly
+// qualifiers, the Online League, Sit & Go, club events). Cash, Spin & Go, heads-up
+// and the other quick games stay at TURN_TIMEOUT_MS; so does a draw round.
+const TOURNAMENT_TURN_TIMEOUT_MS = 20000;
 // 2026-10-09 (U4) — the turn clock of an ABSENT tournament seat that has run
 // past its reservation's hand limit (DISCONNECT_HANDS_LIMIT): T1 keeps such a
 // seat in play to be blinded out, and the full 30s clock on every decision of
@@ -1566,6 +1575,66 @@ async function ensureChipsForBuyIn(
 // the table becomes empty / a player disconnects before the timer fires.
 const pendingAutoStartTimers = new Map<string, NodeJS.Timeout>();
 
+// ===== End-of-hand window (owner 2026-12-27) =====
+// "The end of hand thing is sometimes way too fast and people can't see what
+// happened" — at a TOURNAMENT table the finished hand stays on screen for a fixed
+// time (game/handEndWindow.ts: 3 s when everyone folded, 6 to 8 s for a showdown,
+// more for an all-in run-out). The hand is settled at once, as before; only the
+// next deal, a table break and a player moved off the table wait for it.
+/** tableId → its last finished hand's window. Made by the 'handResult' listener; read only through the two functions below. */
+const handEndWindows = new Map<string, HandEndWindow>();
+/** Health tournamentSafety.handEndWindow: windows opened (and with nobody there), deals and breaks that came too early and waited. */
+const handEndWindowStats = { opened: 0, nobodyThere: 0, dealsWaited: 0, breaksWaited: 0, errors: 0 };
+/** A person with a live session on a seat of this table (an extra table too), or anybody watching it. */
+function someoneAtTable(tableId: string): boolean {
+  for (const s of playerSessions.values()) if (s.tableId === tableId) return true;
+  for (const list of multiTableSessions.values()) if (Array.isArray(list) && list.some((ms) => ms && ms.tableId === tableId)) return true;
+  return (spectators.get(tableId)?.size || 0) > 0;
+}
+/**
+ * The hand just ended: fix how long it stays on screen, ONCE per hand — the first,
+ * synchronous step of the 'handResult' listener, so every HandComplete frame
+ * carries it and every deal path finds it. No record at a cash / quick table (its
+ * pace is unchanged). Never throws: without a record the table deals as it always did.
+ */
+function noteHandEndWindow(tableId: string, table: PokerTable): void {
+  try {
+    if (!isTournamentTable(tableId)) { handEndWindows.delete(tableId); return; }
+    if (handEndWindows.get(tableId)?.handNumber === table.handNumber) return;
+    const last = table.lastHandResult && table.lastHandResult.handNumber === table.handNumber ? table.lastHandResult : null;
+    const there = someoneAtTable(tableId);
+    handEndWindows.set(tableId, openHandEndWindow(table.handNumber, {
+      showdown: table.wentToShowdown,
+      pots: last ? last.pots.filter((p) => p.amount > 0).length : 0,
+      handsShown: last ? last.showdownHands.length - table.showdownMuckedSeats().size : 0,
+      runoutFrom: runoutFromBoard(table.boardAtRunout),
+      someoneThere: there,
+    }, Date.now()));
+    handEndWindowStats.opened++;
+    if (!there) handEndWindowStats.nobodyThere++;
+  } catch (e: any) {
+    handEndWindowStats.errors++;
+    console.error(`[Tournament] ${JSON.stringify({ event: 'hand_end_window_failed', tableId, error: String(e?.message || e) })}`);
+  }
+}
+/** The window of the finished hand this table is resting on, else null (dealing, waiting, not a tournament table). */
+function handEndWindowOf(tableId: string, table: PokerTable): HandEndWindow | null {
+  if (table.currentPhase !== GamePhase.HandComplete) return null;
+  const w = handEndWindows.get(tableId);
+  return w && w.handNumber === table.handNumber ? w : null;
+}
+/** Ms this table's finished hand still has to stay on screen; 0 = over, or no window. */
+function handEndWindowLeftMs(tableId: string): number {
+  if (handEndWindows.size === 0) return 0;
+  const table = tableManager.getTable(tableId);
+  return table ? handEndLeftMs(handEndWindowOf(tableId, table), Date.now()) : 0;
+}
+/** The 5 s sweep: records of tables that are gone (every known teardown drops its own). */
+function pruneHandEndWindows(): void {
+  for (const tableId of [...handEndWindows.keys()]) if (!tableManager.getTable(tableId)) handEndWindows.delete(tableId);
+}
+// ===== end end-of-hand window =====
+
 // Single catch-all scheduler for the next hand, deduped per table. EVERY path
 // that ends a hand flows through determineWinners → handResult, and the
 // handResult listener calls this. Previously only the two action handlers
@@ -1574,6 +1643,9 @@ const pendingAutoStartTimers = new Map<string, NodeJS.Timeout>();
 // forever (recovery depended entirely on the client re-dealing). 2026-07-01
 // audit #6. Safe to call redundantly: clears any existing timer first, and
 // no-ops unless the table is actually in HandComplete.
+// 2026-12-27 — while the finished hand is still on screen (handEndWindowLeftMs) the
+// timer is set for exactly what is left of it: a re-arm neither cuts the window
+// short nor adds a second wait. Once it is over (or none): `delayMs`, as before.
 function scheduleAutoStart(tableId: string, delayMs = 1500): void {
   const table = tableManager.getTable(tableId);
   if (!table || table.currentPhase !== GamePhase.HandComplete) return;
@@ -1581,10 +1653,11 @@ function scheduleAutoStart(tableId: string, delayMs = 1500): void {
   clearHandSnapshot(tableId).catch(() => {});
   const existing = pendingAutoStartTimers.get(tableId);
   if (existing) clearTimeout(existing);
+  const windowLeft = handEndWindowLeftMs(tableId);
   const t = setTimeout(() => {
     pendingAutoStartTimers.delete(tableId);
     try { autoStartNextHand(tableId); } catch (err) { recoverAutoStartThrow(tableId, err); }   // A-crash (bots review 2026-11-04)
-  }, delayMs);
+  }, windowLeft > 0 ? windowLeft : delayMs);
   pendingAutoStartTimers.set(tableId, t);
 }
 
@@ -3719,6 +3792,10 @@ app.get('/api/health', async (_req, res) => {
         // held right now, fills / playersMoved / sweepFills / sweepRekicks /
         // hfhMarked / dealsVetoed / waitingDeals; errors / followUpErrors should stay 0.
         shortTableHolds: { ...tournamentShortTableHolds, heldNow: tournamentShortTableEpisodes.size },
+        // Owner 2026-12-27 — the end-of-hand window (tournament tables): opened / nobodyThere
+        // (1.5 s) = finished hands timed; dealsWaited / breaksWaited = a deal or a table break
+        // that came before the window was over; errors should stay 0; tables = records kept now.
+        handEndWindow: { ...handEndWindowStats, tables: handEndWindows.size, turnMs: TOURNAMENT_TURN_TIMEOUT_MS },
         // 2026-10-10 — tournament starts whose registration socket was no
         // longer the registrant's: rebound = seat bound to his own other
         // socket, unbound = dealt in absent (bindRegistrantSocket).
@@ -4906,6 +4983,10 @@ function qualifierListItem(id: string, qt: QualifierTournamentReg, now: number, 
     // shows the line only when it is present). A literal (= TOURNAMENT_SIT_OUT_HANDS_LIMIT):
     // the lobby harnesses slice this function alone.
     sitOutLimitHands: 30,
+    // 2026-12-27 (owner: 20 seconds instead of 30) — additive: the seconds a player has per
+    // turn at this event's tables (poker-3d's rules page and qualifier card show the line only
+    // when it is present). Built from the clock itself, so the text and the clock cannot disagree.
+    turnSeconds: TOURNAMENT_TURN_TIMEOUT_MS / 1000,
     lateRegOpen,
     lateRegClosedAt,
     // 2026-12-06 — + 'director' (the director's switch closed it), with 'seat_bubble' | 'time' | null.
@@ -8446,6 +8527,18 @@ function getGameStateForPlayer(
   stateObj.mySitOutLimit = stateTournamentId && playerSeatIndex >= 0
     ? (awayStreakViewOf(stateTournamentId, table, playerSeatIndex) ?? null) : null;
 
+  // Owner 2026-12-27 (the end of a hand was too fast to follow) — ALWAYS present, so
+  // the per-socket delta clears them when the next hand is dealt or the socket moves
+  // to a cash table. Only while a tournament table rests on a finished hand:
+  //   handEndMs    — how long that hand stays on screen in all, fixed when it ended (else 0);
+  //   runoutFrom   — board cards out when the betting closed and the rest was dealt in one
+  //                  go (0 | 3 | 4), else null: no run-out;
+  //   runoutStepMs — ms per street of the run-out poker-3d shows, 0 without one.
+  const handEnd = handEndWindowOf(table.config.tableId, table);
+  stateObj.handEndMs = handEnd ? handEnd.ms : 0;
+  stateObj.runoutFrom = handEnd ? handEnd.runoutFrom : null;
+  stateObj.runoutStepMs = handEnd && handEnd.runoutFrom !== null ? RUNOUT_STEP_MS : 0;
+
   // 2026-10-11 (R1 contract #2) — what kind of table this is and whether a
   // rebuy is allowed here, ALWAYS present (the `rebuy` handler refuses with
   // `rebuy_not_allowed` where it is false), plus the buy-in bounds the
@@ -8927,12 +9020,13 @@ function returnTournamentSessionFromSitOut(sock: { emit: (ev: string, d: unknown
  * acted for at 3 s showed a 30 s countdown — now common (one timeout sits a
  * tournament player out). A seat on the short clock that a session plays
  * again (I'm back) shows the full clock: the fire-time re-check gives it the
- * rest of TURN_TIMEOUT_MS.
+ * rest of it. 2026-12-27 — the full clock is the one this turn was armed with
+ * (`fullMs`: 20 s at a tournament table, else 30 s); no turn armed: the table's own.
  */
 function currentTurnTimeoutMs(tableId: string): number {
   const e = turnTimers.get(tableId);
-  if (!e || !e.short || seatHasPlayingSession(tableId, e.seatIndex)) return TURN_TIMEOUT_MS;
-  return ABSENT_TOURNAMENT_SEAT_TURN_MS;
+  if (e && e.short && !seatHasPlayingSession(tableId, e.seatIndex)) return ABSENT_TOURNAMENT_SEAT_TURN_MS;
+  return e?.fullMs ?? (isTournamentTable(tableId) ? TOURNAMENT_TURN_TIMEOUT_MS : TURN_TIMEOUT_MS);
 }
 // --- end tournament timeout sit-out ---
 
@@ -9269,12 +9363,14 @@ function armTurnTimer(tableId: string): void {
       if (seatHasPlayingSession(tableId, activeSeat)) clearAbsentTimeoutStreak(tableId, table, activeSeat);
       const shortClock = isAbsentTournamentSeatPastHandLimit(tableId, activeSeat) || tournamentSeatSitsOut(tableId, activeSeat);
       const useShortClock = shortClock || absentSeatOnShortClock(tableId, table, activeSeat);   // F10
+      // Owner 2026-12-27 — 20 s at a tournament table, 30 s everywhere else; fixed for this whole turn.
+      const fullClockMs = isTournamentTable(tableId) ? TOURNAMENT_TURN_TIMEOUT_MS : TURN_TIMEOUT_MS;
       const onTurnTimeout = (short: boolean) => (): void => {
         const entry = turnTimers.get(tableId);
         if (!entry || entry.turnId !== turnId) return;
         if (short && seatHasPlayingSession(tableId, activeSeat)) {
           entry.short = false;
-          entry.timeout = setTimeout(onTurnTimeout(false), Math.max(0, TURN_TIMEOUT_MS - (Date.now() - turnStartedAt)));
+          entry.timeout = setTimeout(onTurnTimeout(false), Math.max(0, fullClockMs - (Date.now() - turnStartedAt)));
           return;
         }
         turnTimers.delete(tableId);
@@ -9326,8 +9422,8 @@ function armTurnTimer(tableId: string): void {
           recoverTurnClockThrow(tableId, activeSeat, mark, err);
         }
       };
-      const timeout = setTimeout(onTurnTimeout(useShortClock), useShortClock ? ABSENT_TOURNAMENT_SEAT_TURN_MS : TURN_TIMEOUT_MS);
-      turnTimers.set(tableId, { timeout, seatIndex: activeSeat, turnId, short: useShortClock });
+      const timeout = setTimeout(onTurnTimeout(useShortClock), useShortClock ? ABSENT_TOURNAMENT_SEAT_TURN_MS : fullClockMs);
+      turnTimers.set(tableId, { timeout, seatIndex: activeSeat, turnId, short: useShortClock, fullMs: fullClockMs });
 
       // 2026-08-25 — REMOVED the server-side push dispatch for `your_turn` and
       // `turn_warning`. The .online client already does this locally, and does
@@ -10737,6 +10833,8 @@ function ensureTableProgressListener(table: PokerTable, tableId: string): void {
   });
 
   table.on('handResult', async (data: { results: any[]; handNumber: number }) => {
+    // Owner 2026-12-27 — FIRST, before any frame and anything asynchronous: how long this hand stays on screen.
+    noteHandEndWindow(tableId, table);
     // F21 (2026-10-21) — the folded seats' queued Show Hand, now that the hand
     // is over (first, synchronously: before any seat is stood up below).
     try { flushPendingMuckShows(tableId, table); } catch (e: any) { console.warn(`[showMuckedHand] flush failed on ${tableId}:`, e?.message || e); }
@@ -10875,7 +10973,11 @@ function ensureTableProgressListener(table: PokerTable, tableId: string): void {
       // C2 review fix-up (2026-10-24) — the table's kind (+ tournamentId at a
       // tournament table) on every copy: emitted, saved, and the F11 copies.
       ...handRecordKindOf(tableId),
+      // 2026-12-27 (the Last Hand page) — when it ended, and where: additive on every copy.
+      ...handRecordPlaceOf(tableId, table),
       communityCards: history.communityCards.map(serializeCard),
+      // 2026-12-27 — a winner's bestFive (the engine gives it only next to hole cards this record shows).
+      winners: (history.winners || []).map((w) => (w.bestFive ? { ...w, bestFive: w.bestFive.map(serializeCard) } : w)),
       // G165 (2026-10-21) — an insured seat's row carries insuranceDelta / insuranceCashout.
       // ON-10 (2026-11-26, contract online C10) — + publicId (additive): the opaque public id of
       // the ACCOUNT behind each row (null for a bot or an account-less seat), so poker-3d keys
@@ -10971,6 +11073,23 @@ function handRecordKindOf(tableId: string): { tableKind?: string; tournamentId?:
   } catch {
     return {};
   }
+}
+
+/**
+ * 2026-12-27 (owner: the last hand feature) — additive fields of a finished hand's
+ * record: when it ended (epoch ms), the table's name and, at a tournament table,
+ * the tournament's. A name that is not known is left out. Never throws.
+ */
+function handRecordPlaceOf(tableId: string, table: PokerTable): { endedAt: number; tableName?: string; tournamentName?: string } {
+  const place: { endedAt: number; tableName?: string; tournamentName?: string } = { endedAt: Date.now() };
+  try {
+    const tableName = String(table.config.tableName || '').trim();
+    if (tableName) place.tableName = tableName;
+    const tid = tournamentIdOfTable(tableId);
+    const tournamentName = String((tid && tournamentManager.getTournament(tid)?.config?.name) || '').trim();
+    if (tournamentName) place.tournamentName = tournamentName;
+  } catch { /* the record goes out without a name */ }
+  return place;
 }
 
 /**
@@ -12310,10 +12429,11 @@ function executeAIAction(
       // Cancel any previously scheduled auto-start for this table (defensive)
       const existing = pendingAutoStartTimers.get(tableId);
       if (existing) clearTimeout(existing);
+      const windowLeft = handEndWindowLeftMs(tableId);   // owner 2026-12-27 — a tournament's finished hand stays on screen
       const t = setTimeout(() => {
         pendingAutoStartTimers.delete(tableId);
         try { autoStartNextHand(tableId); } catch (err) { recoverAutoStartThrow(tableId, err); }   // A-crash
-      }, 1500);
+      }, windowLeft > 0 ? windowLeft : 1500);
       pendingAutoStartTimers.set(tableId, t);
     } else {
       // Schedule next AI action if needed
@@ -12612,6 +12732,18 @@ function autoStartNextHand(tableId: string): void {
   // break ended, the table was no longer in tournamentTables, and the cash
   // branches below (AI reload / fill) plus a new hand ran on it.
   if (brokenTournamentTables.has(tableId)) return;
+
+  // Owner 2026-12-27 — THE GATE of the end-of-hand window: a tournament table's
+  // finished hand stays on screen until its window is over, whatever asked for the
+  // next step (a stray timer, one player's 'Deal now', a sweep). Nothing below runs
+  // before that: no break, no move off this table, no deal. Re-armed for exactly
+  // what is left — never a second full wait. A pause, a bust check, a break and
+  // hand-for-hand are all handled then, in their own order below.
+  if (handEndWindowLeftMs(tableId) > 0) {
+    handEndWindowStats.dealsWaited++;
+    scheduleAutoStart(tableId);
+    return;
+  }
 
   // Reload BUSTED-OUT seats. Two HARD rules earned 2026-07-01 (.online audit
   // #3) — the old loop reloaded every busted seat (human + AI, cash + tourney)
@@ -13141,7 +13273,8 @@ setInterval(() => {
 //     seat + turnStartedAt), and seatSince resets on every new turn;
 //   • the pot/phase fingerprint includes the hand number;
 //   • while armTurnTimer's clock for THIS turn is armed and not overdue
-//     (TURN_TIMEOUT_MS + WEDGE_TURN_GRACE_MS) the watchdog never acts on that
+//     (that turn's full clock — turnTimers' fullMs, 20 s at a tournament table,
+//     else TURN_TIMEOUT_MS — + WEDGE_TURN_GRACE_MS) the watchdog never acts on that
 //     turn — the turn timer owns it. The watchdog only recovers a turn whose
 //     clock is missing or dead, or a real oscillation: the SAME seat starting
 //     a second turn while no chips / street / hand moved (impossible in a
@@ -13221,7 +13354,7 @@ setInterval(() => {
       const turnKey = `${hand}|${phase}|${activeSeat}|${turnArmedHere ? turnStartedAt : '-'}`;
       const turnTimer = turnTimers.get(t.tableId);
       const turnClockLive = turnArmedHere && !!turnTimer && turnTimer.seatIndex === activeSeat
-        && now - (turnStartedAt as number) < TURN_TIMEOUT_MS + WEDGE_TURN_GRACE_MS;
+        && now - (turnStartedAt as number) < (turnTimer.fullMs ?? TURN_TIMEOUT_MS) + WEDGE_TURN_GRACE_MS;
       const prior = wedgeWatchdog.get(t.tableId);
 
       if (!prior) {
@@ -15311,6 +15444,7 @@ function endTableViewsAndTimers(tableId: string): void {
   drawStartedAtMap.delete(tableId);     // G169
   dropPendingMuckShows(tableId);        // F21
   handParticipation.delete(tableId);    // bots review E5
+  handEndWindows.delete(tableId);       // owner 2026-12-27 — the end-of-hand window
 }
 
 /** C12 — every minute: a private table with no human seat for PRIVATE_TABLE_IDLE_MS is removed. */
@@ -24760,10 +24894,11 @@ Give feedback in this JSON format:
         const existing = pendingAutoStartTimers.get(session.tableId);
         if (existing) clearTimeout(existing);
         const tid = session.tableId;
+        const windowLeft = handEndWindowLeftMs(tid);   // owner 2026-12-27 — a tournament's finished hand stays on screen
         const t = setTimeout(() => {
           pendingAutoStartTimers.delete(tid);
           try { autoStartNextHand(tid); } catch (err) { recoverAutoStartThrow(tid, err); }   // A-crash (bots review 2026-11-04)
-        }, 3000);
+        }, windowLeft > 0 ? windowLeft : 3000);
         pendingAutoStartTimers.set(tid, t);
       } else {
         // Schedule AI action if needed
@@ -31880,6 +32015,28 @@ function tournamentSeatIsPlaceable(tournamentId: string, table: PokerTable, seat
   return !!tournamentLiveSeatOf(tournamentId, tp.playerId);
 }
 
+/**
+ * Owner 2026-12-27 — does seat `seatIndex` still show cards of the finished hand on
+ * screen at `tableId` (its end-of-hand window is open and that seat was dealt in)?
+ * Sitting a moved player there would wipe a busted player's cards in the middle of
+ * the showdown.
+ */
+function seatShowsFinishedHand(tableId: string, table: PokerTable, seatIndex: number): boolean {
+  const seat = table.seats[seatIndex];
+  return !!seat && seat.state !== 'empty' && seat.holeCards.length > 0 && handEndWindowLeftMs(tableId) > 0;
+}
+
+/**
+ * The seat a single mover takes at `tableId`: its first placeable one, never a busted
+ * seat whose cards are still on screen (-1 = none right now; the next pass finds it).
+ */
+function tournamentMoverSeatAt(tournamentId: string, tableId: string, table: PokerTable): number {
+  for (let i = 0; i < MAX_SEATS; i++) {
+    if (tournamentSeatIsPlaceable(tournamentId, table, i) && !seatShowsFinishedHand(tableId, table, i)) return i;
+  }
+  return -1;
+}
+
 /** P1 — the seats a moved player could take at `tableId` right now (checkRebalance's capacity). */
 function tournamentFreeSeats(tournamentId: string, tableId: string): number {
   const table = tableManager.getTable(tableId);
@@ -33190,6 +33347,7 @@ function closeUnusedQualifierOverflowTable(tournamentId: string, tableId: string
   fastModeTables.delete(tableId);
   qualifierOverflowTables.delete(tableId);
   tableProgressListeners.delete(tableId);
+  handEndWindows.delete(tableId);
   if (table) tableManager.removeTable(tableId);
   qualifierOverflow.closedUnused++;
   console.log(`[Qualifier] ${JSON.stringify({ event: 'qualifier_overflow_table_closed_unused', tournamentId, tableId, reason })}`);
@@ -33487,9 +33645,7 @@ function feedLoneQualifierTable(tournamentId: string, sourceTableId: string, sou
       break;
     }
     if (from < 0 || !mover) return false;
-    for (let i = 0; i < MAX_SEATS; i++) {
-      if (tournamentSeatIsPlaceable(tournamentId, lone, i)) { to = i; break; }
-    }
+    to = tournamentMoverSeatAt(tournamentId, loneTableId, lone);
     if (to < 0) return false;
     // The guarded move (shared with the table balance): a throw is rolled back
     // there and re-thrown; false = the sit-down was refused, nothing changed.
@@ -33644,9 +33800,10 @@ function planQualifierBalanceMove(
     const giving = src?.alive ?? 0;
     if (tables.some((x) => x.alive > giving)) return null;   // only the FULLEST table gives
   } else {
-    for (const x of tables) if (settled(x) && (!src || x.alive > src.alive)) src = x;
+    // Owner 2026-12-27 — nobody is moved OFF a table whose finished hand is still on screen.
+    for (const x of tables) if (settled(x) && !(handEndWindowLeftMs(x.tid) > 0) && (!src || x.alive > src.alive)) src = x;
   }
-  if (!src || src.alive < QUALIFIER_OVERFLOW_FEED_MIN_SOURCE || !settled(src)) return null;
+  if (!src || src.alive < QUALIFIER_OVERFLOW_FEED_MIN_SOURCE || !settled(src) || handEndWindowLeftMs(src.tid) > 0) return null;
   // A break always wins; and Rule 1's own test (everyone fits in one table
   // fewer) belongs to the break — with it false, a move can never make Rule 1
   // fire (see the invariant at balanceQualifierTables).
@@ -33672,8 +33829,7 @@ function planQualifierBalanceMove(
   for (const x of others) {
     if (x.alive > src.alive - 2) break;                    // sorted: no later table evens anything either
     if (x.alive < 1 || !settled(x)) continue;
-    let to = -1;
-    for (let i = 0; i < MAX_SEATS; i++) if (tournamentSeatIsPlaceable(tournamentId, x.table, i)) { to = i; break; }
+    const to = tournamentMoverSeatAt(tournamentId, x.tid, x.table);
     if (to < 0) continue;
     if (x.alive === 1) {
       const lone = tournamentManager.getAlivePlayersOnTable(tournamentId, x.tid)[0];
@@ -33999,11 +34155,11 @@ function planShortTableFill(
   } else {
     sources = tables.filter((x) => !targets.includes(x)).sort((a, b) => b.alive - a.alive);
   }
-  sources = sources.filter((x) => x.alive >= QUALIFIER_OVERFLOW_FEED_MIN_SOURCE && settled(x));
+  // Owner 2026-12-27 — nobody is moved OFF a table whose finished hand is still on screen.
+  sources = sources.filter((x) => x.alive >= QUALIFIER_OVERFLOW_FEED_MIN_SOURCE && settled(x) && !(handEndWindowLeftMs(x.tid) > 0));
   if (sources.length === 0) return null;
   for (const dst of targets) {
-    let to = -1;
-    for (let i = 0; i < MAX_SEATS; i++) if (tournamentSeatIsPlaceable(tournamentId, dst.table, i)) { to = i; break; }
+    const to = tournamentMoverSeatAt(tournamentId, dst.tid, dst.table);
     if (to < 0) continue;
     for (const src of sources) {
       const first = src.table.getNextOccupiedSeat(src.table.previousBigBlindSeat + 1);
@@ -34642,6 +34798,12 @@ function serviceHandForHand(tournamentId: string): void {
     const end = handForHandEndReason(tournamentId);
     if (end) { releaseHandForHand(tournamentId, end); return; }
     if (t.paused) { st.round = null; return; }
+    // Owner 2026-12-27 — the busts are placed and told at once (above); the next round
+    // starts when every table's finished hand has had its whole time on screen, so the
+    // breaks and moves that open a round never pull a player off it, and every table
+    // still deals together. The last table's own next step (autoStartNextHand, armed for
+    // the end of its window) comes back here through the gate; the 5 s sweep is the backstop.
+    if (t.tableIds.some((tid) => handEndWindowLeftMs(tid) > 0)) return;
     startHandForHandRound(st);
   } catch (e) {
     handForHandFailed(tournamentId, 'service', e);
@@ -35019,7 +35181,7 @@ const HAND_FOR_HAND_PROGRESS_POLL_MS = 5_000;
  * resume). Time left (the clock moved on): re-armed. The round
  * settled meanwhile: serviced. Review fix-up: a round whose every unsettled
  * table is still MOVING (handForHandStalledTables: a fingerprint change within
- * QUALIFIER_HAND_FOR_HAND_STALL_MS — a slow hand on the 30 s clock, never a
+ * QUALIFIER_HAND_FOR_HAND_STALL_MS — a slow hand on the 20 s clock, never a
  * wedged one: the wedge watchdog forces a stuck turn on) gets more time, polled
  * every HAND_FOR_HAND_PROGRESS_POLL_MS, up to the HARD cap
  * (handForHandHardCapMsNow, 10 min) — logged once per round
@@ -35172,6 +35334,16 @@ function handleTableRebalance(tournamentId: string): void {
     tournamentBreaksAwaitingHandEnd.set(breakTableId, tournamentId);
     return;
   }
+  // Owner 2026-12-27 — …nor while its finished hand is still on screen (the
+  // end-of-hand window): its players would be pulled to another table before they
+  // saw who won. Deferred the same way; the table's own next step
+  // (autoStartNextHand, armed for the end of the window) runs the break first.
+  if (breakTable && handEndWindowLeftMs(breakTableId) > 0) {
+    if (tournamentBreaksAwaitingHandEnd.get(breakTableId) !== tournamentId) handEndWindowStats.breaksWaited++;
+    tournamentBreaksAwaitingHandEnd.set(breakTableId, tournamentId);
+    if (!pendingAutoStartTimers.has(breakTableId)) scheduleAutoStart(breakTableId);
+    return;
+  }
   // Q1 (2026-10-10) — …nor before its hand boundary is REACHED: a table whose
   // last hand left a 0-chip entrant the bust check has not eliminated yet
   // (handleHandComplete is still in its per-player DB awaits) is deferred the
@@ -35222,18 +35394,21 @@ function handleTableRebalance(tournamentId: string): void {
     if (!breakSeat) { withoutLiveSeat.push(player); continue; }
     movers.push({ player, breakSeatIdx, breakSeat });
   }
-  // Empty seats first (in table order, as before), then busted seats.
+  // Empty seats first (in table order, as before), then busted seats — and last of
+  // all (owner 2026-12-27) a busted seat whose cards are still on screen there.
   const emptyTargets: Array<{ tid: string; table: PokerTable; seatIdx: number }> = [];
   const bustedTargets: Array<{ tid: string; table: PokerTable; seatIdx: number }> = [];
+  const showingTargets: Array<{ tid: string; table: PokerTable; seatIdx: number }> = [];
   for (const tid of remainingTables) {
     const t = tableManager.getTable(tid);
     if (!t) continue;
     for (let i = 0; i < MAX_SEATS; i++) {
       if (!tournamentSeatIsPlaceable(tournamentId, t, i)) continue;
-      (t.seats[i].state === 'empty' ? emptyTargets : bustedTargets).push({ tid, table: t, seatIdx: i });
+      const into = t.seats[i].state === 'empty' ? emptyTargets : seatShowsFinishedHand(tid, t, i) ? showingTargets : bustedTargets;
+      into.push({ tid, table: t, seatIdx: i });
     }
   }
-  const targets = [...emptyTargets, ...bustedTargets];
+  const targets = [...emptyTargets, ...bustedTargets, ...showingTargets];
   if (targets.length < movers.length) {
     // checkRebalance counted the same seats, so this should not happen; if it
     // does, the table is NOT broken — nobody is left without a seat.
@@ -35321,6 +35496,7 @@ function handleTableRebalance(tournamentId: string): void {
     rehomeBrokenTableWatchers(tournamentId, breakTableId);
     tableManager.removeTable(breakTableId);
     tableProgressListeners.delete(breakTableId); // #7: don't leak the listener key
+    handEndWindows.delete(breakTableId);
   }, 5000);
 
   // Broadcast updated state to remaining tables
@@ -35372,6 +35548,7 @@ function handleTableRebalance(tournamentId: string): void {
 // it. Each tournament's rebalance is independent of the others'.
 function sweepTournamentRebalances(): void {
   pruneBrokenTournamentTables(); // P8 — time-based retention
+  pruneHandEndWindows();         // owner 2026-12-27 — bounded memory (tables that are gone)
   // 2026-10-22 — overflow tables: forget broken / retired ones; the first-deal backstop.
   serviceQualifierOverflowTables();
   // 2026-10-23 (qualifier lifecycle S4) — the early rooms: every held event seats

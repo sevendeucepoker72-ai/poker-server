@@ -87,6 +87,7 @@ function world(t: PokerTable, opts: { quick?: boolean; bombPot?: boolean } = {})
   const scope: Record<string, unknown> = {
     tableManager: { getTable: (id: string) => (id === T ? t : undefined), getTableList: () => [{ tableId: T }] },
     MAX_SEATS, GamePhase, FiveCardDrawTable, DrawPhases: DRAWS,
+    handEndWindowLeftMs: () => 0,   // no tournament table here: no end-of-hand window (owner 2026-12-27)
     pendingAutoStartTimers, pendingSeatRemovalAfterHand,
     quickTables: new Set<string>(quick ? [T] : []), quickGames: new Map(),
     tournamentTables: new Map(), brokenTournamentTables: new Set(), playerSessions: new Map(), multiTableSessions: new Map(),

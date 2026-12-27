@@ -123,6 +123,8 @@ const constOf = (name: string): number => {
   return Number(m[1].replace(/_/g, ''));
 };
 const TURN_TIMEOUT_MS = constOf('TURN_TIMEOUT_MS');
+// Owner 2026-12-27: a tournament table's full clock is 20 s (cash stays at TURN_TIMEOUT_MS).
+const TOURNAMENT_TURN_TIMEOUT_MS = constOf('TOURNAMENT_TURN_TIMEOUT_MS');
 const ABSENT_TOURNAMENT_SEAT_TURN_MS = constOf('ABSENT_TOURNAMENT_SEAT_TURN_MS');
 
 function compile(over: Partial<typeof P> = {}): string {
@@ -381,7 +383,7 @@ function world(opts: WorldOpts = {}) {
     // armTurnTimer's state.
     turnTimers: new Map(), turnWarningTimers: new Map(), turnStartedAtMap: new Map(), turnStartedSeatMap: new Map(),
     turnStartedHandMap: new Map(), turnStartedPhaseMap: new Map(), globalTurnId: 0, DrawPhases: [GamePhase.Draw1, GamePhase.Draw2, GamePhase.Draw3], GamePhase,
-    TURN_TIMEOUT_MS, ABSENT_TOURNAMENT_SEAT_TURN_MS,
+    TURN_TIMEOUT_MS, TOURNAMENT_TURN_TIMEOUT_MS, ABSENT_TOURNAMENT_SEAT_TURN_MS,
     qualifierIdOfTable: () => null,   // F10 — no qualifier tables in this world
     // 2026-11-02 (broadcast P1-S6) — the seat restore's detach forces voice off on landing at a
     // qualifier table: none here (tests/qualifierVoiceOff.test.ts tests it).
@@ -962,7 +964,7 @@ describe('U4 — an absent tournament seat past its hand limit acts on a short c
     return { w, acted };
   }
 
-  it(`tournament seat past the limit (handsRemaining 0): acted for after ${ABSENT_TOURNAMENT_SEAT_TURN_MS}ms, not ${TURN_TIMEOUT_MS}ms`, async () => {
+  it(`tournament seat past the limit (handsRemaining 0): acted for after ${ABSENT_TOURNAMENT_SEAT_TURN_MS}ms, not ${TOURNAMENT_TURN_TIMEOUT_MS}ms`, async () => {
     const { acted } = await aliceToAct({ tournament: true, handsRemaining: 0 });
     jest.advanceTimersByTime(ABSENT_TOURNAMENT_SEAT_TURN_MS - 1);
     expect(acted()).toBe(false);
@@ -972,7 +974,7 @@ describe('U4 — an absent tournament seat past its hand limit acts on a short c
 
   it('BEFORE the limit he keeps the full clock (he may be reconnecting)', async () => {
     const { acted } = await aliceToAct({ tournament: true, handsRemaining: 2 });
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS - 1);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS - 1);
     expect(acted()).toBe(false);
     jest.advanceTimersByTime(1);
     expect(acted()).toBe(true);
@@ -985,7 +987,7 @@ describe('U4 — an absent tournament seat past its hand limit acts on a short c
     w.reservedSeats.delete(ALICE);                              // the restore consumed it
     jest.advanceTimersByTime(ABSENT_TOURNAMENT_SEAT_TURN_MS);
     expect(acted()).toBe(false);
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS - 1000 - ABSENT_TOURNAMENT_SEAT_TURN_MS - 1);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS - 1000 - ABSENT_TOURNAMENT_SEAT_TURN_MS - 1);
     expect(acted()).toBe(false);
     jest.advanceTimersByTime(1);                                // 30s after the turn began
     expect(acted()).toBe(true);
@@ -1578,7 +1580,7 @@ describe('P-i (round 6) — an absent tournament seat checks, limps at most ONE 
     expect(w.table.startNewHand()).toBe(true);
     for (let g = 0; g < 40 && w.table.isHandInProgress(); g++) {
       w.m.armTurnTimer('t1');
-      jest.advanceTimersByTime(TURN_TIMEOUT_MS);
+      jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS);
     }
     return { folds, calls };
   }
@@ -1628,7 +1630,7 @@ describe('P-i (round 6) — an absent tournament seat checks, limps at most ONE 
     const actions: Array<[number, PlayerAction]> = [];
     w.table.on('playerAction', (d: { seatIndex: number; action: PlayerAction }) => actions.push([d.seatIndex, d.action]));
     w.m.armTurnTimer('t1');
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS);
     return { w, actions, bobBefore };
   }
 
@@ -1659,7 +1661,7 @@ describe('P-i (round 6) — an absent tournament seat checks, limps at most ONE 
     const actions: Array<[number, PlayerAction]> = [];
     w.table.on('playerAction', (d: { seatIndex: number; action: PlayerAction }) => actions.push([d.seatIndex, d.action]));
     w.m.armTurnTimer('t1');
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS);
     return { w, first, actions };
   }
 
@@ -1695,7 +1697,7 @@ describe('P-i (round 6) — an absent tournament seat checks, limps at most ONE 
     const actions: Array<[number, PlayerAction]> = [];
     w.table.on('playerAction', (d: { seatIndex: number; action: PlayerAction }) => actions.push([d.seatIndex, d.action]));
     w.m.armTurnTimer('t1');
-    jest.advanceTimersByTime(TURN_TIMEOUT_MS);
+    jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS);
     return { w, actions };
   }
 
@@ -1739,7 +1741,7 @@ describe('P-i (round 6) — an absent tournament seat checks, limps at most ONE 
     levelUpMidHand(w.table);
     for (let g = 0; g < 40 && w.table.isHandInProgress(); g++) {
       w.m.armTurnTimer('t1');
-      jest.advanceTimersByTime(TURN_TIMEOUT_MS);
+      jest.advanceTimersByTime(TOURNAMENT_TURN_TIMEOUT_MS);
     }
     expect(w.table.wentToShowdown).toBe(true);
     expect(amounts.length).toBeGreaterThan(0);
