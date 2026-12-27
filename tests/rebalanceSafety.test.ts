@@ -5642,6 +5642,58 @@ s2x.tableHoldForState = tournamentTableHoldForState;
     expect(x.counts()).toEqual([7, 6]);
     expect(TB.seats[0].playerId).not.toBe('b0');
   });
+
+  /** TA: 9 seated, a1 lost the hand on its screen (a real hand: he holds cards); its window is open (3 s). */
+  function bustedOnScreen(tb: number) {
+    const x = bal({ layout: { TA: field('a', 9, 5000, 100), TB: field('b', tb, 5000, 200) } });
+    handOn(x.t('TA'));
+    x.w.m.noteHandEndWindow('TA', x.t('TA'));
+    bust(x.w, 'TA', [1]);
+    expect(x.t('TA').seats[1].holeCards).toHaveLength(2);
+    expect(x.w.m.handEndWindowLeftMs('TA')).toBe(3000);
+    return x;
+  }
+  const lateInto = (x: Bal, pid: string) => x.s2x.late(x.w.mkSocket(`S-${pid}`), { tournamentId: x.w.tid, startingStack: 5000 }, { playerId: pid, playerName: pid, masterPlayerId: `m-${pid}` });
+
+  it('2026-12-27 — a LATE ENTRY never sits down on a busted seat whose cards are still on screen while another seat is free (another table too); it is still seated there when nothing else is, and as before once the window is over', () => {
+    // An empty seat of the SAME table, higher up.
+    const same = bustedOnScreen(9);
+    same.t('TA').standUp(8);
+    const a8 = same.w.tm.getTournament(same.w.tid)!.players.find((p) => p.playerId === 'a8')!;
+    a8.eliminated = true;
+    expect(lateInto(same, 'late1')).toEqual({ tableId: 'TA', seatIndex: 8 });
+    expect(same.t('TA').seats[1]).toMatchObject({ playerId: 'a1', eliminated: true });
+    expect(same.t('TA').seats[1].holeCards).toHaveLength(2);
+    // Only that busted seat at TA (8 alive), TB full but for a seat (8 alive): TB.
+    const other = bustedOnScreen(8);
+    expect(lateInto(other, 'late1')).toEqual({ tableId: 'TB', seatIndex: 8 });
+    expect(other.t('TA').seats[1].holeCards).toHaveLength(2);
+    // Nothing else anywhere: he is seated, not refused.
+    const only = bustedOnScreen(9);
+    expect(lateInto(only, 'late1')).toEqual({ tableId: 'TA', seatIndex: 1 });
+    expect(only.t('TA').seats[1]).toMatchObject({ playerId: 'late1', chipCount: 5000, eliminated: false });
+    // The window over: the first placeable seat of the fewest-alive table, as before.
+    const over = bustedOnScreen(8);
+    jest.advanceTimersByTime(3000);
+    expect(lateInto(over, 'late1')).toEqual({ tableId: 'TA', seatIndex: 1 });
+  });
+
+  it('2026-12-27 — a RE-ENTRY seconds after his bust: his own dead seat stays on screen while another busted seat is free; else (or once the window is over) his own seat first, as before', () => {
+    const again = (x: Bal) => x.s2x.busted(x.w.mkSocket('S-a1b'), { tournamentId: x.w.tid, startingStack: 5000 }, x.w.tm.getTournament(x.w.tid)!, { playerId: 'a1', playerName: 'a1' }, 5000);
+    const x = bustedOnScreen(9);
+    bust(x.w, 'TB', [8]);                                                    // busted earlier: no cards on TB's screen
+    expect(again(x)).toEqual({ tableId: 'TB', seatIndex: 8 });
+    expect(x.t('TA').seats[1]).toMatchObject({ playerId: 'a1', eliminated: true });
+    expect(x.t('TA').seats[1].holeCards).toHaveLength(2);
+    expect(x.w.tm.getTournament(x.w.tid)!.players.find((p) => p.playerId === 'a1')).toMatchObject({ eliminated: false, chips: 5000 });
+    expect(x.w.seatless()).toEqual([]);
+    const only = bustedOnScreen(9);
+    expect(again(only)).toEqual({ tableId: 'TA', seatIndex: 1 });
+    const over = bustedOnScreen(9);
+    bust(over.w, 'TB', [8]);
+    jest.advanceTimersByTime(3000);
+    expect(again(over)).toEqual({ tableId: 'TA', seatIndex: 1 });
+  });
 });
 
 /**
@@ -7130,4 +7182,99 @@ hx.short = tournamentShortTableHolds;
     expect([x.t('TA').handNumber, x.t('TB').handNumber]).toEqual([2, 2]);
     expect(x.hx.stats).toMatchObject({ errors: 0, watchdogReleases: 0 });
   });
+
+  /**
+   * Review of the end-of-hand window: the worst outcome is a table that never deals again. A whole
+   * 27-player qualifier on the REAL scheduler (scheduleAutoStart), gate, breaks, fills, balance,
+   * hand-for-hand and 5 s sweep, on the clock: random play, 'Deal now' (the REAL 'startHand') tapped
+   * at random, director pauses that start and end anywhere (inside a window too).
+   */
+  async function playEvent(seed: number) {
+    let n = seed * 7919;
+    const rnd = () => (n = (n * 48271) % 2147483647) / 2147483647;
+    const x = hfh({
+      layout: { TA: field('a', 9, 5000, 100), TB: field('b', 9, 5000, 200), TC: field('c', 9, 5000, 300) },
+      helpersOver: (h) => `${h}\n${fnSrc('function scheduleAutoStart(')}\n${fnSrc('function sweepTournamentRebalances(')}\nhx.schedule = scheduleAutoStart; hx.sweep = sweepTournamentRebalances;\n`,
+      scope: { clearHandSnapshot: async () => {} },
+    });
+    const wrong: string[] = [];
+    const rested = new Map<string, { at: number; ms: number }>();             // the finished hand each table rests on
+    let pauses = 0, lastPause = 0, exact = 0, soleSince = Infinity;
+    const early = (id: string, what: string) => {
+      const r = rested.get(id);
+      if (r && Date.now() - r.at < r.ms) wrong.push(`${what} ${id} ${Date.now() - r.at} ms into its ${r.ms} ms`);
+    };
+    for (const [id, t] of x.w.tables) {
+      t.on('handStarted', () => {
+        early(id, 'dealt');
+        const r = rested.get(id);
+        // One table left, no pause since: nothing else may hold the deal, so it comes exactly at the end of the window.
+        if (r && x.ids().length === 1 && lastPause < r.at && r.at > soleSince) { exact++; if (Date.now() - r.at !== r.ms) wrong.push(`the last table waited ${Date.now() - r.at} ms, not ${r.ms}`); }
+        rested.delete(id);
+      });
+      t.on('handResult', (d: any) => {                                        // the listener's own order
+        x.w.m.noteHandEndWindow(id, t);
+        rested.set(id, { at: Date.now(), ms: x.w.m.handEndWindowLeftMs(id) });
+        void x.w.m.handleHandComplete(id, d.results);
+        x.hx.schedule(id);
+      });
+    }
+    const push = x.roomEmits.push.bind(x.roomEmits);
+    x.roomEmits.push = (...e) => { for (const i of e) if (i.ev === 'tableBroken') early(i.d.tableId, 'broken'); return push(...e); };
+    const cup = () => x.w.tm.getTournament(x.w.tid)!;
+    const act = (t: PokerTable) => {
+      const i = t.activeSeatIndex;
+      if (i < 0) return;
+      const r = rnd();
+      const facing = t.currentBetToMatch > t.seats[i].currentBet;
+      if (r < 0.05) { if (t.playerAllIn(i)) return; }
+      else if (r < 0.45 && facing) { t.playerFold(i); return; }
+      if (facing ? !t.playerCall(i) && !t.playerAllIn(i) : !t.playerCheck(i)) t.playerFold(i);
+    };
+    x.hx.restartWaiting(x.w.tid, { startWaiting: true });
+    let resumeAt = 0;
+    for (let ms = 200; cup().status === 'running' && ms < 6 * HOUR && wrong.length === 0; ms += 200) {
+      jest.advanceTimersByTime(200);
+      if (ms % 5000 === 0) x.hx.sweep();
+      for (const id of x.ids()) { const t = x.w.tables.get(id); if (t?.isHandInProgress() && rnd() < 0.6) act(t); }
+      await flush();
+      if (cup().status !== 'running') break;
+      if (soleSince === Infinity && x.ids().length === 1) soleSince = Date.now();
+      if (rnd() < 0.05) {                                                     // somebody taps 'Deal now'
+        const sids = [...x.w.playerSessions.keys()];
+        const sid = sids[Math.floor(rnd() * sids.length)];
+        if (sid) await x.w.wireSocket(sid).handlers.startHand({});
+      }
+      if (!cup().paused && rnd() < 0.002) { x.w.tm.pauseTournament(x.w.tid, true); pauses++; resumeAt = Date.now() + 1000 + Math.floor(rnd() * 20_000); lastPause = Date.now(); }
+      else if (cup().paused) {
+        lastPause = Date.now();
+        if (Date.now() >= resumeAt) { x.w.tm.pauseTournament(x.w.tid, false); for (const id of x.ids()) x.hx.schedule(id); }
+      }
+      for (const id of x.ids()) {
+        const r = rested.get(id);
+        if (!r || cup().paused || x.w.tm.getAlivePlayersOnTable(x.w.tid, id).length < 2) continue;
+        const idle = Date.now() - Math.max(r.at, lastPause);
+        if (idle > 120_000) wrong.push(`${id} has not dealt for ${idle} ms (timer ${x.w.pendingAutoStartTimers.has(id)}, break pending ${x.w.m.tournamentBreaksAwaitingHandEnd.has(id)}, hand-for-hand ${x.hx.states.size})`);
+      }
+    }
+    return { x, wrong, pauses, exact, places: cup().players.map((p) => p.finishPosition).sort((p, q) => p - q), status: cup().status };
+  }
+
+  it('2026-12-27 — whole events on the real clock (random play, Deal now taps, pauses anywhere): no table ever stops dealing, none deals or breaks inside a window, the last table deals exactly when its window ends, and every event ends with places 1..27', async () => {
+    const sum = { rounds: 0, breaksWaited: 0, dealsWaited: 0, pauses: 0, exact: 0 };
+    for (const seed of [1, 2, 3, 4, 5, 6]) {
+      const e = await playEvent(seed);
+      expect({ seed, wrong: e.wrong, status: e.status, places: e.places }).toEqual({ seed, wrong: [], status: 'finished', places: permutation(27) });
+      expect(e.x.w.m.handEndWindowStats.errors).toBe(0);
+      expect(e.x.hx.stats).toMatchObject({ errors: 0, watchdogReleases: 0 });
+      expect(e.x.w.logs.filter((l) => l.startsWith('ERR'))).toEqual([]);
+      sum.rounds += e.x.hx.stats.rounds;
+      sum.breaksWaited += e.x.w.m.handEndWindowStats.breaksWaited;
+      sum.dealsWaited += e.x.w.m.handEndWindowStats.dealsWaited;
+      sum.pauses += e.pauses;
+      sum.exact += e.exact;
+    }
+    // It really went through what it is about.
+    for (const [k, v] of Object.entries(sum)) expect({ k, happened: v > 0 }).toEqual({ k, happened: true });
+  }, 120_000);
 });

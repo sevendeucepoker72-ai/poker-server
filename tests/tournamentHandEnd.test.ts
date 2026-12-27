@@ -318,6 +318,24 @@ describe('nothing shortens the window and nothing stacks a second one', () => {
     expect(untilDealt(w)).toBe(2000);
   });
 
+  it('a timer that fires 1 ms early, the last ms passing while it is re-armed: dealt at once, not 1.5 s later on top of the whole window', () => {
+    const w = world({ seats: ['human', 'human'] });
+    w.deal();
+    checkDown(w);
+    const endsAt = w.m.handEndWindowOf(T, w.table).endsAt;
+    clearTimeout(w.pendingAutoStartTimers.get(T));        // the early timer is the call below
+    w.pendingAutoStartTimers.delete(T);
+    jest.advanceTimersByTime(5999);
+    const clock = jest.spyOn(Date, 'now');
+    clock.mockReturnValueOnce(endsAt - 1).mockReturnValue(endsAt);   // the gate reads 1 ms, the re-arm reads 0
+    w.m.autoStartNextHand(T);
+    clock.mockRestore();
+    expect(w.m.handEndWindowStats.dealsWaited).toBe(1);
+    expect(w.table.handNumber).toBe(1);
+    jest.advanceTimersByTime(1);
+    expect(w.table.handNumber).toBe(2);
+  });
+
   it('once it is over, a re-arm uses its own delay as before, and a deal by hand works at once', async () => {
     const w = world({ seats: ['human', 'human'] });
     w.deal();

@@ -5364,9 +5364,13 @@ function seatQualifierLateEntrant(socket: Socket, qt: QualifierTournamentReg, re
     }))
     .filter((x): x is { tid: string; table: PokerTable; alive: number; breakPending: boolean } => !!x.table)
     .sort((a, b) => (Number(a.breakPending) - Number(b.breakPending)) || (a.alive - b.alive));
-  for (const { tid, table } of tables) {
+  // Owner 2026-12-27 — a busted seat whose cards are still on screen (the end-of-hand
+  // window) LAST of all, at any table: a new player sitting down there wipes the hand
+  // everybody is looking at. Still used when nothing else is free: he is never refused.
+  for (const showing of [false, true]) for (const { tid, table } of tables) {
     for (let s = 0; s < table.seats.length; s++) {
       if (!tournamentSeatIsPlaceable(tournamentId, table, s)) continue;
+      if (showing ? !seatShowsFinishedHand(tid, table, s) : seatShowsFinishedHand(tid, table, s)) continue;
       if (table.seats[s].state !== 'empty') vacateBustedTournamentSeat(table, tid, s);
       if (!tournamentManager.addLateEntrant(tournamentId, reg.playerId, reg.playerName, socket.id, stack, { masterUserId: reg.masterPlayerId })) return null;
       if (!table.sitDown(s, reg.playerName, stack, reg.playerId, false)) {
@@ -5396,7 +5400,7 @@ function seatQualifierLateEntrant(socket: Socket, qt: QualifierTournamentReg, re
  * those first): a BUSTED seat, by the rule late entry and the rebalance use
  * (tournamentSeatIsPlaceable; stood up first, vacateBustedTournamentSeat). His
  * OWN dead seat first (no dead seat with his playerId is left behind), else the
- * fewest-alive table's. Seated with the starting stack and reinstated
+ * fewest-alive table's (2026-12-27: one whose cards are still on screen last). Seated with the starting stack and reinstated
  * (reinstateForReentry — places stay 1..N), this socket's session bound to it
  * (P-g detach first). Before, re-entry looked at EMPTY seats only: once the
  * field had filled its tables (and after every rebalance) a re-entry was
@@ -5429,6 +5433,9 @@ function seatQualifierReentrantOnBustedSeat(
       }
     }
   }
+  // Owner 2026-12-27 — a seat whose cards are still on screen LAST (his own too: he taps
+  // Re-enter seconds after the hand that busted him, while the others still look at it).
+  candidates.sort((a, b) => Number(seatShowsFinishedHand(a.tid, a.table, a.s)) - Number(seatShowsFinishedHand(b.tid, b.table, b.s)));
   for (const { tid, table, s, own } of candidates) {
     if (!tournamentSeatIsPlaceable(tournamentId, table, s)) continue;
     vacateBustedTournamentSeat(table, tid, s);
@@ -12739,9 +12746,11 @@ function autoStartNextHand(tableId: string): void {
   // before that: no break, no move off this table, no deal. Re-armed for exactly
   // what is left — never a second full wait. A pause, a bust check, a break and
   // hand-for-hand are all handled then, in their own order below.
+  // (Delay 0: a timer may fire 1 ms early; when that last ms passes before the re-arm
+  // reads the clock again, the default 1.5 s would come on top of the whole window.)
   if (handEndWindowLeftMs(tableId) > 0) {
     handEndWindowStats.dealsWaited++;
-    scheduleAutoStart(tableId);
+    scheduleAutoStart(tableId, 0);
     return;
   }
 
@@ -32029,6 +32038,7 @@ function seatShowsFinishedHand(tableId: string, table: PokerTable, seatIndex: nu
 /**
  * The seat a single mover takes at `tableId`: its first placeable one, never a busted
  * seat whose cards are still on screen (-1 = none right now; the next pass finds it).
+ * (A table break, a late entry and a re-entry cannot wait: they use such a seat last.)
  */
 function tournamentMoverSeatAt(tournamentId: string, tableId: string, table: PokerTable): number {
   for (let i = 0; i < MAX_SEATS; i++) {
