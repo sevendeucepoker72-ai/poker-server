@@ -20,6 +20,7 @@ import { HandEndWindow, RUNOUT_STEP_MS, handEndLeftMs, openHandEndWindow, runout
 import { parseMasterSchedule, MasterScheduleEntry, qualifierEventConfig, leagueFinishFrameFields, qualifierWindows, qualifierStatusOf, seatsForTopWith, seatsWonAt, qualifierStructure, qualifierBlindLevels, QUALIFIER_BASE_STACK, QUALIFIER_MAX_REENTRIES, qualifierReEntriesLeft, QUALIFIER_OVERFLOW_TABLES_MAX, qualifierOverflowTablesCap, parseQualifierOverflowCapUpdate, qualifierOverflowCapLabel, qualifierTestTimeScale, qualifierBreakConfig, QUALIFIER_BREAK_EVERY_LEVELS, QUALIFIER_BREAK_MINUTES, qualifierTablesOpenBeforeMin, parseQualifierTablesOpenUpdate, handForHandApplies, qualifierHandForHandOnAtBoot, qualifierHandForHandWatchdogMs, qualifierHandForHandHardCapMs, QUALIFIER_HAND_FOR_HAND_STALL_MS, qualifierHandForHandOnText, QUALIFIER_HAND_FOR_HAND_TEXT, QUALIFIER_HAND_FOR_HAND_OFF_TEXT, handForHandNoticePops, QUALIFIER_LATE_REG_CLOSED_BUBBLE_TEXT, qualifierLateRegClosedText, qualifierLateRegCloseRule, QUALIFIER_HELP_TOOLS_OFF_TEXT, notQualifiedText, onlineLeagueGivesWeeklyCredits, QUALIFIER_LATE_REG_SWITCH_MAX_MS, denverClockText, qualifierLateRegReopenedText, qualifierLateRegExtendedText, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TOAST_TEXT, QUALIFIER_LATE_REG_CLOSED_DIRECTOR_TEXT, parseQualifierLateRegUntil, cleanQualifierLateRegBy, qualifierLateRegClosedTimeText } from './game/qualifierSchedule';
 import { samplePresence, partitionByPresence, QUALIFIER_PRESENCE_LEAD_MS, noShowsSeatedAbsent, presentNeededToStart } from './game/qualifierNoShow';
 import { registrantNamesOf, qualifierResultsPointer, serializeFinishedStandings, parseFinishedStandings, FinishedStandingsPersistence } from './game/lobbyLists';
+import { standingsEventBlock, StandingsEvent } from './game/liveStandings';
 import { clubTournamentBlindLevels } from './game/clubTournaments';
 import { createPrizeLedger, prizeLedgerStats, LedgerCredit } from './game/prizeLedger';
 import { createQualifierCreditRefundQueue, qualifierCreditRefundStats, type QualifierCreditRefundOutcome } from './game/qualifierCreditRefunds';
@@ -924,6 +925,15 @@ tournamentManager.breaksEnabled = process.env.QUALIFIER_BREAKS !== '0';
 // qualifier's SEAT BUBBLE (or 2:00 PM, whichever comes first): TournamentManager asks
 // each event's bubble at every elimination (non-qualifier tournaments: null, never).
 tournamentManager.lateEntryBubbleOf = qualifierLateEntryBubbleOf;
+// 2026-12-29 (owner: "When people are playing in league or the weekly qualifier they want to
+// know the standings while they play") — for getTournamentStandings: the event block of a
+// league night / qualifier, and what the seats hold in a hand stuck in Showdown after a
+// payout fault (the chips an answer shows are right there too).
+tournamentManager.liveStandingsEventOf = liveStandingsEventOf;
+tournamentManager.settledHoldingsOf = restingShowdownHoldings;
+// A bust of a hand-for-hand hand has no final place before every table has finished it: no
+// notice, no room and no sign-in names one until then, and the standings say it is open.
+tournamentManager.placePendingOf = handForHandBustPending;
 // 2026-11-26 (lobby-lists review fix, finding 1) — the finished rosters kept >= 24 h
 // (who busted in each place) are written to Redis (`poker:finishedStandings:<id>`,
 // TTL = the rest of the keep window) and read back at boot (the listen callback's
@@ -8081,9 +8091,7 @@ function getVariantInfo(table: PokerTable): { variant: VariantType; variantName:
  * (getGameStateForPlayer): the old widget's three keys (blindLevel,
  * nextBlindIn, blindLevelDuration) and the additive `tournamentClock` object
  * poker-3d's HUD clock reads. paidPlaces = the places that win seats
- * (seatsForTopWith) for a qualifier, else null; avgStack = entries x the
- * starting stack / alive (every entry and re-entry brings one starting stack;
- * no chips enter or leave a qualifier otherwise).
+ * (seatsForTopWith) for a qualifier, else null; avgStack = averageStackNow.
  */
 interface TournamentClockState {
   blindLevel: number;
@@ -8120,6 +8128,20 @@ function tournamentClockStateFor(tournamentId: string): TournamentClockState | n
   tournamentClockMemo.set(tournamentId, { at: now, sig, value });
   return value;
 }
+/**
+ * The average stack of the players still in. Every entry and re-entry brings one
+ * starting stack (`all` = entries x the starting stack). 2026-12-29 (the standings while
+ * they play: this number stands above the stacks) — the chips of a player removed for
+ * sitting out 30 hands, of a league no-show or of a banned player leave the game with him,
+ * so while it is played the chips the players still in really have are counted (the pots of
+ * the hands being played included). `all` stays the answer when they cannot be read.
+ */
+function averageStackNow(tournamentId: string, alive: number, all: number): number | null {
+  if (!(alive > 0)) return null;
+  let chips: number | null = null;
+  try { chips = tournamentManager.chipsStillIn(tournamentId, tableManager); } catch { /* `all`, as before */ }
+  return Math.round((chips !== null && chips > 0 && chips < all ? chips : all) / alive);
+}
 function buildTournamentClockState(tournamentId: string, t: Tournament, now: number): TournamentClockState | null {
   const c = tournamentManager.getLevelClock(tournamentId);
   if (!c) return null;
@@ -8149,7 +8171,7 @@ function buildTournamentClockState(tournamentId: string, t: Tournament, now: num
       dealsAt: t.pauseReason === 'prestart' ? (qualifierPreStartDealsAt(tournamentId) ?? null) : null,
       playersLeft: c.alive,
       entries: c.entries,
-      avgStack: c.alive > 0 ? Math.round((c.entries * startingChips) / c.alive) : null,
+      avgStack: averageStackNow(tournamentId, c.alive, c.entries * startingChips),
       paidPlaces: q ? seatsForTopWith(q.qt.qualifierType, q.qt.seatPackage ?? null) : null,
       // The names poker-3d's clock also reads (utils/tournamentClock.js):
       levelDurationMs: c.durationSec * 1000,
@@ -8163,6 +8185,35 @@ function buildTournamentClockState(tournamentId: string, t: Tournament, now: num
   };
 }
 // ===== end tournament level clock =====
+
+// ===== Live standings: the event block (owner 2026-12-29) =====
+/**
+ * Owner 2026-12-29 ("When people are playing in league or the weekly qualifier they want
+ * to know the standings while they play") — the `event` block of a getTournamentStandings
+ * answer (TournamentManager.liveStandingsEventOf, assigned at boot): an online qualifier /
+ * Online League night being played or just finished (while its live record is kept: an
+ * hour); null for every other tournament. `tables` = the tables with a player still in.
+ * The numbers are the tables' own clock (buildTournamentClockState: entries, players left,
+ * average stack, level, big blind, the places that win a seat), built fresh: the states'
+ * memo can be half a second behind a bust the rows of the same answer already show.
+ * `lateEntryOpen` = the lobby card's lateRegOpen, from the close as it is RECORDED: asking for
+ * the standings never applies one that is due.
+ */
+function liveStandingsEventOf(tournamentId: string, tables: number): StandingsEvent | null {
+  const q = qualifierOfTournament(tournamentId);
+  const t = q ? tournamentManager.getTournament(tournamentId) : undefined;
+  if (!q || !t || (t.status !== 'running' && t.status !== 'finished')) return null;
+  const now = Date.now();
+  const lateUntil = tournamentManager.lateEntryOpenUntil(tournamentId) ?? qualifierWindows(new Date(q.qt.scheduledAt).getTime(), q.qt.qualifierType).lateRegUntil;
+  return standingsEventBlock({
+    qt: q.qt,
+    clock: buildTournamentClockState(tournamentId, t, now)?.tournamentClock,
+    startingStack: t.config.startingChips || 1000,
+    tables,
+    lateEntryOpen: t.status === 'running' && now <= lateUntil && !tournamentManager.lateEntryClosedRecord(tournamentId),
+  });
+}
+// ===== end live standings event block =====
 
 function getGameStateForPlayer(
   table: PokerTable,
@@ -16594,6 +16645,9 @@ function stakingOffersForViewer(raw: any[], pub: any[], viewerUserId: number | u
  * and the entrant ids — a qualifier entrant's id WAS his login handle — as
  * opaque per-tournament tokens (stable across polls, so the bracket's
  * elimination diff still works).
+ * 2026-12-29 (owner: the standings while they play) — a row also carries `stack`,
+ * `table`, `isYou` and `placePending` when the answer has them, and the answer its `event` block
+ * (src/game/liveStandings.ts). A row is built key by key: nothing else ever leaves.
  */
 function publicTournamentStandings(standings: any): any {
   if (!standings) return standings;
@@ -16605,6 +16659,13 @@ function publicTournamentStandings(standings: any): any {
       playerId: token(p.playerId),
       playerName: publicNameOf(p.playerName),
       chipCount: p.chipCount,
+      // 2026-12-29 — additive, only a player still in: his chips incl. the pot of the hand
+      // being played (until he folds it), and his table's number; and only on the asking account's own row: isYou.
+      ...(Number.isInteger(p.stack) ? { stack: p.stack } : {}),
+      ...(Number.isInteger(p.table) ? { table: p.table } : {}),
+      ...(p.isYou === true ? { isYou: true } : {}),
+      // Out in a hand-for-hand hand that is not over at every table: finishPosition can still change.
+      ...(p.placePending === true ? { placePending: true } : {}),
       // 2026-11-26 (lobby-lists review fix, finding 4) — additive, only when true:
       // a disqualified entrant (finishPosition already null: he holds no place) and a
       // TDA tie (his stored place, tied). TournamentManager / lobbyLists.standingsPlaceOf.
@@ -27079,17 +27140,29 @@ Give feedback in this JSON format:
   // R2 (P3) — without an id: the VIEWER's running tournament (the one his
   // account has an entry in) first, then the first running one — it used to be
   // whichever tournament happened to be first in the list.
+  // 2026-12-29 (owner: "When people are playing in league or the weekly qualifier they
+  // want to know the standings while they play") — every player at a league / qualifier
+  // table asks this every few seconds, with the tournament's id. The answer also carries
+  // the chips including the pot, the tables, the event, and `isYou` on the row of the
+  // ACCOUNT behind this socket (a signed-out one: on none). It never throws into the
+  // socket: an uncaught throw is the crash flush, which voids the event being played.
   socket.on('getTournamentStandings', (...args: unknown[]) => {
-    const data = args[0] && typeof args[0] === 'object' ? args[0] as { tournamentId?: unknown } : {};
-    let tid = typeof data.tournamentId === 'string' && data.tournamentId ? data.tournamentId : undefined;
-    if (!tid) {
+    let tid: string | undefined;
+    try {
+      const data = args[0] && typeof args[0] === 'object' ? args[0] as { tournamentId?: unknown } : {};
+      tid = typeof data.tournamentId === 'string' && data.tournamentId ? data.tournamentId : undefined;
       const viewer = tournamentViewerOf(socket.id);
-      // R2 (TOURNEY-14) — asked WITH the viewer: his own (unlisted) club tournament is in it.
-      const running = (tournamentManager.getTournamentList(viewer) as any[]).filter((t) => t.status === 'running');
-      const own = viewer ? running.find((t) => tournamentManager.entryOfAccount(t.tournamentId, viewer)) : undefined;
-      tid = (own || running[0])?.tournamentId;
+      if (!tid) {
+        // R2 (TOURNEY-14) — asked WITH the viewer: his own (unlisted) club tournament is in it.
+        const running = (tournamentManager.getTournamentList(viewer) as any[]).filter((t) => t.status === 'running');
+        const own = viewer ? running.find((t) => tournamentManager.entryOfAccount(t.tournamentId, viewer)) : undefined;
+        tid = (own || running[0])?.tournamentId;
+      }
+      socket.emit('tournamentStandings', tid ? publicTournamentStandings(tournamentManager.getTournamentStandings(tid, tableManager, { viewer })) : null);   // R1 — public names, opaque ids
+    } catch (e) {
+      tournamentManager.noteStandingsFailure('answer', tid ?? null, e);
+      socket.emit('tournamentStandings', null);   // the app keeps the list it has and asks again later
     }
-    socket.emit('tournamentStandings', tid ? publicTournamentStandings(tournamentManager.getTournamentStandings(tid, tableManager)) : null);   // R1 — public names, opaque ids
   });
 
   socket.on('registerTournament', async (data: { tournamentId: string; playerName: string }) => {

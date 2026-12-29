@@ -3,6 +3,10 @@ import {
   FinishedStandingsStore, FinishedStandingsRecord, FinishedStandingsPersistence, registrantNamesOf, keptCardOf,
   keptFinishedItemOf, rosterHasAccount, standingsPlaceOf, qualifierCardKey, StandingsRow,
 } from './lobbyLists';
+import {
+  addStacksAndTables, chipsStillIn, EventSeats, eventSeatsOf, keptRowIndexOf, LastSeen, LiveStandingsRow, StandingsAnswer, StandingsEvent,
+  StandingsViewer,
+} from './liveStandings';
 
 export interface BlindLevel {
   sb: number;
@@ -584,6 +588,33 @@ export class TournamentManager {
    * Health r2Play.lobbyLists (finishedStandingsHealth).
    */
   private readonly finishedStandings = new FinishedStandingsStore();
+  /**
+   * 2026-12-29 (owner: "When people are playing in league or the weekly qualifier they
+   * want to know the standings while they play. It should show") — what only index.ts
+   * knows about an event being played, for getTournamentStandings (assigned at boot;
+   * null = a world without it, the answer then goes without):
+   *  - liveStandingsEventOf: the `event` block of an online qualifier / Online League
+   *    night (its numbers are the tables' own clock), null for any other tournament;
+   *  - settledHoldingsOf: what each seat holds in a hand STUCK in Showdown after a
+   *    payout fault (restingShowdownHoldings), null for every other table.
+   */
+  liveStandingsEventOf: ((tournamentId: string, tables: number) => StandingsEvent | null) | null = null;
+  settledHoldingsOf: ((table: any) => number[] | null) | null = null;
+  /** Did this entrant bust in a hand-for-hand hand that is not settled yet (handForHandBustPending)? His stored place can still change. */
+  placePendingOf: ((tournamentId: string, playerId: string) => boolean) | null = null;
+  /**
+   * 2026-12-29 — the chips each player still in was last seen with (and at which seat), for
+   * the moment he has no seat (he is being moved): never his starting stack again, never 0,
+   * never the seat of an entry he busted. In memory only, gone with the tournament.
+   */
+  private readonly lastSeenStacks = new WeakMap<Tournament, Map<string, LastSeen>>();
+  /**
+   * 2026-12-29 — parts of a standings answer that could not be built (the rest of the
+   * answer went out). Health r2Play.lobbyLists.standingsFailures — should stay 0; the log
+   * line `standings_part_failed` comes at most once a minute (everybody at the tables asks).
+   */
+  private standingsFailures = 0;
+  private standingsFailureLoggedAt = 0;
 
   constructor() {
     this.createTemplateTournaments();
@@ -925,7 +956,17 @@ export class TournamentManager {
 
   /** 2026-11-25 — health r2Play.lobbyLists: the kept finished rosters (see lobbyLists.FinishedStandingsStats) + how many are kept now. */
   finishedStandingsHealth(): Record<string, number> {
-    return { ...this.finishedStandings.stats, kept: this.finishedStandings.size };
+    return { ...this.finishedStandings.stats, kept: this.finishedStandings.size, standingsFailures: this.standingsFailures };
+  }
+
+  /** 2026-12-29 — count (and, at most once a minute, log) a part of a standings answer that could not be built. */
+  noteStandingsFailure(part: string, tournamentId: string | null, e: unknown): void {
+    this.standingsFailures++;
+    const now = Date.now();
+    if (now - this.standingsFailureLoggedAt < 60_000) return;
+    this.standingsFailureLoggedAt = now;
+    const error = e instanceof Error ? e.message : typeof e;
+    console.warn(`[Tournament] ${JSON.stringify({ event: 'standings_part_failed', part, tournamentId, error, failures: this.standingsFailures })}`);
   }
 
   /**
@@ -1169,6 +1210,7 @@ export class TournamentManager {
     p.eliminated = false;
     p.finishPosition = 0;
     p.chips = chips;
+    this.lastSeenStacksOf(t).set(playerId, { stack: chips, seat: null });   // 2026-12-29 — the chips he comes back with, never the entry he busted
     delete p.tieGroup;
     clearAwayStreak(p);   // 2026-11-25 — a fresh entry: the sat-out run starts again at 0
     t.eliminationOrder = t.eliminationOrder.filter((id) => id !== playerId);
@@ -2405,27 +2447,34 @@ export class TournamentManager {
    * no qualifier / master result, never the champion) holds no place —
    * finishPosition null + `disqualified: true`, chipCount 0; a TDA TIE keeps its
    * stored place + `tied: true`. Nobody else's place changes.
+   *
+   * 2026-12-29 (owner: "When people are playing in league or the weekly qualifier
+   * they want to know the standings while they play") — with `live` (the socket
+   * handler; `viewer` = the account that asks, null = signed out) the answer ALSO
+   * says, for the players still in, their chips including the pot of a hand they are
+   * in (`stack`) and their table (`table`), marks the asking account's own row (`isYou`) and the
+   * places that can still change (`placePending`) and names the event with its
+   * numbers (`event`): src/game/liveStandings.ts. Additive:
+   * every key and value of before is the same with or without it, and a part
+   * that cannot be built is left out (noteStandingsFailure) — it never costs the
+   * answer, which everybody at the tables asks for every few seconds.
    */
-  getTournamentStandings(tournamentId: string, tableManager: any): {
-    tournamentId: string;
-    name: string;
-    status: TournamentStatus;
-    eliminationOrder: string[];
-    players: StandingsRow[];
-    finishedAt?: number;
-  } | null {
+  getTournamentStandings(tournamentId: string, tableManager: any, live?: { viewer: StandingsViewer }): StandingsAnswer | null {
     const t = this.tournaments.get(tournamentId);
     if (!t) {
       const kept = this.finishedStandings.get(tournamentId);
       if (!kept) return null;
       this.finishedStandings.stats.served++;
+      const players: LiveStandingsRow[] = kept.players;   // copies (FinishedStandingsStore.get)
+      const own = live ? keptRowIndexOf(kept, live.viewer) : -1;
+      if (own >= 0) players[own].isYou = true;
       return {
         tournamentId: kept.tournamentId, name: kept.name, status: kept.status,
-        eliminationOrder: kept.eliminationOrder, players: kept.players, finishedAt: kept.finishedAt,
+        eliminationOrder: kept.eliminationOrder, players, finishedAt: kept.finishedAt,
       };
     }
     const tied = this.tiedPlayerIdsOf(t);
-    const players = t.players.map((p): StandingsRow => {
+    const rowOf = (p: TournamentPlayer): LiveStandingsRow => {
       const eliminated = !!p.eliminated || (p.finishPosition && p.finishPosition > 0);
       let chipCount = 0;
       if (!eliminated) {
@@ -2448,8 +2497,19 @@ export class TournamentManager {
         chipCount,
         ...standingsPlaceOf(p, tied.has(p.playerId)),
       };
-    });
-    return {
+    };
+    // 2026-12-29 — a row that cannot be read is left out: it never costs the others theirs.
+    const entrants: TournamentPlayer[] = [];
+    const players: LiveStandingsRow[] = [];
+    for (const p of t.players) {
+      try {
+        players.push(rowOf(p));
+        entrants.push(p);
+      } catch (e) {
+        this.noteStandingsFailure('row', tournamentId, e);
+      }
+    }
+    const answer: StandingsAnswer = {
       tournamentId,
       name: t.config.name,
       status: t.status,
@@ -2458,5 +2518,78 @@ export class TournamentManager {
       // 2026-11-25 — additive, a finished tournament only: when it finished (ms).
       ...(t.status === 'finished' && t.finishedAt !== null ? { finishedAt: t.finishedAt } : {}),
     };
+    if (live) this.addLiveStandings(answer, t, entrants, tableManager, live.viewer);
+    return answer;
+  }
+
+  private lastSeenStacksOf(t: Tournament): Map<string, LastSeen> {
+    let seen = this.lastSeenStacks.get(t);
+    if (!seen) this.lastSeenStacks.set(t, seen = new Map());
+    return seen;
+  }
+
+  private seatsNow(t: Tournament, tableManager: any, onError: (e: unknown) => void): EventSeats {
+    return eventSeatsOf({
+      // A single-table tournament keeps only `tableId` (F94).
+      tableIds: t.tableIds.length > 0 ? t.tableIds : (t.tableId ? [t.tableId] : []),
+      tableOf: (id) => tableManager?.getTable?.(id),
+      settledHoldingsOf: this.settledHoldingsOf,
+      mappedTableOf: (playerId) => t.playerTableMap.get(playerId),
+      onError,
+    });
+  }
+
+  /**
+   * 2026-12-29 — the chips of the players still in, together (the pots of the hands being
+   * played included): what the tables' clock works the average stack out of. null = not
+   * being played, a table cannot be read, or somebody was never at a seat yet.
+   */
+  chipsStillIn(tournamentId: string, tableManager: any): number | null {
+    const t = this.tournaments.get(tournamentId);
+    if (!t || t.status !== 'running') return null;
+    let unread = false;
+    const seats = this.seatsNow(t, tableManager, () => { unread = true; });
+    return unread ? null : chipsStillIn(t.players, seats, this.lastSeenStacksOf(t));
+  }
+
+  /**
+   * 2026-12-29 — the live part of a standings answer (`answer.players[i]` is
+   * `entrants[i]`'s row): his own row, the places that are still open, the stacks
+   * and tables of the players still in, the event. Each part stands alone: one that
+   * fails is left out.
+   */
+  private addLiveStandings(
+    answer: StandingsAnswer, t: Tournament, entrants: TournamentPlayer[], tableManager: any, viewer: StandingsViewer,
+  ): void {
+    const tournamentId = answer.tournamentId;
+    try {
+      // By ACCOUNT (local user id, else master id) — never by a name, two players can share one.
+      const own = viewer ? this.entryOfAccount(tournamentId, viewer) : undefined;
+      const at = own ? entrants.indexOf(own) : -1;
+      if (at >= 0) answer.players[at].isYou = true;
+    } catch (e) {
+      this.noteStandingsFailure('own_row', tournamentId, e);
+    }
+    try {
+      const pending = t.status === 'running' ? this.placePendingOf : null;
+      if (pending) entrants.forEach((p, i) => { if (p.eliminated && pending(tournamentId, p.playerId)) answer.players[i].placePending = true; });
+    } catch (e) {
+      this.noteStandingsFailure('place_pending', tournamentId, e);
+    }
+    let tables = 0;
+    if (t.status === 'running') {   // registering: nobody has a stack yet; finished: nobody is still in
+      try {
+        const seats = this.seatsNow(t, tableManager, (e) => this.noteStandingsFailure('table', tournamentId, e));
+        tables = addStacksAndTables(answer.players, entrants, seats, this.lastSeenStacksOf(t));
+      } catch (e) {
+        this.noteStandingsFailure('stacks', tournamentId, e);
+      }
+    }
+    try {
+      const event = this.liveStandingsEventOf ? this.liveStandingsEventOf(tournamentId, tables) : null;
+      if (event) answer.event = event;
+    } catch (e) {
+      this.noteStandingsFailure('event', tournamentId, e);
+    }
   }
 }

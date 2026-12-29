@@ -2949,3 +2949,20 @@ noteHandEndWindow(tableId, table)
 stateObj.handEndMs
 hand_end_window_failed
 winnersOfRecord(handHistory)
+# 2026-12-29 (owner: "When people are playing in league or the weekly qualifier they want to know the
+# standings while they play. It should show"; AGENT rule 59) - getTournamentStandings also says, for the
+# players still in, their chips including the pot (stack) and their table, marks the asking ACCOUNT's own
+# row (isYou), says whose place can still change (placePending: hand for hand) and names the event with
+# the numbers of the tables' own clock (event). Additive: every key of before is unchanged. The three boot
+# lines hand TournamentManager what only index.ts knows: without the first the event block is silently
+# gone, without the second a hand stuck in Showdown counts its pot twice, without the third a place that
+# can still change is shown as the final one.
+# The average stack (the clock's and the list's) counts the chips the players still in really have: what
+# left the game with a removed or banned player is not in it.
+# standings_part_failed is the log tag of a part that could not be built. Pinned by tests/liveStandings.test.ts.
+tournamentManager.liveStandingsEventOf = liveStandingsEventOf
+tournamentManager.settledHoldingsOf = restingShowdownHoldings
+tournamentManager.placePendingOf = handForHandBustPending
+seatStackOf(
+tournamentManager.chipsStillIn(tournamentId, tableManager)
+event: 'standings_part_failed'
