@@ -683,6 +683,37 @@ describe('registerQualifierTournament: the league is FREE (no credit), ONE re-en
     expect(JSON.stringify(rows[0].d)).not.toMatch(/Alice/);
   });
 
+  // 2026-12-31 (owner: "they have to be gone from start time all the way to 1 hour past start") — whoever signs up or
+  // re-enters on a started league night IS here (TournamentPlayer.seenSinceStart: the end of the first hour alone never
+  // removes him, tests/tournamentSitOutLimit.test.ts). 2026-12-30: signed up at 6:59 PM, removed at 7:04 PM.
+  it('the REAL sign-up at 6:59 PM (at a table with a free seat, and on an overflow table) and the REAL re-entry mark him as there; not on a night without the first hour\'s mark', async () => {
+    const seen = (w: World, tid: string) => w.tm.getTournament(tid)!.players.find((p) => p.playerId === 'user-101')!.seenSinceStart;
+    const mark = (w: World, tid: string, at: number) => { w.tm.getTournament(tid)!.leagueFirstHourUntil = at + H; };
+    const { w, tid, t } = runningLeague(59 * MIN);
+    mark(w, tid, Date.now() - 59 * MIN);
+    const a = w.mkSocket('SA', ALICE, 'm-alice', 'Alice');
+    await enter(a);
+    expect(w.last('SA')).toEqual(expect.objectContaining({ success: true, lateEntry: true, tableId: 'Q1' }));
+    expect(seen(w, tid)).toBe(true);
+    // The others were seated at the start: nothing says they are here.
+    expect(w.tm.getTournament(tid)!.players.filter((p) => p.playerId !== 'user-101').map((p) => p.seenSinceStart)).toEqual([undefined, undefined]);
+    delete w.tm.getTournament(tid)!.players.find((p) => p.playerId === 'user-101')!.seenSinceStart;
+    bust(w, tid, t, 'user-101');
+    await enter(a);
+    expect(w.last('SA')).toEqual(expect.objectContaining({ success: true, reentry: true }));
+    expect(seen(w, tid)).toBe(true);
+
+    const o = runningLeague(59 * MIN, { usable: 2, overflowMax: 3 });
+    mark(o.w, o.tid, Date.now() - 59 * MIN);
+    await enter(o.w.mkSocket('SA', ALICE, 'm-alice', 'Alice'));
+    expect(o.w.last('SA')).toEqual(expect.objectContaining({ success: true, lateEntry: true, overflowTable: true }));
+    expect(seen(o.w, o.tid)).toBe(true);
+
+    const none = runningLeague(59 * MIN);                                    // no mark (any other tournament): no such field
+    await enter(none.w.mkSocket('SA', ALICE, 'm-alice', 'Alice'));
+    expect(none.w.tm.getTournament(none.tid)!.players.find((p) => p.playerId === 'user-101')).not.toHaveProperty('seenSinceStart');
+  });
+
   it('repair round 1: a cached credit list for the league type (GET /api/qualifiers/online_league fills one with []) never zeroes the free re-entry; the weekly still reads its credits', async () => {
     const { w, tid, t } = runningLeague(50 * MIN);
     const a = w.mkSocket('SA', ALICE, 'm-alice', 'Alice');

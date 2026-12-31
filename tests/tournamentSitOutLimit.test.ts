@@ -41,6 +41,9 @@ import { TournamentManager, DEFAULT_BLIND_LEVELS, clearAwayStreak } from '../src
 import { planHandStartGate, masterIdFromStats, resolveSessionMasterId, HAND_GATE_MAX_STATUS_AGE_MS } from '../src/auth/playGate';
 import { SRC, slice, fnSrc, handlerSrc, load, flush, deferred, SEAT_TEARDOWN_SRC, SEAT_SESSION_FOR_SRC, SEAT_RESTORE_SRC, JOIN_PRECHECK_SRC } from './helpers/indexSource';
 
+// The CONTROL cases load several copies of the real source: 2-3 s alone, over jest's 5 s on a busy machine (full run 2026-12-31).
+jest.setTimeout(30_000);
+
 const P = {
   absentIds: slice('const ABSENT_SEAT_MASTER_ID_TTL_MS', '\n}\n'),
   absentSeatMasterId: fnSrc('function absentSeatMasterId('),
@@ -210,7 +213,7 @@ function world(opts: {
     restoreAbsentTournamentSeat, restoreSeatReservation, tellKeptTournamentSeats, returnTournamentSessionFromSitOut,
     sitOutTournamentSeatAfterTimeout, autoActForSeat, seatHasPlayingSession, awayStreakAtHandEnd, awayStreakResetAt, awayStreakViewOf, awayStreakStats,
     markLeagueFirstHour, removalSignInNotices, handForHandStates, placeAndTellHandForHandBusts,
-    TOURNAMENT_SIT_OUT_HANDS_LIMIT, TOURNAMENT_SIT_OUT_WARN_AT, LEAGUE_SIT_OUT_HANDS_LIMIT, awayStreakLimitOf, awayStreakSeenAt,
+    TOURNAMENT_SIT_OUT_HANDS_LIMIT, TOURNAMENT_SIT_OUT_WARN_AT, LEAGUE_SIT_OUT_HANDS_LIMIT, awayStreakLimitOf, awayStreakSeenAt, timeoutSitOutFirstHourFields,
   }`);
   m.registerEvents(tid);
   const pending = new Map<string, Promise<void>>();
@@ -1920,10 +1923,10 @@ describe('2026-12-31 — the Online League: gone the whole first hour, or gone 2
     preCount(w, 'a1', 18);
     clock.now = SIX + 40 * MIN;
     await w.playHand('TA');
-    // Under the limit it is the hands that count for him, not 7:00 PM …
-    expect(w.m.awayStreakViewOf(w.tid, TA, 1)).toEqual({ handsSatOut: 19, handsLimit: 20, handsLeft: 1, protectedUntil: null });
+    // One hand left at 6:40 PM: he is NOT removed at the next hand's end, so he is told 7:00 PM, never "come back this hand".
+    expect(w.m.awayStreakViewOf(w.tid, TA, 1)).toEqual({ handsSatOut: 19, handsLimit: 20, handsLeft: 1, protectedUntil: SEVEN });
     await w.playHand('TA');
-    // … at it, only the first hour still keeps him.
+    // At the limit, only the first hour still keeps him.
     expect(w.tp('a1')).toMatchObject({ eliminated: false, sitOutHands: 20 });
     expect(w.m.awayStreakViewOf(w.tid, TA, 1)).toEqual({ handsSatOut: 20, handsLimit: 20, handsLeft: 0, protectedUntil: SEVEN });
     expect(w.m.awayStreakStats.protectedHands).toBe(1);
@@ -1934,12 +1937,13 @@ describe('2026-12-31 — the Online League: gone the whole first hour, or gone 2
     expect(w.tp('a1').removedNoShow).toBeUndefined();
   });
 
-  it('the 3-hand warning tells each what is true for him: never there -> late entry; was there -> 17 hands', async () => {
+  it('the 3-hand warning at 6:50 PM tells each what is true for him: never there -> late entry; was there -> 17 hands', async () => {
     const n = nightOf({ away: ['a0', 'a1'] });
     const { w } = n;
     const lobby0 = w.mkSocket('L0', 100);
     const lobby1 = w.mkSocket('L1', 101);
     w.m.awayStreakSeenAt('TA', 1);                              // a1 was at his seat for a moment
+    n.clock.now = SEVEN - 10 * MIN;
     await hands(w, 'TA', 3);
     expect(evs(lobby0, 'tournamentSitOutWarning')).toEqual([{
       tournamentId: w.tid, tableId: 'TA', handsSatOut: 3, handsLimit: 20, handsLeft: 17, protectedUntil: SEVEN,
@@ -1949,6 +1953,31 @@ describe('2026-12-31 — the Online League: gone the whole first hour, or gone 2
       tournamentId: w.tid, tableId: 'TA', handsSatOut: 3, handsLimit: 20, handsLeft: 17, protectedUntil: null,
       message: 'You have sat out 3 hands in a row. Come back within 17 hands or you will be removed from the tournament.',
     }]);
+  });
+
+  // What he is told follows what comes LATER for him: 20 hands away, or 7:00 PM (nobody who has not played a hand goes before it).
+  // [minutes to 7:00 PM, hands away, what he is told]
+  it.each([
+    [50, 3, 'time'], [40, 0, 'time'], [30, 1, 'time'], [25, 1, 'hands'], [20, 3, 'hands'], [20, 5, 'time'], [2, 19, 'time'], [1, 19, 'hands'], [1, 20, 'time'], [0.4, 0, 'hands'],
+  ] as Array<[number, number, 'time' | 'hands']>)('was there, no hand played, %d min before 7:00 PM with %d hands away -> told the %s (timeout frame, view); never there -> always the time; the weekly -> always the hands', async (left, away, told) => {
+    const n = nightOf();
+    const { w, TA } = n;
+    w.m.awayStreakSeenAt('TA', 1);
+    for (const pid of ['a1', 'a2']) preCount(w, pid, away);
+    n.clock.now = SEVEN - left * MIN;
+    const until = told === 'time' ? SEVEN : null;
+    expect(w.m.timeoutSitOutFirstHourFields('TA', 1)).toEqual({ protectedUntil: until, noShowDue: false, handsLimit: 20 });
+    expect(w.m.timeoutSitOutFirstHourFields('TA', 2)).toEqual({ protectedUntil: SEVEN, noShowDue: false, handsLimit: 20 });
+    if (away > 0) {
+      expect(w.m.awayStreakViewOf(w.tid, TA, 1)).toEqual({ handsSatOut: away, handsLimit: 20, handsLeft: 20 - away, protectedUntil: until });
+      expect(w.m.awayStreakViewOf(w.tid, TA, 2)).toMatchObject({ protectedUntil: SEVEN });
+    }
+    w.tp('a1').playedAHand = true;                              // once he played a hand only the hands count
+    expect(w.m.timeoutSitOutFirstHourFields('TA', 1)).toMatchObject({ protectedUntil: null });
+    restoreClock?.(); restoreClock = null;
+    const weekly = nightOf({ league: false });
+    weekly.clock.now = SEVEN - left * MIN;
+    expect(weekly.w.m.timeoutSitOutFirstHourFields('TA', 1)).toEqual({ protectedUntil: null, noShowDue: false, handsLimit: 30 });
   });
 
   it('late entry held open past 7:00 PM: signed up at 7:10 PM, his first clock runs out -> in; CONTROL: the rule until 2026-12-30 removed him at that hand\'s end', async () => {

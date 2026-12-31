@@ -9012,8 +9012,8 @@ const tournamentTimeoutSitOutStats = {
  * Review fix (2026-11-26) — the sit-out-limit fields of the timeout's
  * 'sitOutToggled' {reason:'timeout'} (ONLY that event): `protectedUntil` = the
  * 7:00 PM MT ms while THAT time decides for him (awayStreakToldUntil: an Online
- * League entrant with no hand played who was not there since the start), else
- * null; `noShowDue` = one who was never there from the start to the end of late
+ * League entrant with no hand played who was never there since the start, or whose
+ * hands left run out before it), else null; `noShowDue` = one who was never there from the start to the end of late
  * entry (awayStreakNoShowDue: still away at this hand's end, he is removed
  * whatever his count). The client's toast promised "30 hands in a row" to both.
  * 2026-12-31 (owner: 20 straight hands in the Online League) — + `handsLimit`,
@@ -9236,14 +9236,26 @@ function awayStreakNoShowDue(t: Tournament | null | undefined, tp: TournamentPla
   return until !== null && now > until && !tp.seenSinceStart;
 }
 /**
+ * 2026-12-31 — about how long an Online League hand takes. ONLY for what he is
+ * told (awayStreakToldUntil), never for a removal. Measured on the stored hands of
+ * the league nights 12-28 to 12-30 (10 tables): 62 to 100 seconds a hand.
+ */
+const LEAGUE_HAND_ABOUT_MS = 80_000;
+/**
  * 2026-12-31 — what an away entrant is TOLD about the first hour: its end while
- * that time decides for him (never there since the start: he goes then, whatever
- * his count; or already at the limit and only the hour still keeps him), else
- * null — then his hands left are the truth.
+ * that time decides for him, else null — then his hands left are the truth.
+ *  - never there since the start: he goes then, whatever his count;
+ *  - there, but no hand played yet: he goes at the limit AND not before the hour's
+ *    end, so at whichever comes later. His hands left run out before it (or have):
+ *    the time; else the hands (signed up at 6:59 PM: "within 19 hands"). Before
+ *    this he read "Come back this hand or you will be removed" at 6:30 PM.
  */
 function awayStreakToldUntil(t: Tournament | null | undefined, tp: TournamentPlayer, now: number): number | null {
   if (!awayStreakProtected(t, tp, now)) return null;
-  return !tp.seenSinceStart || (tp.sitOutHands || 0) >= awayStreakLimitOf(t) ? awayStreakFirstHourUntil(t, tp) : null;
+  const until = awayStreakFirstHourUntil(t, tp);
+  if (until === null || !tp.seenSinceStart) return until;
+  const handsLeft = Math.max(0, awayStreakLimitOf(t) - (tp.sitOutHands || 0));
+  return now + handsLeft * LEAGUE_HAND_ABOUT_MS <= until ? until : null;
 }
 /** The entrant alive at this LIVE tournament seat (human), else null. */
 function awayStreakEntrantAt(tournamentId: string, table: PokerTable | undefined, seatIndex: number): TournamentPlayer | null {
