@@ -8,10 +8,11 @@
  *    the hand's end (no session that is not sitting out on a live socket) and it
  *    made no voluntary action (an un-stamped fold / check / call / bet / raise /
  *    all-in; blinds, antes, dead blinds are not actions).
- *  - A voluntary action, I'm back and acting from sit-out reset it; a hand played
- *    with no action leaves it; a restore alone never resets it.
+ *  - A voluntary action, I'm back, acting from sit-out and (2026-12-31) a hand
+ *    played with no action (a walk) reset it; a restore alone never resets it.
  *  - At 3: ONE 'tournamentSitOutWarning' to every live socket of the entrant.
- *  - At 30: REMOVED at that hand's end through the bust check, as if busted (next
+ *  - At 30 (2026-12-31: 20 on an Online League night): REMOVED at that hand's end
+ *    through the bust check, as if busted (next
  *    place, no bounty, not disqualified, chips out of play, same-hand ties and
  *    hand-for-hand rounds like busts), never mid-hand, never twice, never the
  *    last one standing; the notices say why (reason 'sat_out_limit').
@@ -19,8 +20,11 @@
  *    is seated before 6 and then leaves before never played a hand so they
  *    should get the 1st hour to play a hand"): every entrant who has NOT PLAYED
  *    A HAND yet (playedAHand unset) is protected until lateRegUntil (7:00 PM
- *    MT); if he still has not played and is away then, he is removed at the
- *    first hand end after it whatever his count (notices add noShow: true).
+ *    MT). Owner 2026-12-31 ("they have to be gone from start time all the way to
+ *    1 hour past start - never playing 1 hand or they have to be gone for 20
+ *    straight hands"): one who was NEVER there since the start (seenSinceStart
+ *    unset) is removed at the first hand end after it whatever his count (notices
+ *    add noShow: true); one who was there goes by the run alone.
  *    Once he played a hand it is gone for good (a re-entry keeps playedAHand).
  *    The weekly / every other tournament has no first hour.
  *  - Sitting back IN through 'sitOut' {sittingOut:false} resets like I'm back
@@ -72,6 +76,7 @@ const P = {
   absentClock: slice('// ===== Absent tournament seat clock (Sit & Go fix-all F10) =====', '// ===== end absent tournament seat clock =====\n'),
   playerBack: handlerSrc('playerBack', '\n  });\n'),
   sitOut: handlerSrc('sitOut', '\n  });\n'),
+  playerAFK: handlerSrc('playerAFK', '\n  });\n'),
 };
 
 function compile(over: Partial<typeof P> = {}): string {
@@ -116,6 +121,7 @@ function wireSocket(socket) {
 ${SEAT_SESSION_FOR_SRC}
   ${p.playerBack}
   ${p.sitOut}
+  ${p.playerAFK}
 }`;
 }
 
@@ -204,7 +210,7 @@ function world(opts: {
     restoreAbsentTournamentSeat, restoreSeatReservation, tellKeptTournamentSeats, returnTournamentSessionFromSitOut,
     sitOutTournamentSeatAfterTimeout, autoActForSeat, seatHasPlayingSession, awayStreakAtHandEnd, awayStreakResetAt, awayStreakViewOf, awayStreakStats,
     markLeagueFirstHour, removalSignInNotices, handForHandStates, placeAndTellHandForHandBusts,
-    TOURNAMENT_SIT_OUT_HANDS_LIMIT, TOURNAMENT_SIT_OUT_WARN_AT,
+    TOURNAMENT_SIT_OUT_HANDS_LIMIT, TOURNAMENT_SIT_OUT_WARN_AT, LEAGUE_SIT_OUT_HANDS_LIMIT, awayStreakLimitOf, awayStreakSeenAt,
   }`);
   m.registerEvents(tid);
   const pending = new Map<string, Promise<void>>();
@@ -279,6 +285,8 @@ const field = (prefix: string, n: number, stack: number, uidBase: number): Entra
 
 const evs = (s: any, ev: string) => s.emitted.filter(([e]: [string]) => e === ev).map(([, d]: [string, any]) => d);
 const LIMIT = 30;
+/** 2026-12-31 (owner: "gone for 20 straight hands") — an Online League night. */
+const LEAGUE_LIMIT = 20;
 
 /** Play `n` hands at `tableId` (counts only what the rules count). */
 async function hands(w: World, tableId: string, n: number) {
@@ -313,6 +321,7 @@ describe('the count: per ENTRY, only dealt-in hands nobody plays and the seat ne
     expect(w.tp('a1').sitOutHands ?? 0).toBe(0);
     expect(w.tp('a2').sitOutHands ?? 0).toBe(0);
     expect(w.m.TOURNAMENT_SIT_OUT_HANDS_LIMIT).toBe(30);
+    expect(w.m.LEAGUE_SIT_OUT_HANDS_LIMIT).toBe(20);
     expect(w.m.TOURNAMENT_SIT_OUT_WARN_AT).toBe(3);
   });
 
@@ -441,8 +450,11 @@ describe('the count: per ENTRY, only dealt-in hands nobody plays and the seat ne
     expect(voluntaryOnly.fold).toEqual({ played: true, n: 0 });
   });
 
-  it('a WALK while present (he is back, the others fold to his big blind) leaves the run unchanged; then his first voluntary action resets it to 0', async () => {
-    const w = world({ layout: { TA: field('a', 3, 20000, 100) } });
+  // 2026-12-31 (owner: "gone for 20 straight hands") — it used to leave the run as it was: 19 away, one
+  // hand there, 1 away read as "20 in a row".
+  it('a WALK while present (he is back, the others fold to his big blind) ENDS the run (he was there: not straight any more); CONTROL: until 2026-12-30 it left the run as it was', async () => {
+   const run = async (over?: Partial<typeof P>) => {
+    const w = world({ layout: { TA: field('a', 3, 20000, 100) }, over });
     w.seatEveryoneExcept('a0');
     const TA = w.tables.get('TA')!;
     const isBB0 = (t: PokerTable) => t.actionLog.some((e) => e.seatIndex === 0 && /^posted BB/.test(e.action));
@@ -460,7 +472,10 @@ describe('the count: per ENTRY, only dealt-in hands nobody plays and the seat ne
       if (back) {
         expect(a0Acted()).toBe(false);                  // a walk: nothing of his
         expect(TA.actionLog.some((e) => e.seatIndex === 0 && e.auto)).toBe(false);   // … and nothing the server did for him
-        expect(w.tp('a0').sitOutHands).toBe(before);    // played, no action: unchanged
+        expect(before).toBeGreaterThanOrEqual(3);
+        expect(w.tp('a0').sitOutHands).toBe(over ? before : 0);   // there for it: the run is over
+        expect(w.tp('a0').sitOutWarned).toBe(!!over);             // … and a new run warns again
+        expect(w.m.awayStreakStats.resetsByPlay).toBe(over ? 0 : 1);
         expect(w.tp('a0').playedAHand).toBe(true);      // 2026-11-26 — but he PLAYED a hand (a session at the hand end)
         walkedAt = k;
       } else {
@@ -468,14 +483,23 @@ describe('the count: per ENTRY, only dealt-in hands nobody plays and the seat ne
       }
     }
     expect(walkedAt).toBeGreaterThanOrEqual(0);
-    // Present from now on: the first hand he acts in resets it.
-    for (let k = 0; k < 4 && (w.tp('a0').sitOutHands || 0) > 0; k++) {
-      const before = w.tp('a0').sitOutHands;
-      await w.playHand('TA');
-      expect(w.tp('a0').sitOutHands).toBe(a0Acted() ? 0 : before);
-    }
-    expect(w.tp('a0').sitOutHands).toBe(0);
-    expect(w.m.awayStreakStats.resetsByAction).toBeGreaterThanOrEqual(1);
+    return w;
+   };
+   const w = await run();
+   // Away again: the next run starts at 1, and a voluntary action still ends it.
+   w.playerSessions.delete('S-a0');
+   await w.playHand('TA');
+   expect(w.tp('a0')).toMatchObject({ sitOutHands: 1, sitOutWarned: false });
+   w.seatLive('S-a0', 'TA', 0);
+   for (let k = 0; k < 4 && !w.m.awayStreakStats.resetsByAction; k++) {
+     w.tp('a0').sitOutHands = 5;
+     await w.playHand('TA', (a, t) => { if (!t.playerCheck(a)) t.playerCall(a); return true; });
+     expect(w.tp('a0').sitOutHands).toBe(0);
+   }
+   expect(w.m.awayStreakStats.resetsByAction).toBeGreaterThanOrEqual(1);
+   // CONTROL: the rule until 2026-12-30 — a played hand without an action changed nothing.
+   expect(P.absentClock.split('      if (acted || played) {\n').length).toBe(2);
+   await run({ absentClock: P.absentClock.replace('      if (acted || played) {\n', '      if (played && !acted) continue;\n      if (acted) {\n') });
   });
 
   it('I\'m back (the REAL playerBack handler) resets to 0; acting from sit-out (returnTournamentSessionFromSitOut) resets to 0; counted in health', async () => {
@@ -669,7 +693,8 @@ describe('the 3-hand warning', () => {
       handsSatOut: 3, protectedUntil: until,
       message: 'You have sat out 3 hands in a row. If you are still away when late entry closes, you will be removed from the tournament.',
     })]);
-    expect(w.m.awayStreakViewOf(w.tid, w.tables.get('TA'), 0)).toEqual({ handsSatOut: 3, handsLimit: 30, handsLeft: 27, protectedUntil: until });
+    expect(evs(lobby, 'tournamentSitOutWarning')[0]).toMatchObject({ handsLimit: 20, handsLeft: 17 });   // 2026-12-31 — the league's number
+    expect(w.m.awayStreakViewOf(w.tid, w.tables.get('TA'), 0)).toEqual({ handsSatOut: 3, handsLimit: 20, handsLeft: 17, protectedUntil: until });
     expect(w.m.awayStreakViewOf(w.tid, w.tables.get('TA'), 1)).toBeNull();   // nobody's run at a played seat
   });
 });
@@ -1044,7 +1069,7 @@ describe('the Online League first hour: protected until he plays a hand, removed
     return w;
   };
 
-  it('a no-show still away when late entry closes is removed at the FIRST hand end after it at ANY count (22 here): noShow: true, his real count, next place', async () => {
+  it('a no-show still away when late entry closes is removed at the FIRST hand end after it at ANY count (12 here): noShow: true, his real count, next place', async () => {
     const w = noShowNight();
     let now = SIX_PM_MT;
     const until = now + 60 * 60_000;                              // 7:00 PM MT
@@ -1055,31 +1080,31 @@ describe('the Online League first hour: protected until he plays a hand, removed
       expect(w.tp('a1').playedAHand).toBe(true);
       w.playerSessions.delete('S-a1');                            // a1 leaves AFTER playing a hand: away, NOT protected
       const lobby = w.mkSocket('L1', 100);
-      preCount(w, 'a0', 21);
-      preCount(w, 'a1', 21);
+      preCount(w, 'a0', 11);
+      preCount(w, 'a1', 11);
       now = until - 1000;
       await w.playHand('TA');
-      expect(w.tp('a0')).toMatchObject({ eliminated: false, sitOutHands: 22 });
+      expect(w.tp('a0')).toMatchObject({ eliminated: false, sitOutHands: 12 });
       // Before 7:00 PM his view is protected; after it, he goes at THIS hand's end: 1 left.
-      expect(w.m.awayStreakViewOf(w.tid, w.tables.get('TA'), 0)).toEqual({ handsSatOut: 22, handsLimit: 30, handsLeft: 8, protectedUntil: until });
+      expect(w.m.awayStreakViewOf(w.tid, w.tables.get('TA'), 0)).toEqual({ handsSatOut: 12, handsLimit: 20, handsLeft: 8, protectedUntil: until });
       now = until + 1000;
-      expect(w.m.awayStreakViewOf(w.tid, w.tables.get('TA'), 0)).toEqual({ handsSatOut: 22, handsLimit: 30, handsLeft: 1, protectedUntil: null });
+      expect(w.m.awayStreakViewOf(w.tid, w.tables.get('TA'), 0)).toEqual({ handsSatOut: 12, handsLimit: 20, handsLeft: 1, protectedUntil: null });
       await w.playHand('TA');
       expect(w.tp('a0')).toMatchObject({
-        eliminated: true, finishPosition: 4, sitOutHands: 23, removedFor: 'sat_out_limit', removedSatOutHands: 23, removedNoShow: true,
+        eliminated: true, finishPosition: 4, sitOutHands: 13, removedFor: 'sat_out_limit', removedSatOutHands: 13, removedNoShow: true,
       });
       expect(w.tp('a0').disqualified).toBeUndefined();
-      // a1 (away, played a hand: no first hour, 23) is NOT touched by the no-show rule: he still has 7 hands.
-      expect(w.tp('a1')).toMatchObject({ eliminated: false, sitOutHands: 23 });
+      // a1 (away, played a hand: no first hour, 13) is NOT touched by the no-show rule: he still has 7 hands.
+      expect(w.tp('a1')).toMatchObject({ eliminated: false, sitOutHands: 13 });
       expect(w.tp('a1').removedNoShow).toBeUndefined();
       expect(evs(lobby, 'playerEliminated')).toEqual([{
-        tournamentId: w.tid, playerId: 'a0', playerName: 'a0', position: 4, reason: 'sat_out_limit', handsSatOut: 23, noShow: true,
+        tournamentId: w.tid, playerId: 'a0', playerName: 'a0', position: 4, reason: 'sat_out_limit', handsSatOut: 13, noShow: true,
       }]);
       // The room copy (TournamentManager's, its player id masked for the room) carries the flag too.
       const room = w.roomEmits.filter(([, ev, d]) => ev === 'playerEliminated' && d.reason === 'sat_out_limit');
       expect(room).toHaveLength(1);
-      expect(room[0][2]).toMatchObject({ position: 4, reason: 'sat_out_limit', handsSatOut: 23, noShow: true });
-      expect(w.audits.find((a) => a.action === 'TOURNAMENT_SIT_OUT_REMOVED')!.d).toMatchObject({ playerId: 'a0', place: 4, noShow: true, handsSatOut: 23 });
+      expect(room[0][2]).toMatchObject({ position: 4, reason: 'sat_out_limit', handsSatOut: 13, noShow: true });
+      expect(w.audits.find((a) => a.action === 'TOURNAMENT_SIT_OUT_REMOVED')!.d).toMatchObject({ playerId: 'a0', place: 4, noShow: true, handsSatOut: 13 });
       expect(w.m.awayStreakStats.removedProtectedAfterHour).toBe(1);
       // A re-entry clears the no-show reason with the rest.
       expect(w.tm.reinstateForReentry(w.tid, 'a0', 20000)).toBe(true);
@@ -1089,10 +1114,10 @@ describe('the Online League first hour: protected until he plays a hand, removed
     }
   });
 
-  it('CONTROL: with the pre-fix hand-end rule (30 needed) the same no-show stays in after 7:00 PM, blinded', async () => {
+  it('CONTROL: with the pre-fix hand-end rule (the full count needed) the same no-show stays in after 7:00 PM, blinded', async () => {
     const old = P.absentClock.replace(
-      '      if (tp.sitOutHands < TOURNAMENT_SIT_OUT_HANDS_LIMIT && !noShowDue) continue;',
-      '      if (tp.sitOutHands < TOURNAMENT_SIT_OUT_HANDS_LIMIT) continue;',
+      '      if (tp.sitOutHands < limit && !noShowDue) continue;',
+      '      if (tp.sitOutHands < limit) continue;',
     );
     expect(old).not.toBe(P.absentClock);
     const w = noShowNight({ absentClock: old });
@@ -1101,16 +1126,16 @@ describe('the Online League first hour: protected until he plays a hand, removed
     const spy = jest.spyOn(Date, 'now').mockImplementation(() => now);
     try {
       expect(w.m.markLeagueFirstHour(w.tid, until)).toBe(4);
-      preCount(w, 'a0', 21);
+      preCount(w, 'a0', 11);
       now = until + 1000;
       await w.playHand('TA');
-      expect(w.tp('a0')).toMatchObject({ eliminated: false, sitOutHands: 22 });
+      expect(w.tp('a0')).toMatchObject({ eliminated: false, sitOutHands: 12 });
     } finally {
       spy.mockRestore();
     }
   });
 
-  it('the bust check re-checks the same rule: a due entrant (no hand played, past 7:00 PM) at 10 is removed; one who PLAYED a hand is skipped as back, one a sign-in plays NOW as playing; CONTROL: the pre-fix re-check skipped the due one', () => {
+  it('the bust check re-checks the same rule: a due entrant (never there, past 7:00 PM) at 10 is removed; one who PLAYED a hand or was THERE meanwhile is skipped as back, one a sign-in plays NOW as playing; CONTROL: the pre-fix re-check skipped the due one', () => {
     const mk = () => ({
       handNumber: 4, capturedAt: Date.now(), orderedWinnerIds: [], eliminatorBySeat: new Map(), ran: false,
       startChips: new Map([[0, 20000], [1, 20000], [2, 20000], [3, 20000]]), bustedThisHand: new Map(), awayLimitSeats: new Map([[0, 'a0']]),
@@ -1130,6 +1155,20 @@ describe('the Online League first hour: protected until he plays a hand, removed
     w2.m.runTournamentBustCheck('TA', w2.tables.get('TA'), mk(), 'test');
     expect(w2.tp('a0').eliminated).toBe(false);
     expect(w2.logs.some((l) => l.includes('"skip":"back"'))).toBe(true);
+    // 2026-12-31 — he was there during the hand-end awaits (I'm back) and is gone again: 10 is not 20.
+    const w2a = noShowNight();
+    due(w2a);
+    w2a.tp('a0').seenSinceStart = true;
+    w2a.m.runTournamentBustCheck('TA', w2a.tables.get('TA'), mk(), 'test');
+    expect(w2a.tp('a0').eliminated).toBe(false);
+    expect(w2a.logs.some((l) => l.includes('"skip":"back"'))).toBe(true);
+    // … but at the league's limit he goes, whatever else (his real number, not a no-show).
+    const w2c = noShowNight();
+    due(w2c);
+    Object.assign(w2c.tp('a0'), { seenSinceStart: true, sitOutHands: 27 });
+    w2c.m.runTournamentBustCheck('TA', w2c.tables.get('TA'), mk(), 'test');
+    expect(w2c.tp('a0')).toMatchObject({ eliminated: true, removedSatOutHands: 27 });
+    expect(w2c.tp('a0').removedNoShow).toBeUndefined();
     // A sign-in during the hand-end awaits put a session on his seat: he is not away now.
     const w2b = noShowNight();
     due(w2b);
@@ -1139,8 +1178,8 @@ describe('the Online League first hour: protected until he plays a hand, removed
     expect(w2b.logs.some((l) => l.includes('"skip":"playing"'))).toBe(true);
     // CONTROL: the pre-fix re-check.
     const helpers = P.helpers.replace(
-      '    else if ((tp.sitOutHands || 0) < TOURNAMENT_SIT_OUT_HANDS_LIMIT && !awayStreakNoShowDue(t, tp, now)) skip = \'back\';',
-      '    else if ((tp.sitOutHands || 0) < TOURNAMENT_SIT_OUT_HANDS_LIMIT) skip = \'back\';',
+      '    else if ((tp.sitOutHands || 0) < limit && !awayStreakNoShowDue(t, tp, now)) skip = \'back\';',
+      '    else if ((tp.sitOutHands || 0) < limit) skip = \'back\';',
     );
     expect(helpers).not.toBe(P.helpers);
     const w3 = noShowNight({ helpers });
@@ -1185,8 +1224,9 @@ describe('the Online League first hour: protected until he plays a hand, removed
   // (a hand end dealt in at his live seat with a voluntary action, or a session PLAYING the seat).
   // runNight: 4 entrants at TA, everyone at his seat but a0 (never came: away at the start); the
   // league start marks the night (markLeagueFirstHour, 7:00 PM); `pid` (a1 unless named) is brought
-  // to 29 hands sat out; his 30th ends at 6:20 PM (inside the first hour); then one hand ends at
-  // 7:00:01 PM (the first hand end after it).
+  // to one hand under the limit (2026-12-31: 19 of 20 on a league night, 29 of 30 on a weekly); the
+  // next one ends at 6:20 PM (inside the first hour); then one hand ends at 7:00:01 PM (the first
+  // hand end after it).
   // CONTROL `previous` = the PREVIOUS rule (039757f): a per-ENTRY mark (sitOutProtectedUntil) on
   // the start's NAMED "never arrived" no-shows only (marked here as the start named them), ended
   // by a sign-in restore or by a played / acted hand. tests/r2Qualifiers.test.ts E7e / E7f run the
@@ -1213,7 +1253,7 @@ describe('the Online League first hour: protected until he plays a hand, removed
     pid?: string;
     /** Who is where at 6:00 PM (before the start's mark). */
     before?: (w: World) => void;
-    /** After the mark, before his 30th hand. */
+    /** After the mark, before the hand that brings him to the limit. */
     after?: (w: World) => void | Promise<void>;
     /** CONTROL: the previous rule; the start NAMED these "never arrived" no-shows. */
     previous?: string[];
@@ -1236,10 +1276,10 @@ describe('the Online League first hour: protected until he plays a hand, removed
       if (c.league !== false) w.m.markLeagueFirstHour(w.tid, SEVEN_PM_MT);
       for (const id of c.previous || []) (w.tp(id) as any).sitOutProtectedUntil = SEVEN_PM_MT;
       await c.after?.(w);
-      preCount(w, pid, LIMIT - 1);
+      preCount(w, pid, (c.league === false ? LIMIT : LEAGUE_LIMIT) - 1);
       const act = c.act?.(w);
       now = SIX_PM_MT + 20 * MIN;
-      await w.playHand('TA', act);                              // his 30th hand sat out, at 6:20 PM
+      await w.playHand('TA', act);                              // his 20th (weekly: 30th) hand sat out, at 6:20 PM
       const at = w.seatOf(pid);
       const at30 = { ...w.tp(pid) };
       const view = at ? w.m.awayStreakViewOf(w.tid, at.table, at.seatIndex) : null;
@@ -1250,23 +1290,29 @@ describe('the Online League first hour: protected until he plays a hand, removed
       spy.mockRestore();
     }
   };
-  /** The first hour: kept at 30 through 7:00 PM (protectedUntil shown), removed at the first hand end after it (noShow, real count). */
-  const expectFirstHour = (r: NightRun) => {
-    expect(r.at30).toMatchObject({ eliminated: false, sitOutHands: LIMIT });
-    expect(r.view).toEqual({ handsSatOut: LIMIT, handsLimit: LIMIT, handsLeft: 0, protectedUntil: SEVEN_PM_MT });
+  /**
+   * The first hour: kept at the limit through 7:00 PM (protectedUntil shown), removed at the first hand end
+   * after it with his real count. `seen` (2026-12-31): he was there since the start, so what removes him is
+   * his run of 20+, never the end of the hour: no noShow.
+   */
+  const expectFirstHour = (r: NightRun, seen = false) => {
+    expect(r.at30).toMatchObject({ eliminated: false, sitOutHands: LEAGUE_LIMIT });
+    expect(r.view).toEqual({ handsSatOut: LEAGUE_LIMIT, handsLimit: LEAGUE_LIMIT, handsLeft: 0, protectedUntil: SEVEN_PM_MT });
     expect(r.after).toMatchObject({
-      eliminated: true, sitOutHands: LIMIT + 1, removedFor: 'sat_out_limit', removedSatOutHands: LIMIT + 1, removedNoShow: true,
+      eliminated: true, sitOutHands: LEAGUE_LIMIT + 1, removedFor: 'sat_out_limit', removedSatOutHands: LEAGUE_LIMIT + 1,
     });
+    expect(r.after.removedNoShow).toBe(seen ? undefined : true);
+    expect(!!r.after.seenSinceStart).toBe(seen);
     expect(r.after.playedAHand).toBeUndefined();
     expect(r.after.disqualified).toBeUndefined();
   };
-  /** No first hour: removed at 30 at 6:20 PM by the 30-hand rule (not as a no-show). */
-  const expectRemovedAt30 = (r: NightRun) => {
-    expect(r.at30).toMatchObject({ eliminated: true, sitOutHands: LIMIT, removedFor: 'sat_out_limit', removedSatOutHands: LIMIT });
+  /** No first hour: removed at the limit at 6:20 PM by the run (not as a no-show): 20 on a league night, 30 on a weekly. */
+  const expectRemovedAtLimit = (r: NightRun, limit = LEAGUE_LIMIT) => {
+    expect(r.at30).toMatchObject({ eliminated: true, sitOutHands: limit, removedFor: 'sat_out_limit', removedSatOutHands: limit });
     expect(r.at30.removedNoShow).toBeUndefined();
   };
 
-  it('THE OWNER\'S CASE: SEATED at his early-room seat before 6:00 PM and LEFT before any hand — protected at 30 through 7:00 PM, removed at the first hand end after it (noShow); CONTROL: the previous rule (not named) removed him at 30 at 6:20 PM', async () => {
+  it('THE OWNER\'S CASE: SEATED at his early-room seat before 6:00 PM and LEFT before any hand — protected at 20 through 7:00 PM, removed at the first hand end after it (noShow); CONTROL: the previous rule (not named) removed him at the limit at 6:20 PM', async () => {
     const leftHisSeat = (w: World) => { w.playerSessions.delete('S-a1'); };   // back to the lobby: nobody plays his seat
     const r = await runNight({ before: leftHisSeat });
     expectFirstHour(r);
@@ -1275,7 +1321,7 @@ describe('the Online League first hour: protected until he plays a hand, removed
     // Review fix (2026-11-26): the mark counts the whole field (firstHourEntrants); the REAL no-shows (a0, a1) at 7:00 PM.
     expect(r.w.m.awayStreakStats).toMatchObject({ firstHourEntrants: 4, noShowsAtHourEnd: 2, protectedHands: 1, removed: 2, removedProtectedAfterHour: 2 });
     const ctl = await runNight({ before: leftHisSeat, previous: ['a0'] });
-    expectRemovedAt30(ctl);
+    expectRemovedAtLimit(ctl);
     expect(ctl.w.tp('a0')).toMatchObject({ eliminated: true, removedNoShow: true });   // the named no-show: as now
   });
 
@@ -1289,7 +1335,7 @@ describe('the Online League first hour: protected until he plays a hand, removed
     const r = await runNight({ before: elsewhere });
     expectFirstHour(r);
     expect(r.w.playerSessions.get('S-a1')).toMatchObject({ tableId: 'CASH', seatIndex: 3 });   // his cash seat is untouched
-    expectRemovedAt30(await runNight({ before: elsewhere, previous: ['a0'] }));
+    expectRemovedAtLimit(await runNight({ before: elsewhere, previous: ['a0'] }));
   });
 
   it('DROPPED less than 2 minutes before the start (his session is on a dead socket): protected; CONTROL: the previous rule (inside the grace: here) removed him at 30', async () => {
@@ -1301,11 +1347,11 @@ describe('the Online League first hour: protected until he plays a hand, removed
       return true;
     };
     expectFirstHour(await runNight({ before: dropped, act: serverActs }));
-    expectRemovedAt30(await runNight({ before: dropped, act: serverActs, previous: ['a0'] }));
+    expectRemovedAtLimit(await runNight({ before: dropped, act: serverActs, previous: ['a0'] }));
   });
 
   // Review fix (2026-11-26, owner rule: "played a hand" must mean HE played it, never the server).
-  it('THE OWNER\'S TAB-OPEN CASE: at his early-room seat on a LIVE socket, he walked away; his clock runs out at the 6:00 PM deal and the server\'s fold ENDS the hand (its hand end runs before the timeout sits him out) — not a played hand: protected at 30, removed after 7:00 PM; CONTROL: the pre-fix rule (a connected session at the hand end = played) took his first hour: removed at 30 at 6:20 PM', async () => {
+  it('THE OWNER\'S TAB-OPEN CASE: at his early-room seat on a LIVE socket, he walked away; his clock runs out at the 6:00 PM deal and the server\'s fold ENDS the hand (its hand end runs before the timeout sits him out) — not a played hand, and nobody touched anything: not THERE either (2026-12-31): protected at 20, removed after 7:00 PM as a no-show; CONTROL: the pre-fix rule (a connected session at the hand end = played) took his first hour: removed at the limit at 6:20 PM', async () => {
     const timedOutAtTheDeal = async (w: World) => {
       const TA = w.tables.get('TA')!;
       TA.presetFirstButton(3);                                  // the 6:00 PM hand: a1 (seat 1) is the big blind, last to act
@@ -1337,16 +1383,16 @@ describe('the Online League first hour: protected until he plays a hand, removed
     expect(r.w.tp('a3').playedAHand).toBe(true);                // the folder played (voluntary)
     const ctl = await runNight({ after: timedOutAtTheDeal, over: prePlayedFix() });
     expect(ctl.at30.playedAHand).toBe(true);
-    expectRemovedAt30(ctl);
+    expectRemovedAtLimit(ctl);
   });
 
   it('SITTING OUT at his seat on a live socket from the start (sitting out is not playing a hand): protected; CONTROL: removed at 30', async () => {
     const satOut = (w: World) => { w.playerSessions.get('S-a1').sittingOut = true; };
     expectFirstHour(await runNight({ before: satOut }));
-    expectRemovedAt30(await runNight({ before: satOut, previous: ['a0'] }));
+    expectRemovedAtLimit(await runNight({ before: satOut, previous: ['a0'] }));
   });
 
-  it('SIGNED IN after the start (a sign-in restored his seat) but never played a hand, then LEFT: still protected; CONTROL: the previous rule (named, the restore ended the mark) removed him at 30', async () => {
+  it('SIGNED IN after the start (a sign-in restored his seat) but never played a hand, then LEFT: still protected until 7:00 PM; he WAS there (2026-12-31): after it his run of 20+ removes him, not the hour; CONTROL: the previous rule (named, the restore ended the mark) removed him at the limit at 6:20 PM', async () => {
     const away = (w: World) => { w.playerSessions.delete('S-a1'); };
     const signInThenLeave = (w: World) => {
       const s = w.mkSocket('S-back', 101);
@@ -1354,33 +1400,33 @@ describe('the Online League first hour: protected until he plays a hand, removed
       expect(w.tp('a1').playedAHand).toBeUndefined();          // a sign-in / restore alone is not a played hand
       w.playerSessions.delete('S-back');                         // he leaves before any hand ends
     };
-    expectFirstHour(await runNight({ before: away, after: signInThenLeave }));
-    expectRemovedAt30(await runNight({ before: away, after: signInThenLeave, previous: ['a0', 'a1'] }));
+    expectFirstHour(await runNight({ before: away, after: signInThenLeave }), true);
+    expectRemovedAtLimit(await runNight({ before: away, after: signInThenLeave, previous: ['a0', 'a1'] }));
   });
 
-  it('a LATE entrant who left before his first hand: protected (a fresh entry has played no hand); CONTROL: the previous rule never marked a late entrant: removed at 30', async () => {
+  it('a LATE entrant who left before his first hand: protected until 7:00 PM (a fresh entry has played no hand); he WAS there (2026-12-31): after it his run of 20+ removes him, not the hour; CONTROL: the previous rule never marked a late entrant: removed at the limit at 6:20 PM', async () => {
     const lateEntry = (w: World) => {
       expect(w.tm.addLateEntrant(w.tid, 'late1', 'late1', 'reg-late1', 20000, { userId: 150 })).toBeTruthy();
       expect(w.tables.get('TA')!.sitDown(4, 'late1', 20000, 'late1', false, true)).toBe(true);
       w.tm.setPlayerTable(w.tid, 'late1', 'TA');
       expect(w.tp('late1').playedAHand).toBeUndefined();
     };
-    expectFirstHour(await runNight({ pid: 'late1', after: lateEntry }));
-    expectRemovedAt30(await runNight({ pid: 'late1', after: lateEntry, previous: ['a0'] }));
+    expectFirstHour(await runNight({ pid: 'late1', after: lateEntry }), true);
+    expectRemovedAtLimit(await runNight({ pid: 'late1', after: lateEntry, previous: ['a0'] }));
   });
 
-  it('PLAYED one hand, then LEFT: NOT protected — the 30-hand rule at 6:20 PM; CONTROL: without the played-a-hand mark he would keep the first hour', async () => {
+  it('PLAYED one hand, then LEFT: NOT protected — the 20-hand rule at 6:20 PM; CONTROL: without the played-a-hand mark he would keep the first hour', async () => {
     const playOneThenLeave = async (w: World) => {
       await w.playHand('TA');                                   // 6:00 PM: he plays (checks / folds himself)
       w.playerSessions.delete('S-a1');
     };
     const r = await runNight({ after: playOneThenLeave });
     expect(r.at30.playedAHand).toBe(true);
-    expectRemovedAt30(r);
+    expectRemovedAtLimit(r);
     const noMark = P.absentClock.replace(MARK_PLAYED, '');
     expect(noMark).not.toBe(P.absentClock);
     const ctl = await runNight({ after: playOneThenLeave, over: { absentClock: noMark } });
-    expect(ctl.at30).toMatchObject({ eliminated: false, sitOutHands: LIMIT });
+    expect(ctl.at30).toMatchObject({ eliminated: false, sitOutHands: LEAGUE_LIMIT });
   });
 
   it('a RE-ENTRANT (played a hand, busted, re-entered, left) is NOT protected: playedAHand survives the re-entry; CONTROL: a re-entry that cleared it would give the first hour back', async () => {
@@ -1392,15 +1438,15 @@ describe('the Online League first hour: protected until he plays a hand, removed
       expect(!!w.tp('a1').playedAHand).toBe(!clear);
       w.playerSessions.delete('S-a1');                          // … and leaves
     };
-    expectRemovedAt30(await runNight({ after: reenter(false) }));
+    expectRemovedAtLimit(await runNight({ after: reenter(false) }));
     const ctl = await runNight({ after: reenter(true) });
-    expect(ctl.at30).toMatchObject({ eliminated: false, sitOutHands: LIMIT });
+    expect(ctl.at30).toMatchObject({ eliminated: false, sitOutHands: LEAGUE_LIMIT });
   });
 
   it('a WEEKLY (no league mark) is unchanged: one who never played is removed at 30 at 6:20 PM and an away one under 30 is NOT removed after 7:00 PM; CONTROL: the league mark protects the first and removes the second', async () => {
     const away = (w: World) => { w.playerSessions.delete('S-a1'); };
     const weekly = await runNight({ before: away, league: false });
-    expectRemovedAt30(weekly);
+    expectRemovedAtLimit(weekly, LIMIT);
     expect(weekly.w.tp('a0')).toMatchObject({ eliminated: false, sitOutHands: 2 });
     expect(weekly.w.tp('a0').removedNoShow).toBeUndefined();
     expect(weekly.w.tm.getTournament(weekly.w.tid)!.leagueFirstHourUntil).toBeUndefined();
@@ -1493,6 +1539,7 @@ describe('the Online League first hour: protected until he plays a hand, removed
   // hands in a row" to a league entrant who has not played a hand: the server removes him at the
   // first hand end after 7:00 PM whatever his count. The timeout's 'sitOutToggled' {reason:'timeout'}
   // now says which: protectedUntil (7:00 PM ms, inside his first hour) / noShowDue (past it).
+  // 2026-12-31 — + handsLimit, this tournament's number (20 on a league night, else 30).
   // CONTROL = the pre-fix emit (neither field).
   // ---------------------------------------------------------------------------------------------
   const NEW_TIMEOUT_EMIT = "    io.sockets.sockets.get(sid)?.emit('sitOutToggled', { sittingOut: true, reason: 'timeout', tableId, ...firstHour });";
@@ -1530,13 +1577,13 @@ describe('the Online League first hour: protected until he plays a hand, removed
 
   it('the timeout\'s sitOutToggled says the first hour: protectedUntil = 7:00 PM inside it, noShowDue once it is over (never played), neither once he played or on a weekly; other sitOutToggled events unchanged; CONTROL: the pre-fix payload had neither', async () => {
     const r = await timeoutToggles();
-    expect(r.inHour).toEqual([{ sittingOut: true, reason: 'timeout', tableId: 'TA', protectedUntil: SEVEN_PM_MT, noShowDue: false }]);
-    expect(r.dueNow).toEqual([{ sittingOut: true, reason: 'timeout', tableId: 'TA', protectedUntil: null, noShowDue: true }]);
-    expect(r.played).toEqual([{ sittingOut: true, reason: 'timeout', tableId: 'TA', protectedUntil: null, noShowDue: false }]);
+    expect(r.inHour).toEqual([{ sittingOut: true, reason: 'timeout', tableId: 'TA', protectedUntil: SEVEN_PM_MT, noShowDue: false, handsLimit: 20 }]);
+    expect(r.dueNow).toEqual([{ sittingOut: true, reason: 'timeout', tableId: 'TA', protectedUntil: null, noShowDue: true, handsLimit: 20 }]);
+    expect(r.played).toEqual([{ sittingOut: true, reason: 'timeout', tableId: 'TA', protectedUntil: null, noShowDue: false, handsLimit: 20 }]);
     expect(r.back).toEqual([{ sittingOut: false, reason: 'action', tableId: 'TA' }]);
     const weekly = await timeoutToggles(undefined, false);
-    expect(weekly.inHour).toEqual([{ sittingOut: true, reason: 'timeout', tableId: 'TA', protectedUntil: null, noShowDue: false }]);
-    expect(weekly.dueNow).toEqual([{ sittingOut: true, reason: 'timeout', tableId: 'TA', protectedUntil: null, noShowDue: false }]);
+    expect(weekly.inHour).toEqual([{ sittingOut: true, reason: 'timeout', tableId: 'TA', protectedUntil: null, noShowDue: false, handsLimit: 30 }]);
+    expect(weekly.dueNow).toEqual([{ sittingOut: true, reason: 'timeout', tableId: 'TA', protectedUntil: null, noShowDue: false, handsLimit: 30 }]);
     // CONTROL: the pre-fix emit — the client could not tell (its toast promised 30 hands to both).
     expect(P.absentClock.split(NEW_TIMEOUT_EMIT).length).toBe(2);
     const ctl = await timeoutToggles({ absentClock: P.absentClock.replace(NEW_TIMEOUT_EMIT, OLD_TIMEOUT_EMIT) });
@@ -1553,7 +1600,7 @@ describe('the Online League first hour: protected until he plays a hand, removed
   // ---------------------------------------------------------------------------------------------
   const SIGN_IN_FIX: Array<[string, string]> = [
     [
-      '\n      // Review fix (2026-11-26) — WHY, kept with the notice: the record is pruned an hour after the finish.\n      handsSatOut: tp.removedSatOutHands ?? TOURNAMENT_SIT_OUT_HANDS_LIMIT, noShow: !!tp.removedNoShow,',
+      '\n      // Review fix (2026-11-26) — WHY, kept with the notice: the record is pruned an hour after the finish.\n      handsSatOut: tp.removedSatOutHands ?? awayStreakLimitOf(t), noShow: !!tp.removedNoShow,',
       '',
     ],
     [
@@ -1642,6 +1689,297 @@ describe('the Online League first hour: protected until he plays a hand, removed
   });
 });
 
+// -------------------------------------------------------------------------------------------------
+// 2026-12-31 (owner, after a player who had signed up at 6:59 PM was removed at 7:04 PM with a full
+// stack: "they have to be gone from start time all the way to 1 hour past start - never playing 1 hand
+// or they have to be gone for 20 straight hands"), Online League only.
+//  A. never THERE since the start (seenSinceStart unset) and no hand played: out at the first hand end
+//     after 7:00 PM, whatever the count (the describe above);
+//  B. away 20 hands in a row: out at the end of the 20th (every other tournament: 30).
+//  And nobody who has not played a hand yet goes before 7:00 PM (owner 2026-11-25).
+// CONTROL `until1230` = the rule until then: no hand played + away after 7:00 PM = out.
+// -------------------------------------------------------------------------------------------------
+describe('2026-12-31 — the Online League: gone the whole first hour, or gone 20 straight hands', () => {
+  const MIN = 60_000;
+  const SIX = Date.parse('2026-12-31T01:00:00.000Z');          // 6:00 PM MT
+  const SEVEN = SIX + 60 * MIN;
+  const SEEN_TEST = '  return until !== null && now > until && !tp.seenSinceStart;';
+  const until1230 = (): Partial<typeof P> => {
+    expect(P.absentClock.split(SEEN_TEST).length).toBe(2);
+    return { absentClock: P.absentClock.replace(SEEN_TEST, '  return until !== null && now > until;') };
+  };
+  let restoreClock: (() => void) | null = null;
+  afterEach(() => { restoreClock?.(); restoreClock = null; });
+
+  /** A league night (or, league: false, a weekly) at one table: a0..a4, live except `away`; the time is clock.now. */
+  const nightOf = (o: { away?: string[]; over?: Partial<typeof P>; league?: boolean; beforeStart?: (w: World) => void } = {}) => {
+    const w = world({ layout: { TA: field('a', 5, 50000, 100) }, over: o.over, scope: { DrawPhases: [] } });
+    w.seatEveryoneExcept(...(o.away || []));
+    const clock = { now: SIX - 2 * MIN };
+    const spy = jest.spyOn(Date, 'now').mockImplementation(() => clock.now);
+    restoreClock = () => spy.mockRestore();
+    o.beforeStart?.(w);
+    clock.now = SIX;
+    if (o.league !== false) expect(w.m.markLeagueFirstHour(w.tid, SEVEN)).toBe(5);
+    const TA = w.tables.get('TA')!;
+    /** The REAL 'playerBack' / 'sitOut' / 'playerAFK' handlers of this socket. */
+    const wire = (sid: string) => {
+      const sock = w.live.get(sid);
+      sock.handlers = {};
+      sock.on = (ev: string, fn: any) => { sock.handlers[ev] = fn; };
+      w.m.wireSocket(sock);
+      return sock;
+    };
+    /** Seat `i`'s clock runs out on its turns: the server acts for it, THEN sits it out (armTurnTimer's order); `then` runs once after that. */
+    const clockRunsOut = (i: number, then?: () => void) => {
+      let once = false;
+      return (a: number, t: PokerTable) => {
+        if (a !== i) return false;
+        w.m.autoActForSeat('TA', t, i, 'timeout');
+        w.m.sitOutTournamentSeatAfterTimeout('TA', i);
+        if (!once) { once = true; then?.(); }
+        return true;
+      };
+    };
+    /** Signs up at `at` on a live socket ('' = seated absent): the entry (addLateEntrant), the seat, the session. */
+    const signUp = (pid: string, uid: number, at: number, live = true) => {
+      clock.now = at;
+      const sid = live ? `S-${pid}` : '';
+      const s = live ? w.mkSocket(sid, uid) : null;
+      expect(w.tm.addLateEntrant(w.tid, pid, pid, sid, 50000, { userId: uid })).toBeTruthy();
+      const i = TA.seats.findIndex((x) => x.state === 'empty');
+      expect(TA.sitDown(i, pid, 50000, pid, false, true)).toBe(true);
+      w.tm.setPlayerTable(w.tid, pid, 'TA');
+      if (live) w.playerSessions.set(sid, { socketId: sid, tableId: 'TA', seatIndex: i, playerName: pid, playerId: pid, sittingOut: false });
+      return { s, i };
+    };
+    const leave = (sid: string) => { w.playerSessions.delete(sid); };
+    return { w, clock, TA, wire, clockRunsOut, signUp, leave };
+  };
+
+  it('THE 2026-12-30 CASE: signed up at 6:59:32 PM, his clock ran out, I\'m back, it ran out again — still in after 7:04 PM with his stack; gone for good after that: out at the end of the 20th hand in a row; CONTROL: the rule until then removed him at 7:04 PM', async () => {
+    const run = async (over?: Partial<typeof P>) => {
+      const n = nightOf({ over });
+      const { w, clock } = n;
+      await w.playHand('TA');                                   // 6:00 PM: the others play
+      const { s, i } = n.signUp('late', 150, SEVEN - 28_000);   // 6:59:32 PM
+      const sock = n.wire('S-late');
+      clock.now = SEVEN + 68_000;                               // 7:01:08 PM: his clock runs out; he taps I'm back in the same hand
+      await w.playHand('TA', n.clockRunsOut(i, () => { void sock.handlers.playerBack({ tableId: 'TA' }); }));
+      expect(evs(s, 'sitOutToggled').map((e: any) => e.reason)).toEqual(['timeout', 'back']);
+      expect(w.tp('late')).toMatchObject({ eliminated: false, sitOutHands: 1 });
+      clock.now = SEVEN + 4 * MIN + 28_000;                     // 7:04:28 PM: it runs out again
+      await w.playHand('TA', n.clockRunsOut(i));
+      return { ...n, s, i };
+    };
+    const { w, clock, TA, s, i, leave } = await run();
+    expect(w.tp('late')).toMatchObject({ eliminated: false, seenSinceStart: true, sitOutHands: 2 });
+    expect(w.tp('late').playedAHand).toBeUndefined();           // he has not played a hand: that alone removes nobody
+    expect(TA.seats[i].chipCount).toBeGreaterThan(49_000);
+    // What he is told: 20 hands, never "when late entry closes" nor "this hand".
+    expect(evs(s, 'sitOutToggled').filter((e: any) => e.reason === 'timeout')).toEqual([
+      { sittingOut: true, reason: 'timeout', tableId: 'TA', protectedUntil: null, noShowDue: false, handsLimit: 20 },
+      { sittingOut: true, reason: 'timeout', tableId: 'TA', protectedUntil: null, noShowDue: false, handsLimit: 20 },
+    ]);
+    expect(w.m.awayStreakViewOf(w.tid, TA, i)).toEqual({ handsSatOut: 2, handsLimit: 20, handsLeft: 18, protectedUntil: null });
+    // Gone for good: 17 more hands and he is still in, the 20th in a row is the last.
+    leave('S-late');
+    clock.now += MIN;
+    await hands(w, 'TA', 17);
+    expect(w.tp('late')).toMatchObject({ eliminated: false, sitOutHands: 19 });
+    expect(w.m.awayStreakViewOf(w.tid, TA, i)).toMatchObject({ handsLeft: 1 });
+    await w.playHand('TA');
+    expect(w.tp('late')).toMatchObject({ eliminated: true, finishPosition: 6, sitOutHands: 20, removedFor: 'sat_out_limit', removedSatOutHands: 20 });
+    expect(w.tp('late').removedNoShow).toBeUndefined();
+    expect(evs(s, 'playerEliminated')).toEqual([{ tournamentId: w.tid, playerId: 'late', playerName: 'late', position: 6, reason: 'sat_out_limit', handsSatOut: 20 }]);
+    expect(w.m.awayStreakStats).toMatchObject({ removed: 1, removedProtectedAfterHour: 0, errors: 0 });
+    // CONTROL: the rule he fell under.
+    const old = await run(until1230());
+    expect(old.w.tp('late')).toMatchObject({ eliminated: true, finishPosition: 6, sitOutHands: 2, removedNoShow: true });
+  });
+
+  it('signed up at 6:50 PM and left at once: the end of the first hour does nothing to him (9 hands away), the 20th hand in a row does; CONTROL: out at the first hand end after 7:00 PM', async () => {
+    const run = async (over?: Partial<typeof P>) => {
+      const n = nightOf({ over });
+      n.signUp('late', 150, SEVEN - 10 * MIN);
+      n.leave('S-late');
+      await hands(n.w, 'TA', 8);
+      expect(n.w.tp('late')).toMatchObject({ eliminated: false, sitOutHands: 8 });
+      n.clock.now = SEVEN + 1000;
+      await n.w.playHand('TA');                                 // the first hand end after 7:00 PM
+      return n;
+    };
+    const { w } = await run();
+    expect(w.tp('late')).toMatchObject({ eliminated: false, sitOutHands: 9 });
+    await hands(w, 'TA', 10);
+    expect(w.tp('late')).toMatchObject({ eliminated: false, sitOutHands: 19 });
+    await w.playHand('TA');
+    expect(w.tp('late')).toMatchObject({ eliminated: true, removedSatOutHands: 20 });
+    expect((await run(until1230())).w.tp('late')).toMatchObject({ eliminated: true, sitOutHands: 9, removedNoShow: true });
+  });
+
+  // Each sign of the person at 6:30 PM, once; then he is gone again (nobody at his seat). At 7:00:01 PM he has
+  // 9 hands away: in when he was there, out (a no-show) when he never was.
+  type Sign = { what: string; there: boolean; away?: boolean; do: (n: ReturnType<typeof nightOf>) => void | Promise<void> };
+  const SIGNS: Sign[] = [
+    { what: 'I\'m back (the REAL playerBack)', there: true, do: async (n) => { n.w.playerSessions.get('S-a1').sittingOut = true; await n.wire('S-a1').handlers.playerBack({ tableId: 'TA' }); } },
+    { what: 'I\'m back with no run and not sitting out', there: true, do: (n) => n.wire('S-a1').handlers.playerBack({ tableId: 'TA' }) },
+    { what: 'sits back in with the Sit Out button (the REAL sitOut)', there: true, do: async (n) => { n.w.playerSessions.get('S-a1').sittingOut = true; await n.wire('S-a1').handlers.sitOut({ tableId: 'TA', sittingOut: false }); } },
+    { what: 'taps Sit Out (the REAL sitOut)', there: true, do: (n) => n.wire('S-a1').handlers.sitOut({ tableId: 'TA', sittingOut: true }) },
+    { what: 'a sign-in gives him his seat back (by account)', there: true, away: true, do: (n) => { const s = n.w.mkSocket('S-a1', 101); expect(n.w.m.restoreAbsentTournamentSeat(s, n.w.authSessions.get('S-a1'), 'test')).toMatchObject({ seatIndex: 1 }); } },
+    {
+      what: 'a sign-in gives him his seat back (his reservation)', there: true, away: true, do: (n) => {
+        n.w.reservedSeats.set(101, { tableId: 'TA', seatIndex: 1, playerName: 'a1', chips: 1, sittingOut: false, expiresAt: Date.now() + 60 * MIN, handsRemaining: 20, tournament: true, playerId: 'a1' });
+        expect(n.w.m.restoreSeatReservation(n.w.mkSocket('S-a1', 101), 101, 'test')).toMatchObject({ outcome: 'restored' });
+      },
+    },
+    { what: 're-enters after a bust', there: true, do: (n) => { n.w.tm.eliminatePlayer(n.w.tid, 'a1'); expect(n.w.tm.reinstateForReentry(n.w.tid, 'a1', 50000)).toBe(true); } },
+    { what: 'nothing: his tab is open, his clock runs out', there: false, do: (n) => n.w.playHand('TA', n.clockRunsOut(1)) },
+    { what: 'nothing: the app\'s own inactivity signal (the REAL playerAFK)', there: false, do: (n) => n.wire('S-a1').handlers.playerAFK({ tableId: 'TA' }) },
+    { what: 'nothing at all: never came', there: false, away: true, do: () => {} },
+  ];
+  it.each(SIGNS)('at 6:30 PM: $what -> was there: $there', async (sign) => {
+    const n = nightOf({ away: sign.away ? ['a1'] : [] });
+    const { w, clock } = n;
+    clock.now = SIX + 30 * MIN;
+    await sign.do(n);
+    expect(!!w.tp('a1').seenSinceStart).toBe(sign.there);
+    expect(w.tp('a1').playedAHand).toBeUndefined();
+    n.leave('S-a1');
+    preCount(w, 'a1', 8);
+    clock.now = SEVEN + 1000;
+    await w.playHand('TA');
+    expect(w.tp('a1')).toMatchObject({ eliminated: !sign.there, sitOutHands: 9 });
+    expect(w.tp('a1').removedNoShow).toBe(sign.there ? undefined : true);
+    expect(w.m.awayStreakStats).toMatchObject({ noShowsAtHourEnd: sign.there ? 0 : 1, errors: 0 });   // the night's REAL no-shows
+    if (sign.there) {                                           // … and the 20th in a row is the last, as for anybody
+      preCount(w, 'a1', 19);
+      await w.playHand('TA');
+      expect(w.tp('a1')).toMatchObject({ eliminated: true, removedSatOutHands: 20 });
+      expect(w.tp('a1').removedNoShow).toBeUndefined();
+    }
+  });
+
+  it('BEFORE the start nothing makes him "there": he signed in and sat at his early-room seat at 5:58 PM, tapped I\'m back, and left -> out at the first hand end after 7:00 PM', async () => {
+    const n = nightOf({
+      away: ['a1'],
+      beforeStart: (w) => {
+        const s = w.mkSocket('S-a1', 101);
+        expect(w.m.restoreAbsentTournamentSeat(s, w.authSessions.get('S-a1'), 'test')).toMatchObject({ seatIndex: 1 });
+        w.m.awayStreakResetAt('TA', 1, 'back');
+        w.playerSessions.delete('S-a1');
+      },
+    });
+    expect(n.w.tp('a1').seenSinceStart).toBeUndefined();
+    preCount(n.w, 'a1', 8);
+    n.clock.now = SEVEN + 1000;
+    await n.w.playHand('TA');
+    expect(n.w.tp('a1')).toMatchObject({ eliminated: true, sitOutHands: 9, removedNoShow: true });
+  });
+
+  it('seated ABSENT after the start (no live socket): never there -> out at the first hand end after 7:00 PM', async () => {
+    const n = nightOf();
+    n.signUp('ghost', 160, SIX + 5 * MIN, false);
+    expect(n.w.tp('ghost').seenSinceStart).toBeUndefined();
+    preCount(n.w, 'ghost', 4);
+    n.clock.now = SEVEN + 1000;
+    await n.w.playHand('TA');
+    expect(n.w.tp('ghost')).toMatchObject({ eliminated: true, sitOutHands: 5, removedNoShow: true });
+  });
+
+  it('PLAYED a hand, then gone: 19 hands and he is in, the 20th at 6:40 PM and he is out; the Sunday weekly keeps him at 20 and removes him at 30', async () => {
+    const run = async (league: boolean) => {
+      const n = nightOf({ league });
+      await n.w.playHand('TA');
+      expect(n.w.tp('a1').playedAHand).toBe(true);
+      n.leave('S-a1');
+      preCount(n.w, 'a1', 18);
+      n.clock.now = SIX + 39 * MIN;
+      await n.w.playHand('TA');
+      expect(n.w.tp('a1')).toMatchObject({ eliminated: false, sitOutHands: 19 });
+      n.clock.now = SIX + 40 * MIN;
+      await n.w.playHand('TA');
+      return n;
+    };
+    const league = await run(true);
+    expect(league.w.tp('a1')).toMatchObject({ eliminated: true, sitOutHands: 20, removedSatOutHands: 20 });
+    expect(league.w.tp('a1').removedNoShow).toBeUndefined();
+    const weekly = await run(false);
+    expect(weekly.w.tp('a1')).toMatchObject({ eliminated: false, sitOutHands: 20 });
+    expect(weekly.w.m.awayStreakViewOf(weekly.w.tid, weekly.TA, 1)).toEqual({ handsSatOut: 20, handsLimit: 30, handsLeft: 10, protectedUntil: null });
+    preCount(weekly.w, 'a1', 29);
+    await weekly.w.playHand('TA');
+    expect(weekly.w.tp('a1')).toMatchObject({ eliminated: true, sitOutHands: 30, removedSatOutHands: 30 });
+  });
+
+  it('was there, never played a hand, gone for more than 20 hands before 7:00 PM: kept until then (and told so), out at the first hand end after it with his REAL number, not as a no-show', async () => {
+    const n = nightOf();
+    const { w, clock, TA } = n;
+    await n.wire('S-a1').handlers.playerBack({ tableId: 'TA' });
+    n.leave('S-a1');
+    preCount(w, 'a1', 18);
+    clock.now = SIX + 40 * MIN;
+    await w.playHand('TA');
+    // Under the limit it is the hands that count for him, not 7:00 PM …
+    expect(w.m.awayStreakViewOf(w.tid, TA, 1)).toEqual({ handsSatOut: 19, handsLimit: 20, handsLeft: 1, protectedUntil: null });
+    await w.playHand('TA');
+    // … at it, only the first hour still keeps him.
+    expect(w.tp('a1')).toMatchObject({ eliminated: false, sitOutHands: 20 });
+    expect(w.m.awayStreakViewOf(w.tid, TA, 1)).toEqual({ handsSatOut: 20, handsLimit: 20, handsLeft: 0, protectedUntil: SEVEN });
+    expect(w.m.awayStreakStats.protectedHands).toBe(1);
+    preCount(w, 'a1', 26);
+    clock.now = SEVEN + 1000;
+    await w.playHand('TA');
+    expect(w.tp('a1')).toMatchObject({ eliminated: true, sitOutHands: 27, removedSatOutHands: 27 });
+    expect(w.tp('a1').removedNoShow).toBeUndefined();
+  });
+
+  it('the 3-hand warning tells each what is true for him: never there -> late entry; was there -> 17 hands', async () => {
+    const n = nightOf({ away: ['a0', 'a1'] });
+    const { w } = n;
+    const lobby0 = w.mkSocket('L0', 100);
+    const lobby1 = w.mkSocket('L1', 101);
+    w.m.awayStreakSeenAt('TA', 1);                              // a1 was at his seat for a moment
+    await hands(w, 'TA', 3);
+    expect(evs(lobby0, 'tournamentSitOutWarning')).toEqual([{
+      tournamentId: w.tid, tableId: 'TA', handsSatOut: 3, handsLimit: 20, handsLeft: 17, protectedUntil: SEVEN,
+      message: 'You have sat out 3 hands in a row. If you are still away when late entry closes, you will be removed from the tournament.',
+    }]);
+    expect(evs(lobby1, 'tournamentSitOutWarning')).toEqual([{
+      tournamentId: w.tid, tableId: 'TA', handsSatOut: 3, handsLimit: 20, handsLeft: 17, protectedUntil: null,
+      message: 'You have sat out 3 hands in a row. Come back within 17 hands or you will be removed from the tournament.',
+    }]);
+  });
+
+  it('late entry held open past 7:00 PM: signed up at 7:10 PM, his first clock runs out -> in; CONTROL: the rule until 2026-12-30 removed him at that hand\'s end', async () => {
+    const run = async (over?: Partial<typeof P>) => {
+      const n = nightOf({ over });
+      const { i } = n.signUp('late', 150, SEVEN + 10 * MIN);
+      await n.w.playHand('TA', n.clockRunsOut(i));
+      return n.w.tp('late');
+    };
+    expect(await run()).toMatchObject({ eliminated: false, sitOutHands: 1, seenSinceStart: true });
+    expect(await run(until1230())).toMatchObject({ eliminated: true, removedNoShow: true });
+  });
+
+  it('every other tournament has no such mark: I\'m back, Sit Out, a sign-in, a late entry and a re-entry leave seenSinceStart unset, the limit is 30', async () => {
+    const n = nightOf({ league: false, away: ['a2'] });
+    const { w } = n;
+    const sock = n.wire('S-a1');
+    await sock.handlers.playerBack({ tableId: 'TA' });
+    await sock.handlers.sitOut({ tableId: 'TA', sittingOut: true });
+    const s = w.mkSocket('S-a2', 102);
+    expect(w.m.restoreAbsentTournamentSeat(s, w.authSessions.get('S-a2'), 'test')).toMatchObject({ seatIndex: 2 });
+    n.signUp('late', 150, SIX + 30 * MIN);
+    w.tm.eliminatePlayer(w.tid, 'a3');
+    expect(w.tm.reinstateForReentry(w.tid, 'a3', 50000)).toBe(true);
+    for (const p of w.tm.getTournament(w.tid)!.players) expect(p).not.toHaveProperty('seenSinceStart');
+    expect(w.m.awayStreakLimitOf(w.tm.getTournament(w.tid))).toBe(30);
+    expect(w.m.awayStreakLimitOf(null)).toBe(30);
+    expect([...w.stubbed].filter((x) => /awayStreak|SIT_OUT|seenSince/.test(x))).toEqual([]);
+  });
+});
+
 describe('wiring + locks (source)', () => {
   const read = (rel: string) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
 
@@ -1673,7 +2011,19 @@ describe('wiring + locks (source)', () => {
       expect(src).not.toContain('sitOutProtectedUntil');
       expect(src).not.toContain('playedAHand');
       expect(src).not.toContain('awayStreakArrivedAt');
+      // 2026-12-31 — but it says "he was there" (once), so the hour's end alone never removes him.
+      expect(src.split('awayStreakSeenAt(').length).toBe(2);
     }
+    // 2026-12-31 — also tapping Sit Out (its sit-out branch), and every reset (I'm back, sitting in, an action).
+    expect(sitOut.indexOf('awayStreakSeenAt(session.tableId, session.seatIndex);')).toBeGreaterThan(0);
+    expect(sitOut.indexOf('awayStreakSeenAt(session.tableId, session.seatIndex);')).toBeLessThan(sitIn);
+    expect(fnSrc('function awayStreakResetAt(')).toContain('  awayStreakSeenAt(tableId, seatIndex);');
+    // Never the app's own inactivity signal, nor a clock that ran out: nobody touched anything.
+    expect(handlerSrc('playerAFK', '\n  });\n')).not.toContain('awayStreakSeenAt');
+    expect(fnSrc('function sitOutTournamentSeatAfterTimeout(')).not.toContain('awayStreakSeenAt');
+    // Late entry and re-entry mark it themselves (TournamentManager; the register handler's fallback).
+    expect(read('src/game/TournamentManager.ts').split('seenSinceStart').length).toBeGreaterThan(3);
+    expect(SRC).toContain("if (typeof tournament.leagueFirstHourUntil === 'number') tp.seenSinceStart = true;");
     expect(SRC).not.toContain('function awayStreakArrivedAt(');
     expect(SRC).not.toContain('sitOutProtectedUntil');
     expect(fnSrc('function awayStreakResetAt(')).not.toContain('playedAHand');
@@ -1691,7 +2041,7 @@ describe('wiring + locks (source)', () => {
     expect(tmSrc).not.toContain('sitOutProtectedUntil');
   });
 
-  it('both league start paths mark the NIGHT (nobody named); the gameState carries mySitOutLimit (always present); the lobby item says 30', () => {
+  it('both league start paths mark the NIGHT (nobody named); the gameState carries mySitOutLimit (always present); the lobby item says 20 for a league night, 30 for every other', () => {
     // 2026-11-26 (owner 2026-11-25 11:15 PM) — no list of "never arrived" no-shows: the whole night.
     const tick = fnSrc('function tickQualifierAutoStart(');
     expect(tick).toContain('if (noShowsSeatedAbsent(qt.kind)) markLeagueFirstHour(result.tournamentId, qualifierWindows(scheduledTime, qt.qualifierType).lateRegUntil);');
@@ -1713,8 +2063,11 @@ describe('wiring + locks (source)', () => {
     const gs = fnSrc('function getGameStateForPlayer(');
     expect(gs).toContain('stateObj.mySitOutLimit = stateTournamentId && playerSeatIndex >= 0');
     expect(gs).toContain('(awayStreakViewOf(stateTournamentId, table, playerSeatIndex) ?? null) : null;');
-    expect(fnSrc('function qualifierListItem(')).toContain('sitOutLimitHands: 30,');
+    expect(fnSrc('function qualifierListItem(')).toContain('sitOutLimitHands: isLeague ? 20 : 30,');
     expect(SRC).toContain('const TOURNAMENT_SIT_OUT_HANDS_LIMIT = 30;');
+    expect(SRC).toContain('const LEAGUE_SIT_OUT_HANDS_LIMIT = 20;');
+    // Health says both numbers.
+    expect(SRC).toContain('handsLimit: TOURNAMENT_SIT_OUT_HANDS_LIMIT, leagueHandsLimit: LEAGUE_SIT_OUT_HANDS_LIMIT,');
     // The cash rule is untouched.
     expect(SRC).toContain('const SIT_OUT_HANDS_LIMIT = 30;');
   });
@@ -1728,7 +2081,7 @@ describe('wiring + locks (source)', () => {
     expect(fnSrc('function removalNoticeFields(')).toContain('...(tp.removedNoShow ? { noShow: true as const } : {})');
     // Review fix (2026-11-26): + the queued notice's own noShow (the record is pruned an hour after the finish).
     expect(fnSrc('function tellRemovalSignInNotices(')).toContain('...(tp?.removedNoShow || n.noShow ? { noShow: true as const } : {}),');
-    expect(fnSrc('function queueRemovalSignInNotice(')).toContain('handsSatOut: tp.removedSatOutHands ?? TOURNAMENT_SIT_OUT_HANDS_LIMIT, noShow: !!tp.removedNoShow,');
+    expect(fnSrc('function queueRemovalSignInNotice(')).toContain('handsSatOut: tp.removedSatOutHands ?? awayStreakLimitOf(t), noShow: !!tp.removedNoShow,');
     // The timeout's first-hour fields ride ONLY on the timeout's sitOutToggled.
     expect(SRC.split('...firstHour }').length).toBe(2);
     expect(fnSrc('function sitOutTournamentSeatAfterTimeout(')).toContain("emit('sitOutToggled', { sittingOut: true, reason: 'timeout', tableId, ...firstHour });");
@@ -1755,6 +2108,11 @@ describe('wiring + locks (source)', () => {
     }
     // Review fixes (2026-11-26, tourney-1126): the renamed / new health counters, the timeout's first-hour fields, the kept place.
     for (const tok of ['firstHourEntrants', 'noShowsAtHourEnd', 'tournament_no_shows_at_hour_end', 'function timeoutSitOutFirstHourFields(', 'keptFinishPositionOf']) {
+      expect(manifest.split('\n')).toContain(tok);
+      expect(SRC + read('src/game/TournamentManager.ts')).toContain(tok);
+    }
+    // 2026-12-31 (owner: gone the whole first hour, or 20 straight hands) tokens.
+    for (const tok of ['LEAGUE_SIT_OUT_HANDS_LIMIT = 20', 'function awayStreakSeenAt(', 'seenSinceStart', 'leagueHandsLimit', 'sitOutLimitHands: isLeague ? 20 : 30']) {
       expect(manifest.split('\n')).toContain(tok);
       expect(SRC + read('src/game/TournamentManager.ts')).toContain(tok);
     }

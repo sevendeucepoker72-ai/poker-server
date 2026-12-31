@@ -2696,6 +2696,16 @@ noShowsAtHourEnd
 tournament_no_shows_at_hour_end
 function timeoutSitOutFirstHourFields(
 keptFinishPositionOf
+# 2026-12-31 (owner: "they have to be gone from start time all the way to 1 hour past start - never playing 1 hand or they
+# have to be gone for 20 straight hands") - Online League only: 20 hands in a row away = out (every other tournament 30);
+# after 7:00 PM a no-show = never THERE since the start (seenSinceStart unset) and no hand played. Health
+# tournamentSitOutLimit.leagueHandsLimit; league item sitOutLimitHands 20. tests/tournamentSitOutLimit.test.ts.
+LEAGUE_SIT_OUT_HANDS_LIMIT = 20
+function awayStreakLimitOf(
+function awayStreakSeenAt(
+seenSinceStart
+leagueHandsLimit
+sitOutLimitHands: isLeague ? 20 : 30
 # 2026-11-25 (owner: "for all online tournaments to be able to see who is registered in the lobby and a list for it to show
 # who busted in each position") - lobby lists (src/game/lobbyLists.ts). Qualifier items (socket list only; REST stays name-free)
 # and tournament items carry registrantNames (PUBLIC names via publicNameOf, registration order, each entry once, <= 300) and

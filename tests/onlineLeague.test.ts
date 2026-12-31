@@ -513,6 +513,8 @@ describe('the lobby list: league items only for a caller that asks', () => {
       lateRegClosesAtBubble: true, seatsForTop: 3,
     });
     expect(weekly.structure.levels.every((l: any) => l.minutes === 12)).toBe(true);
+    // 2026-12-31 (owner: "gone for 20 straight hands", the league) — the hands-in-a-row limit each event says: the league 20, the weekly 30.
+    expect([league.sitOutLimitHands, weekly.sitOutLimitHands]).toEqual([20, 30]);
     // Nothing the list reads is stubbed.
     expect([...w.stubbed].filter((n) => /qualifierEventConfig|qualifierWindows|qualifierStatusOf|qualifierStructure|onlineLeagueStats/.test(n))).toEqual([]);
   });

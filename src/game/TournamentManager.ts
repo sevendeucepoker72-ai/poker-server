@@ -135,11 +135,12 @@ export interface TournamentPlayer {
   login?: string;
   /**
    * 2026-11-25 (owner: "A tournament player can't sit out more than 30 hands
-   * in a row") — this ENTRY's run of hands sat out in a row, counted by
-   * index.ts awayStreakAtHandEnd at each hand end. Kept on the entry (not a
-   * table seat, a session or a reservation), so it survives table moves,
-   * breaks, reconnects and reservations. Reset to 0 by a voluntary action, I'm
-   * back or acting from sit-out; cleared with the fields below by a re-entry
+   * in a row"; 2026-12-31: 20 on an Online League night) — this ENTRY's run of
+   * hands sat out in a row, counted by index.ts awayStreakAtHandEnd at each hand
+   * end. Kept on the entry (not a table seat, a session or a reservation), so it
+   * survives table moves, breaks, reconnects and reservations. Reset to 0 by a
+   * voluntary action, I'm back, acting from sit-out or (2026-12-31) a hand he
+   * was there for (a walk); cleared with the fields below by a re-entry
    * (clearAwayStreak). Server-side only, never sent as is.
    */
   sitOutHands?: number;
@@ -161,13 +162,30 @@ export interface TournamentPlayer {
    * good once he played. Server-side only.
    */
   playedAHand?: boolean;
+  /**
+   * 2026-12-31 (owner: "they have to be gone from start time all the way to 1
+   * hour past start - never playing 1 hand or they have to be gone for 20
+   * straight hands") — an ONLINE LEAGUE night only: he was THERE at least once
+   * after the start, so the end of the first hour alone never removes him any
+   * more (index.ts awayStreakNoShowDue): only a run of 20 hands away does.
+   * Set, once the night's first hour is marked (Tournament.leagueFirstHourUntil),
+   * by a late entry or a re-entry (he was there to do it), an action, I'm back,
+   * sitting back in or tapping Sit Out, and by a seat given back to a live
+   * socket (a sign-in, "Go to my table"). NOT by a tab left open since before
+   * the start (his clock runs out, nobody touches it), nor by being seated
+   * absent. Before it, somebody who signed up late at 6:59 PM and missed two
+   * clocks was removed at 7:04 PM (2026-12-30). NEVER cleared (a re-entry sets
+   * it). Server-side only.
+   */
+  seenSinceStart?: boolean;
   /** Set by the bust check that REMOVED him for sitting out: the elimination notices say why. */
   removedFor?: 'sat_out_limit';
-  /** The hand limit he was removed at (the notices' `handsSatOut`; a no-show: his real count). */
+  /** The hands in a row he was removed at (the notices' `handsSatOut`; a no-show: his real count). */
   removedSatOutHands?: number;
   /**
-   * Review fix (2026-11-26) — removed as an Online League NO-SHOW still away when
-   * late entry closed (whatever his count): the notices add `noShow: true`.
+   * Review fix (2026-11-26) — removed as an Online League NO-SHOW: away from the
+   * start until late entry closed (whatever his count; 2026-12-31: never there
+   * since the start, seenSinceStart unset): the notices add `noShow: true`.
    */
   removedNoShow?: boolean;
 }
@@ -176,6 +194,7 @@ export interface TournamentPlayer {
  * 2026-11-25 (owner) — a re-entry (or any un-elimination) starts a fresh entry:
  * no sat-out run, no warning, no removal reason. 2026-11-26 — `playedAHand` is
  * KEPT: a re-entrant who played a hand never gets the league's first hour back.
+ * 2026-12-31 — `seenSinceStart` too (a re-entry sets it: he was there to do it).
  */
 export function clearAwayStreak(p: TournamentPlayer): void {
   delete p.sitOutHands;
@@ -285,9 +304,12 @@ export interface Tournament {
    * hand") — an ONLINE LEAGUE night only: the night's lateRegUntil (7:00 PM MT).
    * Until then, an entrant who has NOT PLAYED A HAND yet in this event
    * (TournamentPlayer.playedAHand unset) is never removed for sitting out; after
-   * it, one still away who has not played a hand goes at the first hand end.
+   * it, one who was never there since the start (seenSinceStart unset; owner
+   * 2026-12-31) and still has not played a hand goes at the first hand end.
    * Set by index.ts markLeagueFirstHour at both league starts; absent on every
-   * other tournament (weekly / monthly / Sit & Go / ...: no first hour).
+   * other tournament (weekly / monthly / Sit & Go / ...: no first hour). Its
+   * presence is also how the hand end knows the night's limit: 20 hands in a
+   * row, not 30 (index.ts awayStreakLimitOf).
    */
   leagueFirstHourUntil?: number;
   /**
@@ -1163,6 +1185,9 @@ export class TournamentManager {
       ...(identity.userId !== undefined ? { userId: identity.userId } : {}),
       ...(identity.masterUserId ? { masterUserId: identity.masterUserId } : {}),
       entryId: uuidv4(), registeredAt: Date.now(),
+      // 2026-12-31 (owner) — an Online League night that has started: whoever signs up (or takes
+      // his pending seat) now, on a live socket, IS here; seated absent ('' socket) is not.
+      ...(socketId && typeof t.leagueFirstHourUntil === 'number' ? { seenSinceStart: true } : {}),
     };
     t.players.push(tp);
     t.entries++;   // S3 — one more entry (the average stack counts it)
@@ -1213,6 +1238,7 @@ export class TournamentManager {
     this.lastSeenStacksOf(t).set(playerId, { stack: chips, seat: null });   // 2026-12-29 — the chips he comes back with, never the entry he busted
     delete p.tieGroup;
     clearAwayStreak(p);   // 2026-11-25 — a fresh entry: the sat-out run starts again at 0
+    if (typeof t.leagueFirstHourUntil === 'number') p.seenSinceStart = true;   // 2026-12-31 — he is here: he re-entered
     t.eliminationOrder = t.eliminationOrder.filter((id) => id !== playerId);
     t.entries++;   // S3 — a re-entry is another entry (a fresh starting stack in play)
     return true;
