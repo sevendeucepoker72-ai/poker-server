@@ -21,7 +21,9 @@ function world() {
   const own: Array<[string, any]> = [];
   const lastEmoteTime = new Map<string, number>();
   const lastReactionTime = new Map<string, number>();
+  const seen: Array<[string, number]> = [];                     // 2026-12-31 — the Online League's sign of him (awayStreakSeenAt)
   const scope: Record<string, unknown> = {
+    awayStreakSeenAt: (tableId: string, seatIndex: number) => { seen.push([tableId, seatIndex]); },
     playerSessions, multiTableSessions, lastEmoteTime, lastReactionTime,
     authSessions: new Map([['S1', { userId: 41 }]]),
     progressionManager: { canUseEmote: (_uid: number, id: string) => id !== 'crown' },
@@ -33,7 +35,7 @@ function world() {
   const { exports: m, stubbed } = load(code, scope, '{ wire }');
   const handlers: Record<string, (d: any) => Promise<void>> = {};
   m.wire({ id: 'S1', on: (ev: string, fn: any) => { handlers[ev] = fn; }, emit: (ev: string, d: any) => { own.push([ev, d]); } });
-  return { handlers, sent, own, stubbed, lastEmoteTime, lastReactionTime };
+  return { handlers, sent, own, stubbed, seen, lastEmoteTime, lastReactionTime };
 }
 
 describe('x-p3d-game-gap-1 — an emote / reaction goes to the table the client names', () => {
@@ -42,6 +44,7 @@ describe('x-p3d-game-gap-1 — an emote / reaction goes to the table the client 
     await w.handlers.emote({ emoteId: 'gg', tableId: 'B' });
     expect(w.sent).toEqual([{ room: 'table:B', ev: 'emote', data: { seatIndex: 5, emoteId: 'gg', playerName: 'Jamie T.', tableId: 'B' } }]);
     expect([...w.stubbed]).toEqual([]);
+    expect(w.seen).toEqual([['B', 5]]);                         // the sign of him is at that table too
   });
 
   it('emote with no tableId (an older client): the main seat\'s table, as before (+ tableId on the frame)', async () => {

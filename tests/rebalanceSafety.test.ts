@@ -1087,9 +1087,10 @@ describe('minor (2026-10-10) — a qualifier re-entry after his busted seat was 
   });
 
   it('CONTROL — the pre-fix re-entry only MOVED an existing session: seated with no session, he could never act', () => {
-    const OLD = "            if (sess) { sess.tableId = tid; sess.seatIndex = s; }\n            else {";
-    expect(REENTRY).toContain(OLD);
-    const { w, TA } = vacatedThenReentered(REENTRY.replace(OLD, "            if (sess) { sess.tableId = tid; sess.seatIndex = s; }\n            else if (false) {"));
+    // 2026-12-31 — the reused session's branch grew (it is sat back in); the end of it is where the new session starts.
+    const OLD = "reason: 'back', tableId: tid });\n              }\n            } else {";
+    expect(REENTRY.split(OLD).length).toBe(2);
+    const { w, TA } = vacatedThenReentered(REENTRY.replace(OLD, OLD.replace('} else {', '} else if (false) {')));
     expect(TA.seats[6]).toMatchObject({ playerId: 'a5', state: 'occupied' });
     expect(w.playerSessions.has('S-a5')).toBe(false);
   });

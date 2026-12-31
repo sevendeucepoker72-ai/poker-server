@@ -456,7 +456,7 @@ describe('F87 (a) — sitOut {sittingOut:boolean} SETS the state; G181 — the c
 
   it('CONTROL — pre-F87: a replayed {sittingOut:true} on a seat already sitting out TOGGLES it back IN', async () => {
     const OLD = without(H.sitOut,
-      "    const want = typeof data?.sittingOut === 'boolean' ? data.sittingOut : !session.sittingOut;\n    if (want === !!session.sittingOut) {\n      socket.emit('sitOutToggled', { sittingOut: !!session.sittingOut, reason: 'unchanged', tableId: session.tableId });\n      return;\n    }\n    session.sittingOut = want;",
+      "    const want = typeof data?.sittingOut === 'boolean' ? data.sittingOut : !session.sittingOut;\n    if (want === !!session.sittingOut) {\n      awayStreakSeenAt(session.tableId, session.seatIndex);   // 2026-12-31 — he tapped it: he was there (his clock had already sat him out)\n      socket.emit('sitOutToggled', { sittingOut: !!session.sittingOut, reason: 'unchanged', tableId: session.tableId });\n      return;\n    }\n    session.sittingOut = want;",
       '    session.sittingOut = !session.sittingOut;');
     const A = new PokerTable(cfg('A'));
     const main = { socketId: 'S', tableId: 'A', seatIndex: 0, sittingOut: true };

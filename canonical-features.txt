@@ -2716,6 +2716,10 @@ function awayStreakSignedIn(
 resetsBySeen
 LEAGUE_DEALT_LATE_MS
 hereAfterStart
+# Same rule: a page that only signs in again (a phone nobody holds, every few seconds) puts the removal off three times a run
+# at most, a league night only (TournamentPlayer.sitOutHolds); before it such a phone kept the seat for 83 hands.
+LEAGUE_SIGN_IN_HOLDS = 3
+function awayStreakHoldsUsed(
 # 2026-11-25 (owner: "for all online tournaments to be able to see who is registered in the lobby and a list for it to show
 # who busted in each position") - lobby lists (src/game/lobbyLists.ts). Qualifier items (socket list only; REST stays name-free)
 # and tournament items carry registrantNames (PUBLIC names via publicNameOf, registration order, each entry once, <= 300) and

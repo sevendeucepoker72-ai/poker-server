@@ -160,6 +160,7 @@ function world(over: Record<string, unknown> = {}) {
     auditLog: (actor: string, action: string, d: any) => { audits.push({ actor, action, d }); },
     broadcastGameState: (tid: string) => { broadcasts.push(tid); },
     lastEmoteTime, seatNameForSocket: () => 'Josh',
+    awayStreakSeenAt() {},   // 2026-12-31 — the Online League's sign of him (tests/tournamentSitOutLimit.test.ts runs the real one)
     publicNameForUser: async (uid: number) => `Player ${uid}`,
     loadBattlePassClaims: async () => [], loadDurableProgress: async () => null, loadHandHistory: async () => [], loadCareerProgress: async () => [],
     ...over,

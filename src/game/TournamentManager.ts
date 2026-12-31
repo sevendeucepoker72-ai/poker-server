@@ -139,11 +139,19 @@ export interface TournamentPlayer {
    * hands sat out in a row, counted by index.ts awayStreakAtHandEnd at each hand
    * end. Kept on the entry (not a table seat, a session or a reservation), so it
    * survives table moves, breaks, reconnects and reservations. Reset to 0 by a
-   * voluntary action, I'm back, acting from sit-out or (2026-12-31) a hand he
-   * was there for (a walk); cleared with the fields below by a re-entry
-   * (clearAwayStreak). Server-side only, never sent as is.
+   * voluntary action, I'm back and acting from sit-out (2026-12-31, an Online
+   * League night: also by his tap on "Go to my table" and, once, by the first sign
+   * of him since the start); a walk leaves it as it is. Cleared with the fields
+   * below by a re-entry (clearAwayStreak). Server-side only, never sent as is.
    */
   sitOutHands?: number;
+  /**
+   * 2026-12-31 (owner: "gone for 20 straight hands") — an Online League night: how
+   * often in THIS run his removal was put off because a page of his had just signed
+   * in again (index.ts removeAwayLimitSeats 'playing'; 3 at most:
+   * awayStreakHoldsUsed). Unset while the run is under the limit. Server-side only.
+   */
+  sitOutHolds?: number;
   /** The 3-hand warning went out in THIS run (once per run; reset with the count). */
   sitOutWarned?: boolean;
   /** `${tableId}:${handNumber}` of the last hand counted: one count per hand. */
@@ -175,9 +183,9 @@ export interface TournamentPlayer {
    * night dealt late marks whoever signed up or was online after 6:00 PM
    * (markLeagueFirstHour). The FIRST sign ends his run of hands away, once
    * (awayStreakSeen). NOT by a tab left open since before the start (his clock runs
-   * out, nobody touches it), nor by being seated absent. Before it, somebody who signed up late at 6:59 PM and missed two
-   * clocks was removed at 7:04 PM (2026-12-30). NEVER cleared (a re-entry sets
-   * it). Server-side only.
+   * out, nobody touches it), nor by being seated absent. Before it, somebody who
+   * signed up late at 6:59 PM and missed two clocks was removed at 7:04 PM
+   * (2026-12-30). NEVER cleared (a re-entry sets it). Server-side only.
    */
   seenSinceStart?: boolean;
   /** Set by the bust check that REMOVED him for sitting out: the elimination notices say why. */
@@ -200,6 +208,7 @@ export interface TournamentPlayer {
  */
 export function clearAwayStreak(p: TournamentPlayer): void {
   delete p.sitOutHands;
+  delete p.sitOutHolds;
   delete p.sitOutWarned;
   delete p.sitOutLastHand;
   delete p.removedFor;

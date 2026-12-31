@@ -9221,6 +9221,22 @@ function awayStreakPlayedNow(tableId: string, seatIndex: number): boolean {
   return false;
 }
 /**
+ * 2026-12-31 (owner: "they have to be gone for 20 straight hands") — how often in one
+ * run, on an Online League night, a page that has just signed in again puts his
+ * removal off by that alone (removeAwayLimitSeats, 'playing').
+ */
+const LEAGUE_SIGN_IN_HOLDS = 3;
+/**
+ * He has used them up: a sign-in alone holds his seat no longer. Somebody who is back
+ * acts, or taps I'm back or "Go to my table", within a hand or two; his run is 0 then
+ * and nobody asks this. A phone nobody holds, that drops and signs in again by itself
+ * every few seconds, "played" the seat at nearly every hand end: 83 hands away in a
+ * row and never removed. Every other tournament: as before (never used up).
+ */
+function awayStreakHoldsUsed(t: Tournament | null | undefined, tp: TournamentPlayer): boolean {
+  return awayStreakIsLeague(t) && (tp.sitOutHolds || 0) >= LEAGUE_SIGN_IN_HOLDS;
+}
+/**
  * 2026-11-26 (owner 2026-11-25 11:15 PM) — the end of this entrant's Online
  * League first hour (the night's lateRegUntil) while he has NOT PLAYED A HAND
  * in this event; null = no first hour (not a league night, or he played).
@@ -9480,7 +9496,7 @@ function awayStreakAtHandEnd(tableId: string, table: PokerTable, check: Tourname
       // within N hands" warning first).
       const noShowDue = awayStreakNoShowDue(t, tp, now);
       if (tp.sitOutHands >= TOURNAMENT_SIT_OUT_WARN_AT && !tp.sitOutWarned && !noShowDue) awayStreakWarn(tournamentId, tableId, tp, now);
-      if (tp.sitOutHands < limit && !noShowDue) continue;
+      if (tp.sitOutHands < limit && !noShowDue) { delete tp.sitOutHolds; continue; }   // (every run passes here: its holds start at 0)
       if (awayStreakProtected(t, tp, now)) { awayStreakStats.protectedHands++; continue; }
       if (!check.awayLimitSeats) check.awayLimitSeats = new Map();
       check.awayLimitSeats.set(i, tp.playerId);
@@ -33030,7 +33046,9 @@ function tellRemovalSignInNotices(socket: Socket, auth: SocketAuthSession, via: 
  * League, else 30: awayStreakLimitOf; an I'm back or an action during the
  * hand-end awaits ends that) or he is a league entrant who was never there in
  * the whole first hour (awayStreakNoShowDue), he is not protected and
- * nobody plays the seat now (a restore / I'm back during the awaits) and his
+ * nobody plays the seat now (a restore / I'm back during the awaits; on an Online
+ * League night a page that only signed in again puts it off three times a run at
+ * most, awayStreakHoldsUsed) and his
  * stack is set to 0: the bust loop then eliminates him
  * exactly like a bust of this hand (next place, ordered and tied with this
  * hand's busts by pre-hand stack, a hand-for-hand round's bust), with NO
@@ -33072,9 +33090,11 @@ function removeAwayLimitSeats(
     // Review fix (2026-11-26) — never there in the whole league first hour: due at ANY count (as at the hand end).
     else if ((tp.sitOutHands || 0) < limit && !awayStreakNoShowDue(t, tp, now)) skip = 'back';
     else if (awayStreakProtected(t, tp, now)) skip = 'protected';
-    else if (awayStreakPlayedNow(tableId, i)) skip = 'playing';
+    // 2026-12-31 — on a league night a sign-in alone does that three times a run at most.
+    else if (awayStreakPlayedNow(tableId, i) && !awayStreakHoldsUsed(t, tp)) skip = 'playing';
     else if (left <= 1) skip = 'last_standing';
     if (skip) {
+      if (skip === 'playing' && awayStreakIsLeague(t)) tp!.sitOutHolds = (tp!.sitOutHolds || 0) + 1;
       awayStreakStats.removalsSkipped++;
       console.log(`[Tournament] ${JSON.stringify({ event: 'tournament_sit_out_removal_skipped', tournamentId, tableId, seatIndex: i, playerId: pid, skip, handNumber: check.handNumber, via })}`);
       continue;
