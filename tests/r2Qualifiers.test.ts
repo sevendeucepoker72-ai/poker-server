@@ -2877,7 +2877,9 @@ describe('2026-10-23 (qualifier lifecycle S4, owner: "open the rooms 10 minutes 
   // tests/tournamentSitOutLimit.test.ts runs the hands, the count and the removals).
   // CONTROL = the PREVIOUS rule (039757f) put back into the REAL starts: only the "never arrived"
   // no-shows the start named got a per-entry mark (sitOutProtectedUntil).
-  const S4_MARK_CODE = [fnSrc('function seatHasLiveSession('), slice('const awayStreakStats = {', '\n};\n'), fnSrc('function markLeagueFirstHour(')].join('\n');
+  const S4_MARK_CODE = [
+    fnSrc('function seatHasLiveSession('), slice('const awayStreakStats = {', '\n};\n'), slice('const LEAGUE_DEALT_LATE_MS = ', ';\n'), fnSrc('function markLeagueFirstHour('),
+  ].join('\n');
   /** The previous rule's marking, verbatim but for its log line (no template literal here). */
   const PREVIOUS_MARK = [
     'function markNoShowProtection(tournamentId: string, until: number, noShowPlayerIds: Iterable<string>): number {',
@@ -2904,11 +2906,13 @@ describe('2026-10-23 (qualifier lifecycle S4, owner: "open the rooms 10 minutes 
     '}',
   ].join('\n');
   /** The early rooms' deal's mark (review fix 2026-11-26: in the ALWAYS-run part, its own try). */
-  const DEAL_MARK = '      markLeagueFirstHour(tournamentId, qualifierWindows(new Date(qt.scheduledAt).getTime(), qt.qualifierType).lateRegUntil);\n';
+  const DEAL_MARK = '      const leagueStart = new Date(qt.scheduledAt).getTime();\n      markLeagueFirstHour(tournamentId, qualifierWindows(leagueStart, qt.qualifierType).lateRegUntil, { scheduledAt: leagueStart, registrants: qt.players });\n';
+  /** The 6:00 PM tick's mark (2026-12-31: + who was here, for a night dealt late). */
+  const TICK_MARK = '      if (noShowsSeatedAbsent(qt.kind)) markLeagueFirstHour(result.tournamentId, qualifierWindows(scheduledTime, qt.qualifierType).lateRegUntil, { scheduledAt: scheduledTime, registrants: qt.players });';
   /** The previous starts: the 6:00 PM tick named its absent registrants, the deal named (2b)'s seated-absent ones. */
   const previousStarts = (src: string): string => {
     const swaps: Array<[string, string]> = [
-      ['      if (noShowsSeatedAbsent(qt.kind)) markLeagueFirstHour(result.tournamentId, qualifierWindows(scheduledTime, qt.qualifierType).lateRegUntil);',
+      [TICK_MARK,
         '      if (noShowsSeatedAbsent(qt.kind)) markNoShowProtection(result.tournamentId, qualifierWindows(scheduledTime, qt.qualifierType).lateRegUntil, absent.map((p) => p.playerId));'],
       ["  let seatedAbsent = 0;   // 2026-11-25 — a league night's no-shows seated absent at the deal\n",
         "  let seatedAbsent = 0;   // 2026-11-25 — a league night's no-shows seated absent at the deal\n  const noShowIds: string[] = [];\n"],
@@ -2987,7 +2991,44 @@ describe('2026-10-23 (qualifier lifecycle S4, owner: "open the rooms 10 minutes 
     expect(w.tour().leagueFirstHourUntil).toBe(until);
     expect(protectionOf(w)).toEqual({ 'user-1001': until, 'user-1002': until, 'user-1003': until, 'user-1004': until });
     expect(w.logEvents('tournament_no_show_protected')).toEqual([expect.objectContaining({ until, entrants: 4 })]);
+    // 2026-12-31 — dealt on time: being online at the start (an open page) is not "there since the start" (seenSinceStart).
+    expect(w.logEvents('tournament_no_show_protected')[0]).not.toHaveProperty('hereAfterStart');
+    expect(w.tour().players.some((p: any) => p.seenSinceStart)).toBe(false);
     expect(w.logs.filter((l) => l.startsWith('ERR'))).toEqual([]);
+  });
+
+  // 2026-12-31 (owner: "gone from start time all the way to 1 hour past start") — nobody is here at the start: the night
+  // waits and is dealt late. Whoever signed up or came online after the start time was not gone from it.
+  it('E7j — LEAGUE night DEALT LATE (3 signed up before, nobody here at the start; 30 minutes later one signs up and one of the three comes online): the REAL start marks those two as there, never the other two; CONTROL: the start without the list marked nobody', async () => {
+    const late = async (codeOver?: (src: string) => string) => {
+      const w = earlyRoomsWorld({ leadEnv: '0', extraCode: S4_MARK_CODE, codeOver });
+      w.sync();
+      await w.register(3);                                                   // S1..S3, 30 min before the start
+      w.qt().kind = 'league';
+      for (const sid of ['S1', 'S2', 'S3']) w.offline(sid);
+      await w.screenAt(S4_AT - 5 * S4_MIN);
+      w.tickAt(S4_AT);
+      w.tickAt(S4_AT + 29 * S4_MIN);
+      expect(w.qt().status).toBe('registering');                             // nobody here: it waits
+      await w.register(1, 4);                                                // S4 signs up after the start
+      w.mkSocket('S2b', 2);                                                  // S2 is back online
+      await w.screenAt(S4_AT + 30 * S4_MIN - 1000);
+      w.tickAt(S4_AT + 30 * S4_MIN);
+      expect(w.qt().status).toBe('running');
+      expect(w.logs.filter((l) => l.startsWith('ERR'))).toEqual([]);
+      return w;
+    };
+    const w = await late();
+    expect(w.tour().leagueFirstHourUntil).toBe(qualifierWindows(S4_AT, w.qt().qualifierType).lateRegUntil);
+    expect(Object.fromEntries(w.tour().players.map((p: any) => [p.playerId, !!p.seenSinceStart])))
+      .toEqual({ 'user-1001': false, 'user-1002': true, 'user-1003': false, 'user-1004': true });
+    expect(w.logEvents('tournament_no_show_protected')).toEqual([expect.objectContaining({ entrants: 4, hereAfterStart: 2 })]);
+    const old = await late((src) => {
+      expect(src.split(TICK_MARK).length).toBe(2);
+      return src.replace(TICK_MARK, TICK_MARK.replace(', { scheduledAt: scheduledTime, registrants: qt.players }', ''));
+    });
+    expect(old.tour().players.some((p: any) => p.seenSinceStart)).toBe(false);
+    expect(old.logEvents('tournament_no_show_protected')[0]).not.toHaveProperty('hereAfterStart');
   });
 
   it('E7f CONTROL — the previous rule (the start named only partitionByPresence\'s absent): the one who dropped inside the grace got no first hour', async () => {

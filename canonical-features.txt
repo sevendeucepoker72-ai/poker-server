@@ -2706,6 +2706,16 @@ function awayStreakSeenAt(
 seenSinceStart
 leagueHandsLimit
 sitOutLimitHands: isLeague ? 20 : 30
+# Same rule, a league night only: his own tap on "Go to my table" is an I'm back (awayStreakReturnTapAt); the first sign of
+# him since the start ends the run from before he came, once (health resetsBySeen); a sign-in of his account is one, also
+# when it gives him no seat (awayStreakSignedIn: "Play Online", another page holds it, he had left it before the start); a
+# night dealt more than a minute late marks whoever signed up or was online after the start time as there
+# (LEAGUE_DEALT_LATE_MS, log hereAfterStart).
+function awayStreakReturnTapAt(
+function awayStreakSignedIn(
+resetsBySeen
+LEAGUE_DEALT_LATE_MS
+hereAfterStart
 # 2026-11-25 (owner: "for all online tournaments to be able to see who is registered in the lobby and a list for it to show
 # who busted in each position") - lobby lists (src/game/lobbyLists.ts). Qualifier items (socket list only; REST stays name-free)
 # and tournament items carry registrantNames (PUBLIC names via publicNameOf, registration order, each entry once, <= 300) and

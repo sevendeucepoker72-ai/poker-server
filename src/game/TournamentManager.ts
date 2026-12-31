@@ -170,10 +170,12 @@ export interface TournamentPlayer {
    * more (index.ts awayStreakNoShowDue): only a run of 20 hands away does.
    * Set, once the night's first hour is marked (Tournament.leagueFirstHourUntil),
    * by a late entry or a re-entry (he was there to do it), an action, I'm back,
-   * sitting back in or tapping Sit Out, and by a seat given back to a live
-   * socket (a sign-in, "Go to my table"). NOT by a tab left open since before
-   * the start (his clock runs out, nobody touches it), nor by being seated
-   * absent. Before it, somebody who signed up late at 6:59 PM and missed two
+   * sitting back in, Sit Out, Back to Lobby, Show, a chat line or an emoji, "Go to
+   * my table", and by a sign-in of his account on any device, seat or no seat; a
+   * night dealt late marks whoever signed up or was online after 6:00 PM
+   * (markLeagueFirstHour). The FIRST sign ends his run of hands away, once
+   * (awayStreakSeen). NOT by a tab left open since before the start (his clock runs
+   * out, nobody touches it), nor by being seated absent. Before it, somebody who signed up late at 6:59 PM and missed two
    * clocks was removed at 7:04 PM (2026-12-30). NEVER cleared (a re-entry sets
    * it). Server-side only.
    */

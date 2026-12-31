@@ -3922,8 +3922,8 @@ app.get('/api/health', async (_req, res) => {
         // hand played at a night's first hand end after its first hour, once per night),
         // toldOnSignIn, errors (should stay 0).
         // 2026-12-31 (owner: 20 straight hands in the Online League) — + leagueHandsLimit (20) beside
-        // handsLimit (30, every other tournament); resetsByPlay (runs ended by a hand he was there
-        // for without having to act).
+        // handsLimit (30, every other tournament); resetsBySeen (league runs ended by the first sign
+        // of him since the start: the hands before he came).
         tournamentSitOutLimit: { ...awayStreakStats, handsLimit: TOURNAMENT_SIT_OUT_HANDS_LIMIT, leagueHandsLimit: LEAGUE_SIT_OUT_HANDS_LIMIT, pendingSignInNotices: removalSignInNotices.size },
         // 2026-10-28 — handComplete is NOT a freeze count: it includes the
         // benign re-seeds of a public table everyone left (~29 per 45 h) and
@@ -6992,7 +6992,7 @@ function tickQualifierAutoStart(now: number = Date.now()): void {
       // is not removed for sitting out before late entry closes (7:00 PM MT) —
       // away at the start, here then gone, playing elsewhere, a late entrant;
       // their hands count. Not a list: the whole night (markLeagueFirstHour).
-      if (noShowsSeatedAbsent(qt.kind)) markLeagueFirstHour(result.tournamentId, qualifierWindows(scheduledTime, qt.qualifierType).lateRegUntil);
+      if (noShowsSeatedAbsent(qt.kind)) markLeagueFirstHour(result.tournamentId, qualifierWindows(scheduledTime, qt.qualifierType).lateRegUntil, { scheduledAt: scheduledTime, registrants: qt.players });
 
       // Notify all registered players — 2026-10-10: on the socket his seat was
       // bound to (bindRegistrantSocket — his own; '' = none), never on a
@@ -7856,7 +7856,8 @@ function runPreStartDeal(tournamentId: string, now: number = Date.now()): void {
   // no first hour (a league entrant who never played a hand removed at 30).
   try {
     if (qt && qt.tournamentId === tournamentId && noShowsSeatedAbsent(qt.kind) && tournamentManager.getTournament(tournamentId)?.status === 'running') {
-      markLeagueFirstHour(tournamentId, qualifierWindows(new Date(qt.scheduledAt).getTime(), qt.qualifierType).lateRegUntil);
+      const leagueStart = new Date(qt.scheduledAt).getTime();
+      markLeagueFirstHour(tournamentId, qualifierWindows(leagueStart, qt.qualifierType).lateRegUntil, { scheduledAt: leagueStart, registrants: qt.players });
     }
   } catch (e: any) {
     qualifierPreStart.holdErrors++;
@@ -9013,14 +9014,16 @@ const tournamentTimeoutSitOutStats = {
  * 'sitOutToggled' {reason:'timeout'} (ONLY that event): `protectedUntil` = the
  * 7:00 PM MT ms while THAT time decides for him (awayStreakToldUntil: an Online
  * League entrant with no hand played who was never there since the start, or whose
- * hands left run out before it), else null; `noShowDue` = one who was never there from the start to the end of late
- * entry (awayStreakNoShowDue: still away at this hand's end, he is removed
- * whatever his count). The client's toast promised "30 hands in a row" to both.
+ * hands left run out before it), else null; `noShowDue` = still away at THIS hand's
+ * end he is removed: one who was never there from the start to the end of late
+ * entry (awayStreakNoShowDue, whatever his count), and (2026-12-31, every
+ * tournament) one whose run reaches the limit with this hand — the toast promised
+ * him "more than 20 hands in a row" seconds before he was out.
  * 2026-12-31 (owner: 20 straight hands in the Online League) — + `handsLimit`,
  * this tournament's number, for the toast's "more than N hands in a row"
  * (absent when the entrant is not found: the client falls back).
- * Weekly / every other tournament: {protectedUntil: null, noShowDue: false,
- * handsLimit: 30}. Never throws.
+ * Weekly / every other tournament: {protectedUntil: null, noShowDue: false (true
+ * only on his last hand), handsLimit: 30}. Never throws.
  */
 function timeoutSitOutFirstHourFields(tableId: string, seatIndex: number): { protectedUntil: number | null; noShowDue: boolean; handsLimit?: number } {
   try {
@@ -9029,9 +9032,10 @@ function timeoutSitOutFirstHourFields(tableId: string, seatIndex: number): { pro
     if (!tournamentId || !tp) return { protectedUntil: null, noShowDue: false };
     const t = tournamentManager.getTournament(tournamentId);
     const now = Date.now();
+    const lastHand = !awayStreakProtected(t, tp, now) && (tp.sitOutHands || 0) + 1 >= awayStreakLimitOf(t);
     return {
       protectedUntil: awayStreakToldUntil(t, tp, now),
-      noShowDue: awayStreakNoShowDue(t, tp, now),
+      noShowDue: awayStreakNoShowDue(t, tp, now) || lastHand,
       handsLimit: awayStreakLimitOf(t),
     };
   } catch {
@@ -9113,11 +9117,15 @@ function currentTurnTimeoutMs(tableId: string): number {
  *    / all-in WITHOUT an auto stamp: blinds, antes, dead blinds, 'folded (left
  *    table)' and uncalled-bet lines are never actions);
  *  - a voluntary action, I'm back ('playerBack') and acting from sit-out
- *    (returnTournamentSessionFromSitOut) reset it to 0, and so does (2026-12-31,
- *    owner: "gone for 20 straight hands") a hand PLAYED with no voluntary action
- *    (a walk while he sits there): he was there for that hand, the run is not
- *    straight any more. A reconnect / restore alone never resets it (a phone that
- *    keeps reconnecting cannot hold a seat for ever);
+ *    (returnTournamentSessionFromSitOut) reset it to 0; a hand PLAYED with no
+ *    voluntary action (a walk, a restore that did not act) leaves it unchanged;
+ *    a reconnect / restore alone never resets it (a phone that signs in again by
+ *    itself cannot hold a seat for ever). On an ONLINE LEAGUE night (2026-12-31,
+ *    owner: "gone for 20 straight hands") two more things reset it, both a person:
+ *    his own tap on "Go to my table" / Return (awayStreakReturnTapAt: as I'm back),
+ *    and the FIRST sign of him since the start (awayStreakSeenAt), once per night:
+ *    the hands before he came are not his (back at 6:56 PM after 25 hands away and
+ *    one clock missed: he went at 7:00 PM);
  *  - at TOURNAMENT_SIT_OUT_WARN_AT (3) his live sockets get ONE
  *    'tournamentSitOutWarning' per run;
  *  - at the tournament's limit (awayStreakLimitOf: 20 on an Online League night
@@ -9141,8 +9149,10 @@ function currentTurnTimeoutMs(tableId: string): number {
  *        unset) and has not played a hand: removed at the first hand end after
  *        it WHATEVER his count (awayStreakNoShowDue; his notices add
  *        `noShow: true`);
- *      · he was there at least once (signed up late, came back to his seat, I'm
- *        back, an action, Sit Out): the end of the hour does nothing to him by
+ *      · he was there at least once (signed up late, signed in, came back to his
+ *        seat, I'm back, an action, Sit Out, Back to Lobby, Show, a chat line, an
+ *        emoji; a night dealt late: he signed up or was online after 6:00 PM): the
+ *        end of the hour does nothing to him by
  *        itself — only a run at the limit does, like anybody else's. (Until
  *        2026-12-30 a player who signed up at 6:59 PM and missed two clocks was
  *        removed at 7:04 PM with a full stack.)
@@ -9158,9 +9168,13 @@ const TOURNAMENT_SIT_OUT_HANDS_LIMIT = 30;
 /** 2026-12-31 (owner: "they have to be gone for 20 straight hands") — an Online League night's limit. */
 const LEAGUE_SIT_OUT_HANDS_LIMIT = 20;
 const TOURNAMENT_SIT_OUT_WARN_AT = 3;
-/** THIS tournament's limit of hands sat out in a row: 20 on an Online League night (both its starts mark the first hour), else 30. */
+/** An Online League night that has started (both its starts mark the first hour); no other tournament. */
+function awayStreakIsLeague(t: Tournament | null | undefined): boolean {
+  return typeof t?.leagueFirstHourUntil === 'number';
+}
+/** THIS tournament's limit of hands sat out in a row: 20 on an Online League night, else 30. */
 function awayStreakLimitOf(t: Tournament | null | undefined): number {
-  return typeof t?.leagueFirstHourUntil === 'number' ? LEAGUE_SIT_OUT_HANDS_LIMIT : TOURNAMENT_SIT_OUT_HANDS_LIMIT;
+  return awayStreakIsLeague(t) ? LEAGUE_SIT_OUT_HANDS_LIMIT : TOURNAMENT_SIT_OUT_HANDS_LIMIT;
 }
 /**
  * Health engine.tournamentSitOutLimit. Review fix (2026-11-26) — `firstHourEntrants`
@@ -9174,7 +9188,7 @@ function awayStreakLimitOf(t: Tournament | null | undefined): number {
  */
 const awayStreakStats = {
   counted: 0, warned: 0, removed: 0, removedProtectedAfterHour: 0, protectedHands: 0,
-  resetsByAction: 0, resetsByBack: 0, resetsByPlay: 0, removalsSkipped: 0, firstHourEntrants: 0, noShowsAtHourEnd: 0, toldOnSignIn: 0, errors: 0,
+  resetsByAction: 0, resetsByBack: 0, resetsBySeen: 0, removalsSkipped: 0, firstHourEntrants: 0, noShowsAtHourEnd: 0, toldOnSignIn: 0, errors: 0,
 };
 /** A voluntary action of the seat THIS hand: fold / check / call / bet / raise / all-in, never auto-stamped. */
 function awayStreakActed(table: PokerTable, seatIndex: number): boolean {
@@ -9241,6 +9255,8 @@ function awayStreakNoShowDue(t: Tournament | null | undefined, tp: TournamentPla
  * the league nights 12-28 to 12-30 (10 tables): 62 to 100 seconds a hand.
  */
 const LEAGUE_HAND_ABOUT_MS = 80_000;
+/** 2026-12-31 - a league night dealt more than this after its start time was dealt late (markLeagueFirstHour). */
+const LEAGUE_DEALT_LATE_MS = 60_000;
 /**
  * 2026-12-31 — what an away entrant is TOLD about the first hour: its end while
  * that time decides for him, else null — then his hands left are the truth.
@@ -9287,39 +9303,81 @@ function awayStreakWarningText(handsSatOut: number, handsLeft: number, protected
   return `You have sat out ${handsSatOut} hands in a row. Come back within ${handsLeft} hands or you will be removed from the tournament.`;
 }
 /**
+ * The first sign of this entrant since an Online League night's start: he was
+ * there, and the hands before he came are not his: his run ends, ONCE per entrant
+ * per night (awayStreakSeenAt / awayStreakSignedIn, its only callers).
+ */
+function awayStreakSeen(tp: TournamentPlayer): void {
+  if (tp.seenSinceStart) return;
+  tp.seenSinceStart = true;
+  if (!(tp.sitOutHands && tp.sitOutHands > 0) && !tp.sitOutWarned) return;
+  tp.sitOutHands = 0;
+  tp.sitOutWarned = false;
+  awayStreakStats.resetsBySeen++;
+}
+/**
  * 2026-12-31 (owner: "gone from start time all the way to 1 hour past start") —
  * the person of this seat is THERE now: on an Online League night that has
  * started, the entrant is marked (TournamentPlayer.seenSinceStart), so the end of
- * the first hour alone never removes him. Called by I'm back, sitting back in and
- * every voluntary action (awayStreakResetAt), by tapping Sit Out, and by a seat
- * given back to a live socket (restoreSeatReservation, restoreAbsentTournamentSeat:
- * a sign-in, "Go to my table"). Late entry and re-entry mark it themselves
- * (TournamentManager). Never by a clock that ran out or the app's own
- * inactivity signal ('playerAFK'): nobody touched anything. It changes no count.
+ * the first hour alone never removes him. Called by Sit Out, Back to Lobby (any
+ * leave of his own: keepTournamentSeatOnLeave 'voluntary'), a chat line, an emoji
+ * or a reaction, Show, and by a seat given back to a live socket
+ * (restoreSeatReservation, restoreAbsentTournamentSeat: a sign-in); a sign-in that
+ * gives him no seat marks him too (awayStreakSignedIn). I'm back, sitting back in,
+ * every voluntary action and "Go to my table" mark it too (awayStreakResetAt); late
+ * entry and re-entry themselves (TournamentManager), and a night dealt late
+ * (markLeagueFirstHour). Never by a clock that ran out or the app's own
+ * inactivity signal ('playerAFK'): nobody touched anything. (A page that lost its
+ * connection and signs in again by itself does count: the server cannot tell it
+ * from a person. It errs on the side of keeping him, until 20 hands in a row.)
+ * The FIRST sign ends his run, ONCE per entrant per night: the hands before he came
+ * are not his (he was gone then, he is not now). A later one changes no count.
  * No-op at any other table; never throws.
  */
 function awayStreakSeenAt(tableId: string, seatIndex: number): void {
   try {
     const tournamentId = tournamentTables.get(tableId);
-    if (!tournamentId || typeof tournamentManager.getTournament(tournamentId)?.leagueFirstHourUntil !== 'number') return;
+    if (!tournamentId || !awayStreakIsLeague(tournamentManager.getTournament(tournamentId))) return;
     const tp = awayStreakEntrantAt(tournamentId, tableManager.getTable(tableId), seatIndex);
-    if (tp) tp.seenSinceStart = true;
+    if (tp) awayStreakSeen(tp);
+  } catch {
+    awayStreakStats.errors++;
+  }
+}
+/**
+ * 2026-12-31 (owner: "gone from start time all the way to 1 hour past start") —
+ * this account has just signed in, on any page or device
+ * (tellKeptTournamentSeats runs after every sign-in): on an Online League night
+ * its live entrant is there now, also when that sign-in gave him no seat: another
+ * page of his still holds it, he had tapped Back to Lobby before the start, or he
+ * came with "Play Online" (authWithTicket only OFFERS Return). He opened the site
+ * at 6:56 PM, was in the lobby, and went at 7:02 PM as one who never came. No
+ * other tournament; never throws.
+ */
+function awayStreakSignedIn(auth: SocketAuthSession): void {
+  try {
+    for (const tournamentId of new Set(tournamentTables.values())) {
+      const t = tournamentManager.getTournament(tournamentId);
+      if (!t || t.status !== 'running' || !awayStreakIsLeague(t)) continue;
+      for (const tp of t.players) if (!tp.eliminated && tournamentEntrantIsAccount(tournamentId, tp, auth)) awayStreakSeen(tp);
+    }
   } catch {
     awayStreakStats.errors++;
   }
 }
 /**
  * I'm back / a voluntary action at this seat: the entrant's run is over, and he
- * was there (awayStreakSeenAt). It does not end a league first hour by itself:
- * only a hand END he plays does (awayStreakAtHandEnd sets playedAHand).
+ * was there (2026-12-31, a league night: seenSinceStart, also with no run to end).
+ * It does not end a league first hour by itself: only a hand END he plays does
+ * (awayStreakAtHandEnd sets playedAHand).
  */
 function awayStreakResetAt(tableId: string, seatIndex: number, why: 'back' | 'action'): void {
-  awayStreakSeenAt(tableId, seatIndex);   // 2026-12-31 — first: also with no run to end
   try {
     const tournamentId = tournamentTables.get(tableId);
     if (!tournamentId) return;
     const tp = awayStreakEntrantAt(tournamentId, tableManager.getTable(tableId), seatIndex);
     if (!tp) return;
+    if (awayStreakIsLeague(tournamentManager.getTournament(tournamentId))) tp.seenSinceStart = true;
     if (!(tp.sitOutHands && tp.sitOutHands > 0) && !tp.sitOutWarned) return;
     tp.sitOutHands = 0;
     tp.sitOutWarned = false;
@@ -9328,6 +9386,18 @@ function awayStreakResetAt(tableId: string, seatIndex: number, why: 'back' | 'ac
   } catch {
     awayStreakStats.errors++;
   }
+}
+/**
+ * 2026-12-31 (owner: "gone for 20 straight hands") — he tapped "Go to my table" /
+ * Return ('returnToTournamentSeat': the app sends it for a tap only, never by
+ * itself) and has his seat. On an Online League night that is an I'm back: his run
+ * is over. (He was given the seat with 56 hands away still counting, missed one
+ * clock and was out.) Every other tournament: nothing, a Return resets no run
+ * there. Never throws.
+ */
+function awayStreakReturnTapAt(tableId: string, seatIndex: number): void {
+  const tournamentId = tournamentTables.get(tableId);
+  if (tournamentId && awayStreakIsLeague(tournamentManager.getTournament(tournamentId))) awayStreakResetAt(tableId, seatIndex, 'back');
 }
 /** The 3-hand warning, ONCE per run, to every live socket signed in as the entrant (none: nobody is told). */
 function awayStreakWarn(tournamentId: string, tableId: string, tp: TournamentPlayer, now: number): void {
@@ -9359,11 +9429,10 @@ function awayStreakWarn(tournamentId: string, tableId: string, tp: TournamentPla
  * on a league night, else 30; not protected) — and a league entrant who was
  * never there in the whole first hour, now over, at any count
  * (awayStreakNoShowDue) — on the capture (`check.awayLimitSeats`) for its bust
- * check. A seat that acted voluntarily, or that a session played at this hand
- * end with no server act for it this hand, PLAYED A HAND
- * (TournamentPlayer.playedAHand, never cleared: the league's first hour is over
- * for him) and its run is over (2026-12-31: both; a walk used to leave the run as
- * it was, "20 straight hands" does not); every other dealt-in hand is counted.
+ * check. A seat that acted voluntarily (its run is over), or that a session played
+ * at this hand end with no server act for it this hand (its run stays as it is),
+ * PLAYED A HAND (TournamentPlayer.playedAHand, never cleared: the league's first
+ * hour is over for him); every other dealt-in hand is counted.
  * Idempotent per tableId:handNumber. null check = not a tournament table.
  */
 function awayStreakAtHandEnd(tableId: string, table: PokerTable, check: TournamentBustCheck | null): void {
@@ -9393,14 +9462,16 @@ function awayStreakAtHandEnd(tableId: string, table: PokerTable, check: Tourname
       // timeout does not end the hand (sat out by the hand end).
       const played = awayStreakPlayedNow(tableId, i) && !awayStreakServerActed(table, i);
       if (acted || played) tp.playedAHand = true;   // 2026-11-26 — he played a hand: no league first hour any more
-      if (acted || played) {
-        // 2026-12-31 (owner: "20 straight hands") — also a hand he only sat there for
-        // (nothing to do, nothing done for him: a walk) ends the run.
-        if ((tp.sitOutHands || 0) > 0 || tp.sitOutWarned) { if (acted) awayStreakStats.resetsByAction++; else awayStreakStats.resetsByPlay++; }
+      if (acted) {
+        if ((tp.sitOutHands || 0) > 0 || tp.sitOutWarned) awayStreakStats.resetsByAction++;
         tp.sitOutHands = 0;
         tp.sitOutWarned = false;
         continue;
       }
+      // Played, nothing done for him (a walk, a restore): unchanged. Never a reset: a phone that
+      // signs in again by itself gets walks at a short table and held the seat of somebody who had
+      // left for 98 hands (tried 2026-12-31, never live).
+      if (played) continue;
       if (seat.chipCount <= 0) continue;       // busted this hand: the bust check settles him
       tp.sitOutHands = (tp.sitOutHands || 0) + 1;
       awayStreakStats.counted++;
@@ -9434,20 +9505,38 @@ function awayStreakAtHandEnd(tableId: string, table: PokerTable, check: Tourname
  * one who was never THERE since this call (seenSinceStart: nothing before the
  * start sets it), and its presence is the night's 20-hand limit (awayStreakLimitOf).
  * Both league starts call it (the 6:00 PM start, the early rooms' deal); no
- * other tournament ever has it. Returns how many alive entrants have not played
+ * other tournament ever has it.
+ * A night DEALT LATE (LEAGUE_DEALT_LATE_MS after its start time: fewer than two
+ * signed up or nobody here at 6:00 PM, a restart in the first hour; `night`):
+ * whoever signed up or was online after the start time was not "gone from start
+ * time", and nothing at a seat could say so before this call — he is marked as
+ * there (seenSinceStart). Without it he signed up at 6:59:40 PM, was dealt in at
+ * 7:00 PM and was out twenty seconds later, at his first missed clock.
+ * Returns how many alive entrants have not played
  * a hand yet (health firstHourEntrants, log `entrants`): both starts run before
  * any hand of the night ends, so that is the whole field — the night's real
  * no-shows are counted at the first hand end after the hour
  * (noteLeagueNoShowsAtHourEnd, health noShowsAtHourEnd).
  */
-function markLeagueFirstHour(tournamentId: string, until: number): number {
+function markLeagueFirstHour(
+  tournamentId: string, until: number,
+  night?: { scheduledAt: number; registrants: ReadonlyArray<{ playerId: string; registeredAt?: number; lastOnlineAt?: number }> },
+): number {
   try {
     const t = tournamentManager.getTournament(tournamentId);
     if (!t || !Number.isFinite(until)) return 0;
     t.leagueFirstHourUntil = until;
+    let here = 0;
+    if (night && Date.now() > night.scheduledAt + LEAGUE_DEALT_LATE_MS) {
+      for (const r of night.registrants) {
+        if (!(Math.max(r.registeredAt || 0, r.lastOnlineAt || 0) > night.scheduledAt)) continue;
+        const tp = t.players.find((p) => p.playerId === r.playerId && !p.eliminated);
+        if (tp && !tp.seenSinceStart) { tp.seenSinceStart = true; here++; }
+      }
+    }
     const n = t.players.filter((tp) => !tp.eliminated && !tp.playedAHand).length;
     awayStreakStats.firstHourEntrants += n;
-    console.log(`[Tournament] ${JSON.stringify({ event: 'tournament_no_show_protected', tournamentId, until, entrants: n })}`);
+    console.log(`[Tournament] ${JSON.stringify({ event: 'tournament_no_show_protected', tournamentId, until, entrants: n, ...(here > 0 ? { hereAfterStart: here } : {}) })}`);
     return n;
   } catch {
     awayStreakStats.errors++;
@@ -18231,8 +18320,18 @@ io.on('connection', (socket: Socket) => {
             const sess = playerSessions.get(socket.id);
             // 2026-10-24 (owner 2026-10-23: "Turn all off") — a reused session now sits at a qualifier table: training off.
             if (sess && sess.trainingEnabled && qualifierIdOfTable(tid)) { sess.trainingEnabled = false; qualifierHelpToolsOff.sessionsForcedOff++; }
-            if (sess) { sess.tableId = tid; sess.seatIndex = s; }
-            else {
+            if (sess) {
+              sess.tableId = tid; sess.seatIndex = s;
+              // 2026-12-31 — removed for sitting out on THIS page, then re-entered: the session still
+              // said "sitting out", so the server played his new stack on the 3 s clock from the first
+              // hand (the two other re-entry paths make a fresh session). He is here: he plays.
+              if (sess.sittingOut) {
+                sess.sittingOut = false;
+                sitOutTracker.get(tid)?.delete(s);
+                syncSitOutToTable(tid);
+                socket.emit('sitOutToggled', { sittingOut: false, reason: 'back', tableId: tid });
+              }
+            } else {
               playerSessions.set(socket.id, {
                 socketId: socket.id, tableId: tid, seatIndex: s,
                 playerName: existingEntry.playerName, playerId: existingEntry.playerId,
@@ -25129,6 +25228,7 @@ Give feedback in this JSON format:
     const lastChat = lastChatTime.get(socket.id) || 0;
     if (now - lastChat < 1500) return;
     lastChatTime.set(socket.id, now);
+    awayStreakSeenAt(session.tableId, session.seatIndex);   // 2026-12-31 — Online League: he is talking at the table, he is there
 
     // Track chat for progression
     progressionManager.recordAction(session.playerId, 'chat');
@@ -25712,6 +25812,7 @@ Give feedback in this JSON format:
 
     const want = typeof data?.sittingOut === 'boolean' ? data.sittingOut : !session.sittingOut;
     if (want === !!session.sittingOut) {
+      awayStreakSeenAt(session.tableId, session.seatIndex);   // 2026-12-31 — he tapped it: he was there (his clock had already sat him out)
       socket.emit('sitOutToggled', { sittingOut: !!session.sittingOut, reason: 'unchanged', tableId: session.tableId });
       return;
     }
@@ -25941,6 +26042,7 @@ Give feedback in this JSON format:
   socket.on('showMuckedHand', async (data: { tableId?: string; handNumber?: number; cards?: unknown } = {}) => {
     const session = seatSessionFor(data?.tableId);   // F156 (2026-10-21) — the one resolver; silent when not seated there
     if (!session) return;
+    awayStreakSeenAt(session.tableId, session.seatIndex);   // 2026-12-31 — as 'emote' (on a phone Show lay on I'm back)
     const table = tableManager.getTable(session.tableId);
     if (!table) return;
     if (Number.isInteger(data?.handNumber) && data.handNumber !== table.handNumber) return;   // F21 — another hand's tap
@@ -26695,6 +26797,7 @@ Give feedback in this JSON format:
     const lastTime = lastEmoteTime.get(socket.id) || 0;
     if (now - lastTime < 3000) return;
     lastEmoteTime.set(socket.id, now);
+    awayStreakSeenAt(session.tableId, session.seatIndex);   // 2026-12-31 — Online League: a tap of his, he is there
 
     io.to(`table:${session.tableId}`).emit('emote', {
       seatIndex: session.seatIndex,
@@ -26715,6 +26818,7 @@ Give feedback in this JSON format:
     const lastTime = lastReactionTime.get(socket.id) || 0;
     if (now - lastTime < 2000) return;
     lastReactionTime.set(socket.id, now);
+    awayStreakSeenAt(session.tableId, session.seatIndex);   // 2026-12-31 — as 'emote'
 
     io.to(`table:${session.tableId}`).emit('tableReaction', {
       seatIndex: session.seatIndex,
@@ -27807,6 +27911,16 @@ Give feedback in this JSON format:
         tournamentSeatKeep.returnAlreadyThere++;
         detachSocketFromOtherTables(socket, own.tableId, 'seat', 'returnToTournamentSeat');   // P-g
         socket.join(`table:${own.tableId}`);
+        // 2026-12-31 (Online League) — his own tap, as I'm back: this page may still hold the seat SAT
+        // OUT (its clock ran out). It was answered success, he stayed sat out and was removed at the
+        // end of the first hour as one who never came.
+        if (awayStreakIsLeague(tournamentManager.getTournament(ownTournamentId))) {
+          awayStreakReturnTapAt(own.tableId, own.seatIndex);
+          if (own.sittingOut) {
+            returnTournamentSessionFromSitOut(socket, own, 'action');
+            broadcastGameState(own.tableId);   // the AWAY badge goes now (as playerBack)
+          }
+        }
         // F87 (2026-10-21) — + sittingOut (the client takes the server's value instead of replaying its own).
         socket.emit('reconnectedToTable', { tableId: own.tableId, seatIndex: own.seatIndex, tournamentId: ownTournamentId, sittingOut: own.sittingOut === true });
         emitGameState(socket, getGameStateForPlayer(ownTable!, own.seatIndex, own.trainingEnabled), true);
@@ -28878,7 +28992,8 @@ function restoreSeatReservation(
   // 2026-11-25 (owner) — a restored tournament seat: his sat-out run is NOT reset
   // by a restore. 2026-11-26 (owner) — nor does a restore end an Online League
   // first hour: only a hand END he plays does (awayStreakAtHandEnd). 2026-12-31
-  // (owner) — but he WAS there: the hour's end alone no longer removes him.
+  // (owner) — but he WAS there: the hour's end alone no longer removes him (the
+  // first time since the start his run ends too: the hands before he came).
   awayStreakSeenAt(reserved.tableId, reserved.seatIndex);
   // 2026-06-11 audit E5: only forgive dead-blind debt for a genuine
   // connectivity blip — a player who was SITTING OUT owes what accrued.
@@ -29397,6 +29512,9 @@ function keepTournamentSeatOnLeave(
   const tp = t.players.find((p) => p.playerId === seat.playerId);
   if (!tp || tp.eliminated) return false;
   const voluntary = kind === 'voluntary';
+  // 2026-12-31 (Online League) — he tapped Back to Lobby (or joined another table) himself: he was
+  // there until now. First: the fold below can end the hand (its count runs then).
+  if (voluntary) awayStreakSeenAt(session.tableId, session.seatIndex);
 
   // P-a — this socket's session at the table ends FIRST, before the fold /
   // broadcast below: out of the room, no session, no delta baseline. The
@@ -29636,8 +29754,10 @@ function restoreAbsentTournamentSeat(
   // I'm back). 2026-11-26 (owner: "seated before 6 and then leaves before never played
   // a hand") — a sign-in alone does not end an Online League first hour either: only
   // a hand END he plays does (awayStreakAtHandEnd). 2026-12-31 (owner) — but he WAS
-  // there: the hour's end alone no longer removes him, only his run does.
-  awayStreakSeenAt(tableId, seatIndex);
+  // there: the hour's end alone no longer removes him, only his run does; his own tap
+  // ("Go to my table" / Return) is an I'm back on a league night.
+  if (via === 'returnToTournamentSeat') awayStreakReturnTapAt(tableId, seatIndex);
+  else awayStreakSeenAt(tableId, seatIndex);
   tournamentSeatKeep.returned++;
   // F87 (2026-10-21) — + sittingOut: a tournament seat comes back playing (P-j).
   socket.emit('reconnectedToTable', { tableId, seatIndex, tournamentId, sittingOut: false });
@@ -29670,6 +29790,8 @@ function tellKeptTournamentSeats(socket: Socket, auth: SocketAuthSession, which:
     tellQualifierNoShowReleases(socket, auth, via);
     // 2026-11-25 — and a removal for sitting out he was away for (its own try/catch).
     tellRemovalSignInNotices(socket, auth, via);
+    // 2026-12-31 — Online League: a sign-in is a sign of him, also when it gave him no seat (its own try/catch).
+    awayStreakSignedIn(auth);
     const seats = absentTournamentSeatsOf(auth, { voluntary: which === 'voluntary' ? 'only' : 'any' });
     for (const s of seats) socket.emit('tournamentSeatKept', tournamentSeatKeptPayload(s.tournamentId, s.tableId, s.seatIndex, s.seat));
     if (seats.length > 0) {

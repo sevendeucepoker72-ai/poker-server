@@ -714,6 +714,28 @@ describe('registerQualifierTournament: the league is FREE (no credit), ONE re-en
     expect(none.w.tm.getTournament(none.tid)!.players.find((p) => p.playerId === 'user-101')).not.toHaveProperty('seenSinceStart');
   });
 
+  // 2026-12-31 — put out for sitting out on THIS page, then re-entered: the page's session still said "sitting out", so the
+  // server played his new stack on the 3-second clock from the first hand.
+  it('the REAL re-entry on the page he was put out on (a free seat at a table: the session is used again) starts him PLAYING and tells the page; one who was not sat out is told nothing', async () => {
+    for (const satOut of [true, false]) {
+      const { w, tid, t } = runningLeague(30 * MIN);
+      const a = w.mkSocket('SA', ALICE, 'm-alice', 'Alice');
+      await enter(a);
+      const sess = w.playerSessions.get('SA');
+      const tracker = w.scope.sitOutTracker as Map<string, Set<number>>;
+      sess.sittingOut = satOut;
+      if (satOut) tracker.set('Q1', new Set([sess.seatIndex]));
+      bust(w, tid, t, 'user-101');
+      await enter(a);
+      expect(w.last('SA')).toEqual(expect.objectContaining({ success: true, reentry: true, tableId: 'Q1' }));
+      expect(w.playerSessions.get('SA')).toBe(sess);                         // the same page, the same session
+      expect(sess).toMatchObject({ tableId: 'Q1', sittingOut: false });
+      expect(t.seats[sess.seatIndex]).toMatchObject({ playerId: 'user-101', chipCount: 50_000 });
+      expect(tracker.get('Q1')?.has(sess.seatIndex) ?? false).toBe(false);
+      expect(w.of('SA', 'sitOutToggled')).toEqual(satOut ? [{ sittingOut: false, reason: 'back', tableId: 'Q1' }] : []);
+    }
+  });
+
   it('repair round 1: a cached credit list for the league type (GET /api/qualifiers/online_league fills one with []) never zeroes the free re-entry; the weekly still reads its credits', async () => {
     const { w, tid, t } = runningLeague(50 * MIN);
     const a = w.mkSocket('SA', ALICE, 'm-alice', 'Alice');
@@ -871,7 +893,10 @@ describe('the night itself: start, too-few cancel at 7:00 PM, overflow tables, r
       offline(w, 'SB');
       w.m.tickQualifierAutoStart(at + 1000);
       expect(w.qualifierTournaments.get(LEAGUE)).toMatchObject({ status: 'running', tournamentId: 'TQ' });
-      expect(marks).toEqual([['TQ', at + 60 * MIN]]);                         // the whole night: Alice (here) and Bob (away) alike
+      // The whole night: Alice (here) and Bob (away) alike (2026-12-31: + the start time and who signed up / was online when, for a night dealt late).
+      const night = w.qualifierTournaments.get(LEAGUE);
+      expect(marks).toEqual([['TQ', at + 60 * MIN, { scheduledAt: at, registrants: night.players }]]);
+      expect(night.players.map((p: any) => [p.masterPlayerId, typeof p.registeredAt])).toEqual([['m-alice', 'number'], ['m-bob', 'number']]);
       const c = w.mkSocket('SC', 103, 'm-carol', 'Carol');
       const d = w.mkSocket('SD', 104, 'm-dave', 'Dave');
       await enter(c, WEEKLY);
