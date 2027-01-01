@@ -3000,4 +3000,8 @@ table.runOutIfNothingLeftToDecide()
 askSeatHolders(userId, socket.id, heldBy,
 event: 'silent_seat_holder_closed'
 socket.emit('seatHeldByOldConnection',
-socketId === namedByPage
+namedByPage.has(socketId)
+# An idle second window claims nothing; one close per claim; a page that answered comes first (AGENT rule 61).
+event: 'idle_page_claims_no_seat'
+claim.closing = true
+if (held.answered && !made && r)

@@ -29153,9 +29153,11 @@ function tellUnseenTournamentResults(socket: Socket, auth: SocketAuthSession | u
  * inside the window wins.)
  */
 const PENDING_SEAT_CLAIM_MS = 2 * (20_000 + 45_000);
-type PendingSeatClaim = { socketId: string; until: number; heldBy: Array<{ socketId: string; tableId: string; seatIndex: number }> };
+type PendingSeatClaim = { socketId: string; until: number; heldBy: Array<{ socketId: string; tableId: string; seatIndex: number; answered?: boolean }>; closing?: boolean };
 const pendingSeatClaims = new Map<number, PendingSeatClaim>();
-const pendingSeatClaimStats = { noted: 0, adopted: 0, expired: 0, refused: 0, otherSocketReaped: 0 };
+const pendingSeatClaimStats = { noted: 0, adopted: 0, expired: 0, refused: 0, otherSocketReaped: 0, idlePages: 0 };
+/** A page names at most this many of its own earlier connections (handshake `auth.previous`, newest last). */
+const OWN_CONNECTIONS_MAX = 12;
 function noteHeldSeatClaim(socket: Socket, userId: number, via: string): boolean {
   if (playerSessions.has(socket.id)) return false;
   const heldBy: PendingSeatClaim['heldBy'] = [];
@@ -29168,13 +29170,25 @@ function noteHeldSeatClaim(socket: Socket, userId: number, via: string): boolean
     heldBy.push({ socketId: sid, tableId: s.tableId, seatIndex: s.seatIndex });
   }
   if (heldBy.length === 0) return false;
+  // What the page says about itself (poker-3d socketService prepareHandshake). Both are only hints: a name can
+  // only close a connection of the same account that holds this seat, and `seated: false` only asks for less.
+  const page = (socket.handshake as any)?.auth;
+  const previous: unknown[] = Array.isArray(page?.previous) ? page.previous.slice(-OWN_CONNECTIONS_MAX) : [page?.previous];
+  const own = new Set(previous.filter((id): id is string => typeof id === 'string' && id !== '' && id.length <= 64));
+  // An idle second window (signed in for a while without a seat) that only came back by itself asks for nothing:
+  // the phone he plays on may just be silent for a few seconds, and its seat would jump to a page nobody looks at.
+  if (page?.seated === false && !heldBy.some((h) => own.has(h.socketId))) {
+    pendingSeatClaimStats.idlePages++;
+    console.log(`[Reserve] ${JSON.stringify({ event: 'idle_page_claims_no_seat', via, userId, tableId: heldBy[0].tableId, seatIndex: heldBy[0].seatIndex })}`);
+    return false;
+  }
   pendingSeatClaims.set(userId, { socketId: socket.id, until: Date.now() + PENDING_SEAT_CLAIM_MS, heldBy });
   pendingSeatClaimStats.noted++;
   console.log(`[Reserve] ${JSON.stringify({ event: 'pending_seat_claim_noted', via, userId, tableId: heldBy[0].tableId, seatIndex: heldBy[0].seatIndex, heldBy: heldBy.map((h) => h.socketId) })}`);
   // To the page, before its sign-in is answered: the seat is his and on its way (poker-3d keeps a
   // tap made meanwhile until 'reconnectedToTable' instead of dropping it with the sign-in's answer).
   socket.emit('seatHeldByOldConnection', { tableId: heldBy[0].tableId, seatIndex: heldBy[0].seatIndex });
-  askSeatHolders(userId, socket.id, heldBy, (socket.handshake as any)?.auth?.previous);
+  askSeatHolders(userId, socket.id, heldBy, own);
   return true;
 }
 /**
@@ -29184,13 +29198,20 @@ function noteHeldSeatClaim(socket: Socket, userId: number, via: string): boolean
  * their own seat 57 times that way, for up to 54 s, and 11 times the turn clock ran out meanwhile.
  * So when a claim is noted every socket it waits for is sent ONE extra engine ping:
  *   - a live app answers it by itself within one round trip (also in a background tab; any packet
- *     counts): nothing changes, its seat stays its own (a second device gets "Go to my table");
+ *     counts): its seat stays its own (a second device gets "Go to my table"). When that connection
+ *     ends while the claim still stands, its own page has ANSWERED_HOLDER_GRACE_MS to come back
+ *     first: a one-second drop of the phone he plays on used to give the seat to the other page;
  *   - a connection that says nothing for HELD_SOCKET_PROBE_MS is closed. Its ordinary 'disconnect'
  *     reserves the seat and adoptReservationByPendingClaim hands it to the claiming socket, the very
  *     path the ping timeout takes, about 3 s after the sign-in instead of up to 65 s.
- * A holder the page itself names (handshake `auth.previous`: the connection this page had before and
- * never uses again, poker-3d socketService prepareHandshake) is not asked: it is closed right after
- * the sign-in. The same checks apply, so a name can only ever close a connection of the same account.
+ * A holder the page itself names (handshake `auth.previous`: the connections this page had before and
+ * never uses again, poker-3d socketService prepareHandshake; one id or a list, newest last: a page
+ * that connects twice before its sign-in gets through must still name the one that has the seat) is
+ * not asked: it is closed right after the sign-in. The same checks apply, so a name can only ever
+ * close a connection of the same account.
+ * ONE close per claim: an account has one reservation, so a second seat closed in the same moment
+ * (two dead tabs at two tables) would end the first one's before it is handed over. The other
+ * connection ends at its own ping timeout, as before.
  * Asked again right before the close: the claim still stands for the same live, signed-in, unseated
  * socket and the silent one still holds a seat of the same account. At most
  * HELD_SOCKET_CLOSES_PER_MINUTE closes an account (a named one does not count: it cannot repeat).
@@ -29201,21 +29222,29 @@ const HELD_SOCKET_PROBE_MS = 3_000;
 /** A busy server can run the timer above before it has read an answer that already arrived: read those first. */
 const HELD_SOCKET_PROBE_GRACE_MS = 250;
 const HELD_SOCKET_CLOSES_PER_MINUTE = 3;
+/** A connection that answered and then ends: its own page is usually back in 1 to 5 s. */
+const ANSWERED_HOLDER_GRACE_MS = 10_000;
 const heldSocketCloses = new Map<number, { count: number; until: number }>();
 /** Health r2Play.heldSeatClaims.oldConnection: asked = pings sent; answered = alive; closed = closed, of which named = by the page itself; movedOn = no longer needed; limited; errors. */
 const heldSocketProbeStats = { asked: 0, answered: 0, closed: 0, named: 0, movedOn: 0, limited: 0, errors: 0 };
-function askSeatHolders(userId: number, claimSocketId: string, holders: PendingSeatClaim['heldBy'], namedByPage?: unknown): void {
+function askSeatHolders(userId: number, claimSocketId: string, holders: PendingSeatClaim['heldBy'], namedByPage: ReadonlySet<string> = new Set()): void {
   for (const { socketId } of holders) {
     try {
       const conn: any = io.sockets.sockets.get(socketId)?.conn;
       if (!conn || conn.protocol !== 4 || typeof conn.sendPacket !== 'function') continue;
-      const named = socketId === namedByPage;
+      const named = namedByPage.has(socketId);
       let answered = false;
       const heard = () => { answered = true; };
       const decide = () => {
         try {
           conn.removeListener('packet', heard);
-          if (answered) { heldSocketProbeStats.answered++; return; }
+          if (answered) {
+            heldSocketProbeStats.answered++;
+            const claim = pendingSeatClaims.get(userId);
+            const holder = claim?.socketId === claimSocketId ? claim.heldBy.find((h) => h.socketId === socketId) : undefined;
+            if (holder) holder.answered = true;
+            return;
+          }
           closeSilentSeatHolder(userId, claimSocketId, socketId, named);
         } catch (e: any) {
           heldSocketProbeStats.errors++;
@@ -29241,7 +29270,7 @@ function closeSilentSeatHolder(userId: number, claimSocketId: string, silentSock
   const silentAuth = authSessions.get(silentSocketId);
   const held = playerSessions.get(silentSocketId);
   if (shutdownFlushActive()
-      || !claim || claim.socketId !== claimSocketId || !(claim.until > now) || !claim.heldBy.some((h) => h.socketId === silentSocketId)
+      || !claim || claim.socketId !== claimSocketId || !(claim.until > now) || claim.closing || !claim.heldBy.some((h) => h.socketId === silentSocketId)
       || !io.sockets.sockets.get(claimSocketId)?.connected || !claimer || claimer.userId !== userId || claimer.secondary || playerSessions.has(claimSocketId)
       || !silent || !held || !silentAuth || silentAuth.userId !== userId || silentAuth.secondary) {
     heldSocketProbeStats.movedOn++;
@@ -29256,6 +29285,7 @@ function closeSilentSeatHolder(userId: number, claimSocketId: string, silentSock
     mine.count++;
     heldSocketCloses.set(userId, mine);
   }
+  claim.closing = true;
   heldSocketProbeStats.closed++;
   console.log(`[Reserve] ${JSON.stringify({ event: 'silent_seat_holder_closed', named, userId, tableId: held.tableId, seatIndex: held.seatIndex, silentSocket: silentSocketId, claimSocket: claimSocketId })}`);
   (silent as any).conn.close(true);
@@ -29267,9 +29297,11 @@ function dropPendingSeatClaimsOf(socketId: string): void {
  * The 'disconnect' handler, right after `reapedSocketId`'s departure reserved
  * its seat (`tableId`, `seatIndex`): hand that reservation to the account's
  * claiming socket — only when the claim waits for THIS socket and the
- * reservation is the one just made for its seat.
+ * reservation is the one just made for its seat. 2027-01-01 — a socket that was
+ * alive when it was asked: looked at again after ANSWERED_HOLDER_GRACE_MS
+ * (`made` = that very reservation), so the page it belonged to comes first.
  */
-function adoptReservationByPendingClaim(userId: number, reapedSocketId: string, tableId: string, seatIndex: number): void {
+function adoptReservationByPendingClaim(userId: number, reapedSocketId: string, tableId: string, seatIndex: number, made?: unknown): void {
   const claim = pendingSeatClaims.get(userId);
   if (!claim) return;
   if (!(claim.until > Date.now())) { pendingSeatClaims.delete(userId); pendingSeatClaimStats.expired++; return; }
@@ -29280,9 +29312,21 @@ function adoptReservationByPendingClaim(userId: number, reapedSocketId: string, 
     return;
   }
   const r = reservedSeats.get(userId);
-  if (!r || r.voluntary || r.secondary || r.tableId !== tableId || r.seatIndex !== seatIndex) {
+  if (held.answered && !made && r) {
+    claim.until = Math.max(claim.until, Date.now() + 2 * ANSWERED_HOLDER_GRACE_MS);
+    setTimeout(() => {
+      try {
+        if (!shutdownFlushActive()) adoptReservationByPendingClaim(userId, reapedSocketId, tableId, seatIndex, r);
+      } catch (e: any) {   // a throw in a timer would be an uncaughtException
+        console.warn(`[Reserve] reaped-claim second look failed (user ${userId}):`, e?.message || e);
+      }
+    }, ANSWERED_HOLDER_GRACE_MS);
+    return;
+  }
+  if (!r || (made && made !== r) || r.voluntary || r.secondary || r.tableId !== tableId || r.seatIndex !== seatIndex) {
     // Nothing of this holder's to adopt: it leaves the list; the claim waits for the others.
     claim.heldBy = claim.heldBy.filter((h) => h !== held);
+    claim.closing = false;
     if (claim.heldBy.length === 0) pendingSeatClaims.delete(userId);
     return;
   }

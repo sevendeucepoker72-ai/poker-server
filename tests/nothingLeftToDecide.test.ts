@@ -180,6 +180,27 @@ describe('three players', () => {
     expect(stacks(t)).toBe(180792);
   });
 
+  it.each([['on the flop', true], ['before the flop', false]])('the leaver himself had the biggest bet in front, %s: nobody owes it, so the board runs out (old: a turn with 0 to call)', (_when, flop) => {
+    const { t, d, s, b } = flop ? deal(90000, 90000, 10000) : deal(90000, 3000, 90000);
+    const stays = flop ? d : b;
+    const leaves = flop ? s : d;
+    if (flop) {
+      expect(t.playerCall(d)).toBe(true);
+      expect(t.playerCall(s)).toBe(true);
+      expect(t.currentPhase).toBe(GamePhase.Flop);               // the big blind is all-in, two can still bet
+      expect(t.playerRaise(s, 30000)).toBe(true);
+    } else {
+      expect(t.playerRaise(d, 40000)).toBe(true);                // the small blind is all-in for 3,000
+    }
+    expect(t.activeSeatIndex).toBe(stays);
+    expect(t.seats[leaves].currentBet).toBeGreaterThan(t.seats[stays].currentBet);
+    expect(t.forceFoldSeat(leaves)).toBe(true);
+    expect(t.currentBetToMatch).toBeLessThanOrEqual(t.seats[stays].currentBet);
+    expect(t.runOutIfNothingLeftToDecide()).toBe(true);
+    expect(t.currentPhase).toBe(GamePhase.HandComplete);
+    expect(stacks(t)).toBe(flop ? 190000 : 183000);
+  });
+
   it('runOutIfNothingLeftToDecide does nothing while somebody has a decision, between hands, and in a draw round', () => {
     const { t } = deal(90000, 90000, 90000);
     expect(t.runOutIfNothingLeftToDecide()).toBe(false);

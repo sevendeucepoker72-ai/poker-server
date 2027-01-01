@@ -9,7 +9,7 @@
  *   - a phone that changed networks (here: a client whose TCP socket stops reading) looks
  *     connected to the server, answers nothing, and close(true) ends it at once: its
  *     'disconnect' runs in the same moment, not when the other side hangs up;
- *   - what a page writes into the handshake (`auth.previous`) is there to read.
+ *   - what a page writes into the handshake (`auth.previous`, `auth.seated`) is there to read.
  */
 import http from 'http';
 import type { AddressInfo } from 'net';
@@ -112,12 +112,12 @@ describe('the question to the old connection, on real sockets', () => {
   it('the connection the page names itself is closed at once; the other one is only asked', async () => {
     const alive = await connect(port);
     const silent = await connect(port, true);
-    const claimer = await connect(port, false, { token: 'x', previous: silent.sid });
-    const previous = (io.sockets.sockets.get(claimer.sid) as any).handshake.auth.previous;
-    expect(previous).toBe(silent.sid);
+    const claimer = await connect(port, false, { token: 'x', previous: ['long-gone', silent.sid], seated: false });
+    const said = (io.sockets.sockets.get(claimer.sid) as any).handshake.auth;
+    expect(said).toEqual({ token: 'x', previous: ['long-gone', silent.sid], seated: false });
     const { m, stubbed, holders } = asking(claimer, alive, silent);
     const asked = Date.now();
-    m.askSeatHolders(USER, claimer.sid, holders, previous);
+    m.askSeatHolders(USER, claimer.sid, holders, new Set(said.previous));
     await new Promise((r) => setTimeout(r, 300));
     const ended = ends.filter((e) => [claimer, alive, silent].some((c) => c.sid === e.sid));   // (not the first test's)
     expect(ended).toEqual([{ sid: silent.sid, reason: 'forced close', at: expect.any(Number) }]);

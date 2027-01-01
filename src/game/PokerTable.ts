@@ -2573,8 +2573,10 @@ export class PokerTable extends EventEmitter {
    * nobody he could bet against, so he is never asked: the round is settled and the
    * board runs out, as a live dealer does. What he has in front above the next
    * highest bet is his own uncalled bet and goes back to him (refundUncalledBetThisRound).
-   * "Nobody" includes a seat that FOLDED with more in (its bet is dead money he has
-   * to match, as a dead big blind or a folded Stud bring-in): that is still asked.
+   * "Nobody" includes a seat that FOLDED with more in, as long as he has to match it
+   * (dead money, as a dead big blind or a folded Stud bring-in): that is still asked.
+   * A leaver's own bet above that is taken back (lowerBetAfterOutOfTurnFold) and owed
+   * by nobody: it does not count, or the last player kept a turn with 0 to call.
    *
    * Earned: the opening round still asked. 2026-12-30: the big blind was given a turn
    * against a small blind all-in for less than it. 2026-12-29: the small blind (5,000
@@ -2591,7 +2593,8 @@ export class PokerTable extends EventEmitter {
     const last = acting[0];
     const others = this.playersInHand().filter(s => s !== last);
     if (others.length === 0 || !others.every(s => s.allIn)) return false;
-    return this.seats.every(s => s.state !== 'occupied' || s.currentBet <= last.currentBet);
+    return this.seats.every(s => s.state !== 'occupied' || s.currentBet <= last.currentBet
+      || (s.folded && this.currentBetToMatch <= last.currentBet));
   }
 
   /**
