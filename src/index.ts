@@ -29171,7 +29171,10 @@ function noteHeldSeatClaim(socket: Socket, userId: number, via: string): boolean
   pendingSeatClaims.set(userId, { socketId: socket.id, until: Date.now() + PENDING_SEAT_CLAIM_MS, heldBy });
   pendingSeatClaimStats.noted++;
   console.log(`[Reserve] ${JSON.stringify({ event: 'pending_seat_claim_noted', via, userId, tableId: heldBy[0].tableId, seatIndex: heldBy[0].seatIndex, heldBy: heldBy.map((h) => h.socketId) })}`);
-  askSeatHolders(userId, socket.id, heldBy);
+  // To the page, before its sign-in is answered: the seat is his and on its way (poker-3d keeps a
+  // tap made meanwhile until 'reconnectedToTable' instead of dropping it with the sign-in's answer).
+  socket.emit('seatHeldByOldConnection', { tableId: heldBy[0].tableId, seatIndex: heldBy[0].seatIndex });
+  askSeatHolders(userId, socket.id, heldBy, (socket.handshake as any)?.auth?.previous);
   return true;
 }
 /**
@@ -29185,37 +29188,43 @@ function noteHeldSeatClaim(socket: Socket, userId: number, via: string): boolean
  *   - a connection that says nothing for HELD_SOCKET_PROBE_MS is closed. Its ordinary 'disconnect'
  *     reserves the seat and adoptReservationByPendingClaim hands it to the claiming socket, the very
  *     path the ping timeout takes, about 3 s after the sign-in instead of up to 65 s.
+ * A holder the page itself names (handshake `auth.previous`: the connection this page had before and
+ * never uses again, poker-3d socketService prepareHandshake) is not asked: it is closed right after
+ * the sign-in. The same checks apply, so a name can only ever close a connection of the same account.
  * Asked again right before the close: the claim still stands for the same live, signed-in, unseated
  * socket and the silent one still holds a seat of the same account. At most
- * HELD_SOCKET_CLOSES_PER_MINUTE closes an account. Never throws into the sign-in. A socket without an
- * engine connection (already gone) or of a protocol whose client pings the server is not asked.
+ * HELD_SOCKET_CLOSES_PER_MINUTE closes an account (a named one does not count: it cannot repeat).
+ * Never throws into the sign-in. A socket without an engine connection (already gone) or of a
+ * protocol whose client pings the server is not asked.
  */
 const HELD_SOCKET_PROBE_MS = 3_000;
 /** A busy server can run the timer above before it has read an answer that already arrived: read those first. */
 const HELD_SOCKET_PROBE_GRACE_MS = 250;
 const HELD_SOCKET_CLOSES_PER_MINUTE = 3;
 const heldSocketCloses = new Map<number, { count: number; until: number }>();
-/** Health r2Play.heldSeatClaims.asked*: asked = pings sent; answered = alive; closed = silent, closed; movedOn = no longer needed; limited; errors. */
-const heldSocketProbeStats = { asked: 0, answered: 0, closed: 0, movedOn: 0, limited: 0, errors: 0 };
-function askSeatHolders(userId: number, claimSocketId: string, holders: PendingSeatClaim['heldBy']): void {
+/** Health r2Play.heldSeatClaims.oldConnection: asked = pings sent; answered = alive; closed = closed, of which named = by the page itself; movedOn = no longer needed; limited; errors. */
+const heldSocketProbeStats = { asked: 0, answered: 0, closed: 0, named: 0, movedOn: 0, limited: 0, errors: 0 };
+function askSeatHolders(userId: number, claimSocketId: string, holders: PendingSeatClaim['heldBy'], namedByPage?: unknown): void {
   for (const { socketId } of holders) {
     try {
       const conn: any = io.sockets.sockets.get(socketId)?.conn;
       if (!conn || conn.protocol !== 4 || typeof conn.sendPacket !== 'function') continue;
+      const named = socketId === namedByPage;
       let answered = false;
       const heard = () => { answered = true; };
-      conn.on('packet', heard);
-      heldSocketProbeStats.asked++;
       const decide = () => {
         try {
           conn.removeListener('packet', heard);
           if (answered) { heldSocketProbeStats.answered++; return; }
-          closeSilentSeatHolder(userId, claimSocketId, socketId);
+          closeSilentSeatHolder(userId, claimSocketId, socketId, named);
         } catch (e: any) {
           heldSocketProbeStats.errors++;
           console.warn(`[Reserve] held-seat probe failed (user ${userId}):`, e?.message || e);
         }
       };
+      if (named) { setTimeout(decide, 0); continue; }
+      conn.on('packet', heard);
+      heldSocketProbeStats.asked++;
       setTimeout(() => setTimeout(decide, HELD_SOCKET_PROBE_GRACE_MS), HELD_SOCKET_PROBE_MS);
       conn.sendPacket('ping');
     } catch (e: any) {
@@ -29224,7 +29233,7 @@ function askSeatHolders(userId: number, claimSocketId: string, holders: PendingS
     }
   }
 }
-function closeSilentSeatHolder(userId: number, claimSocketId: string, silentSocketId: string): void {
+function closeSilentSeatHolder(userId: number, claimSocketId: string, silentSocketId: string, named = false): void {
   const now = Date.now();
   const claim = pendingSeatClaims.get(userId);
   const claimer = authSessions.get(claimSocketId);
@@ -29238,13 +29247,17 @@ function closeSilentSeatHolder(userId: number, claimSocketId: string, silentSock
     heldSocketProbeStats.movedOn++;
     return;
   }
-  for (const [uid, c] of [...heldSocketCloses]) if (!(c.until > now)) heldSocketCloses.delete(uid);
-  const mine = heldSocketCloses.get(userId) || { count: 0, until: now + 60_000 };
-  if (mine.count >= HELD_SOCKET_CLOSES_PER_MINUTE) { heldSocketProbeStats.limited++; return; }
-  mine.count++;
-  heldSocketCloses.set(userId, mine);
+  if (named) {
+    heldSocketProbeStats.named++;
+  } else {
+    for (const [uid, c] of [...heldSocketCloses]) if (!(c.until > now)) heldSocketCloses.delete(uid);
+    const mine = heldSocketCloses.get(userId) || { count: 0, until: now + 60_000 };
+    if (mine.count >= HELD_SOCKET_CLOSES_PER_MINUTE) { heldSocketProbeStats.limited++; return; }
+    mine.count++;
+    heldSocketCloses.set(userId, mine);
+  }
   heldSocketProbeStats.closed++;
-  console.log(`[Reserve] ${JSON.stringify({ event: 'silent_seat_holder_closed', userId, tableId: held.tableId, seatIndex: held.seatIndex, silentSocket: silentSocketId, claimSocket: claimSocketId })}`);
+  console.log(`[Reserve] ${JSON.stringify({ event: 'silent_seat_holder_closed', named, userId, tableId: held.tableId, seatIndex: held.seatIndex, silentSocket: silentSocketId, claimSocket: claimSocketId })}`);
   (silent as any).conn.close(true);
 }
 function dropPendingSeatClaimsOf(socketId: string): void {

@@ -8,7 +8,8 @@
  *     on working as if nothing had happened;
  *   - a phone that changed networks (here: a client whose TCP socket stops reading) looks
  *     connected to the server, answers nothing, and close(true) ends it at once: its
- *     'disconnect' runs in the same moment, not when the other side hangs up.
+ *     'disconnect' runs in the same moment, not when the other side hangs up;
+ *   - what a page writes into the handshake (`auth.previous`) is there to read.
  */
 import http from 'http';
 import type { AddressInfo } from 'net';
@@ -20,14 +21,14 @@ const WebSocket = require('ws');   // engine.io's own dependency: a bare client,
 interface Client { ws: any; sid: string; pings: number }
 
 /** A socket.io client by hand: engine handshake, namespace connect; answers pings (as engine.io-client does) unless `mute`. */
-function connect(port: number, mute = false): Promise<Client> {
+function connect(port: number, mute = false, auth?: unknown): Promise<Client> {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/socket.io/?EIO=4&transport=websocket`);
     const c: Client = { ws, sid: '', pings: 0 };
     ws.on('error', reject);
     ws.on('message', (raw: unknown) => {
       const m = String(raw);
-      if (m[0] === '0') { ws.send('40'); return; }
+      if (m[0] === '0') { ws.send('40' + (auth ? JSON.stringify(auth) : '')); return; }
       if (m.startsWith('40')) {
         c.sid = JSON.parse(m.slice(2)).sid;
         if (mute) ws._socket.pause();   // the phone is on another network now: nothing arrives any more
@@ -63,11 +64,9 @@ describe('the question to the old connection, on real sockets', () => {
     expect(live).toContain('pingInterval: 20_000,');
   });
 
-  it('silent: closed about 3 s after the question; alive: one answered ping, still connected and still talking', async () => {
-    const claimer = await connect(port);
-    const alive = await connect(port);
-    const silent = await connect(port, true);
-    const USER = 7;
+  const USER = 7;
+  /** The live code, for `claimer` whose seats are held by `alive` (seat 2) and `silent` (seat 4). */
+  function asking(claimer: Client, alive: Client, silent: Client) {
     const scope: Record<string, unknown> = {
       io,
       shutdownFlushActive: () => false,
@@ -82,6 +81,14 @@ describe('the question to the old connection, on real sockets', () => {
         + fnSrc('function askSeatHolders(') + fnSrc('function closeSilentSeatHolder('),
       scope, '{ askSeatHolders, heldSocketProbeStats, HELD_SOCKET_PROBE_MS, HELD_SOCKET_PROBE_GRACE_MS }',
     );
+    return { m, stubbed, holders };
+  }
+
+  it('silent: closed about 3 s after the question; alive: one answered ping, still connected and still talking', async () => {
+    const claimer = await connect(port);
+    const alive = await connect(port);
+    const silent = await connect(port, true);
+    const { m, stubbed, holders } = asking(claimer, alive, silent);
     expect(io.sockets.sockets.get(silent.sid)?.connected).toBe(true);   // dead, and the server cannot know
     const asked = Date.now();
     m.askSeatHolders(USER, claimer.sid, holders);
@@ -91,13 +98,33 @@ describe('the question to the old connection, on real sockets', () => {
     const tookMs = ends[0].at - asked;
     expect(tookMs).toBeGreaterThanOrEqual(m.HELD_SOCKET_PROBE_MS);
     expect(tookMs).toBeLessThan(m.HELD_SOCKET_PROBE_MS + m.HELD_SOCKET_PROBE_GRACE_MS + 300);
-    expect(m.heldSocketProbeStats).toEqual({ asked: 2, answered: 1, closed: 1, movedOn: 0, limited: 0, errors: 0 });
+    expect(m.heldSocketProbeStats).toEqual({ asked: 2, answered: 1, closed: 1, named: 0, movedOn: 0, limited: 0, errors: 0 });
 
     expect(alive.pings).toBe(1);
     expect(io.sockets.sockets.get(alive.sid)?.connected).toBe(true);
     alive.ws.send('42["hello"]');
     await new Promise((r) => setTimeout(r, 100));
     expect(said).toEqual([{ sid: alive.sid, what: 'hello' }]);
+    expect([...stubbed]).toEqual([]);
+    for (const c of [claimer, alive, silent]) c.ws.terminate();
+  }, 15_000);
+
+  it('the connection the page names itself is closed at once; the other one is only asked', async () => {
+    const alive = await connect(port);
+    const silent = await connect(port, true);
+    const claimer = await connect(port, false, { token: 'x', previous: silent.sid });
+    const previous = (io.sockets.sockets.get(claimer.sid) as any).handshake.auth.previous;
+    expect(previous).toBe(silent.sid);
+    const { m, stubbed, holders } = asking(claimer, alive, silent);
+    const asked = Date.now();
+    m.askSeatHolders(USER, claimer.sid, holders, previous);
+    await new Promise((r) => setTimeout(r, 300));
+    const ended = ends.filter((e) => [claimer, alive, silent].some((c) => c.sid === e.sid));   // (not the first test's)
+    expect(ended).toEqual([{ sid: silent.sid, reason: 'forced close', at: expect.any(Number) }]);
+    expect(ended[0].at - asked).toBeLessThan(250);
+    await new Promise((r) => setTimeout(r, m.HELD_SOCKET_PROBE_MS + m.HELD_SOCKET_PROBE_GRACE_MS));
+    expect(m.heldSocketProbeStats).toEqual({ asked: 1, answered: 1, closed: 1, named: 1, movedOn: 0, limited: 0, errors: 0 });
+    expect(io.sockets.sockets.get(alive.sid)?.connected).toBe(true);
     expect([...stubbed]).toEqual([]);
     for (const c of [claimer, alive, silent]) c.ws.terminate();
   }, 15_000);

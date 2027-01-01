@@ -2390,7 +2390,7 @@ describe('S6 — reconnect, restore and reservations (gameplay 2026-10-21)', () 
         const { w } = await mtvHandoff({ seatRestore: P.seatRestore.replace(NEW_ADOPT, OLD_ADOPT) });
         expect(w.playerSessions.has('S2')).toBe(false);
         expect(w.reservedSeats.get(ALICE)).toMatchObject({ tableId: 't1', seatIndex: 0 });
-        expect(evNames(w, 'S2')).toEqual(['loginResult']);
+        expect(evNames(w, 'S2')).toEqual(['seatHeldByOldConnection', 'loginResult']);
       });
     });
 
@@ -2437,7 +2437,7 @@ describe('S6 — reconnect, restore and reservations (gameplay 2026-10-21)', () 
         expect(payloadOf(w, 'S2', 'reconnectedToTable')).toEqual({ tableId: 't1', seatIndex: 0, sittingOut: false });
         expect(w.reservedSeats.has(ALICE)).toBe(false);
         expect(w.table.seats[0]).toMatchObject({ state: 'occupied', chipCount: 7000 });
-        expect(w.m.heldSocketProbeStats).toEqual({ asked: 1, answered: 0, closed: 1, movedOn: 0, limited: 0, errors: 0 });
+        expect(w.m.heldSocketProbeStats).toEqual({ asked: 1, answered: 0, closed: 1, named: 0, movedOn: 0, limited: 0, errors: 0 });
         expect(w.m.pendingSeatClaimStats).toMatchObject({ noted: 1, adopted: 1 });
         expect(c1.listenerCount('packet')).toBe(0);
         await wait(SEAT_RESERVE_MS);
@@ -2467,8 +2467,8 @@ describe('S6 — reconnect, restore and reservations (gameplay 2026-10-21)', () 
         expect(c1.closes).toEqual([]);
         expect(w.playerSessions.get('S1')).toMatchObject({ tableId: 't1', seatIndex: 0 });
         expect(w.playerSessions.has('S2')).toBe(false);
-        expect(evNames(w, 'S2')).toEqual(['loginResult']);
-        expect(w.m.heldSocketProbeStats).toEqual({ asked: 1, answered: 1, closed: 0, movedOn: 0, limited: 0, errors: 0 });
+        expect(evNames(w, 'S2')).toEqual(['seatHeldByOldConnection', 'loginResult']);
+        expect(w.m.heldSocketProbeStats).toEqual({ asked: 1, answered: 1, closed: 0, named: 0, movedOn: 0, limited: 0, errors: 0 });
         expect(c1.listenerCount('packet')).toBe(0);
         await w.drop(s1);                                                  // it goes a little later: handed over at once, as before
         await flush();
@@ -2597,6 +2597,86 @@ describe('S6 — reconnect, restore and reservations (gameplay 2026-10-21)', () 
         await s3.handlers.oauthLogin({ accessToken: 'oidc-alice' });
         expect(payloadOf(w, 'S3', 'loginResult')).toMatchObject({ success: true });
         expect(w.m.heldSocketProbeStats).toMatchObject({ errors: 1 });
+      });
+
+      it('the page is told where its seat is held, before the sign-in is answered; with nothing held it is told nothing', async () => {
+        const { w } = await signedInAgain('live');
+        expect(evNames(w, 'S2')).toEqual(['seatHeldByOldConnection', 'loginResult']);
+        expect(payloadOf(w, 'S2', 'seatHeldByOldConnection')).toEqual({ tableId: 't1', seatIndex: 0 });
+        const free = world();
+        await free.mkSocket('S2').handlers.oauthLogin({ accessToken: 'oidc-alice' });
+        expect(evNames(free, 'S2')).not.toContain('seatHeldByOldConnection');
+      });
+
+      describe('the page names the connection it gave up (handshake auth.previous)', () => {
+        const named = (s: any, previous: unknown) => Object.assign(s, { handshake: { auth: { token: 'x', previous } } });
+
+        it.each(SIGN_INS_S6)('%s: not asked, closed right after the sign-in, the seat is his at once', async (_via, signIn) => {
+          const w = world();
+          const c1 = engineConn(w, w.seatLive('S1', ALICE, 0), 'silent');
+          const s2 = named(w.mkSocket('S2'), 'S1');
+          await signIn(s2);
+          expect(evNames(w, 'S2').slice(0, 2)).toEqual(['seatHeldByOldConnection', 'loginResult']);
+          await wait(1);
+          expect(c1.sent).toEqual([]);
+          expect(c1.closes).toEqual([true]);
+          expect(w.playerSessions.get('S2')).toMatchObject({ tableId: 't1', seatIndex: 0 });
+          expect(payloadOf(w, 'S2', 'reconnectedToTable')).toEqual({ tableId: 't1', seatIndex: 0, sittingOut: false });
+          expect(w.table.seats[0]).toMatchObject({ state: 'occupied', chipCount: 7000 });
+          expect(w.m.heldSocketProbeStats).toEqual({ asked: 0, answered: 0, closed: 1, named: 1, movedOn: 0, limited: 0, errors: 0 });
+          await wait(SEAT_RESERVE_MS);
+          expect(w.credits).toEqual([]);
+        });
+
+        it('in a tournament: his hand goes on, nothing is folded for him', async () => {
+          const w = world({ tournament: true });
+          engineConn(w, w.seatLive('S1', ALICE, 0), 'silent');
+          expect(w.table.startNewHand()).toBe(true);
+          for (let i = 0; i < 9 && w.table.activeSeatIndex !== 0; i++) expect(w.table.playerCall(w.table.activeSeatIndex)).toBe(true);
+          expect(w.table.activeSeatIndex).toBe(0);
+          await named(w.mkSocket('S2'), 'S1').handlers.oauthLogin({ accessToken: 'oidc-alice' });
+          await wait(1);
+          expect(w.playerSessions.get('S2')).toMatchObject({ tableId: 't1', seatIndex: 0 });
+          expect(w.table.seats[0].folded).toBe(false);
+          expect(w.table.activeSeatIndex).toBe(0);
+        });
+
+        it('somebody else\'s connection, or nonsense: nobody is closed by it; his own old one is asked as always', async () => {
+          for (const previous of ['SB', 'nobody', '', 0, null, { id: 'S1' }, ['S1'], undefined]) {
+            const w = world();
+            const c1 = engineConn(w, w.seatLive('S1', ALICE, 0), 'live');
+            const cb = engineConn(w, seatAt(w, 'SB', 102, 't1', 1), 'live');
+            await named(w.mkSocket('S2'), previous).handlers.oauthLogin({ accessToken: 'oidc-alice' });
+            await wait(ASK_MS + GRACE_MS);
+            expect([c1.sent, c1.closes, cb.sent, cb.closes]).toEqual([['ping'], [], [], []]);
+            expect(w.playerSessions.has('S2')).toBe(false);
+          }
+        });
+
+        it('checked again at the close: not closed when the sign-in was for another account by then', async () => {
+          const w = world();
+          const c1 = engineConn(w, w.seatLive('S1', ALICE, 0), 'silent');
+          await named(w.mkSocket('S2'), 'S1').handlers.oauthLogin({ accessToken: 'oidc-alice' });
+          w.authSessions.set('S2', { userId: 102, username: 'bob.player' });
+          await wait(1);
+          expect(c1.closes).toEqual([]);
+          expect(w.m.heldSocketProbeStats).toMatchObject({ closed: 0, named: 0, movedOn: 1 });
+        });
+
+        it('a phone that hops between networks: every hop gives the seat back at once, also the sixth in a minute', async () => {
+          const w = world();
+          let old = w.seatLive('S0', ALICE, 0);
+          for (let i = 1; i <= 6; i++) {
+            const c = engineConn(w, old, 'silent');
+            const next = named(w.mkSocket('S' + i), 'S' + (i - 1));
+            await next.handlers.oauthLogin({ accessToken: 'oidc-alice' });
+            await wait(1);
+            expect(c.closes).toEqual([true]);
+            expect(w.playerSessions.get('S' + i)).toMatchObject({ seatIndex: 0 });
+            old = next;
+          }
+          expect(w.m.heldSocketProbeStats).toMatchObject({ closed: 6, named: 6, limited: 0, errors: 0 });
+        });
       });
     });
 
