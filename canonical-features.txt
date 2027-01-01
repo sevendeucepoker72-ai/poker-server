@@ -2997,7 +2997,7 @@ event: 'standings_part_failed'
 # Pinned by tests/nothingLeftToDecide, absentSeat ("the old connection is asked") and heldSeatProbeReal.
 first !== -1 && this.nothingLeftToDecide()
 table.runOutIfNothingLeftToDecide()
-askSeatHolders(userId, socket.id, heldBy)
+askSeatHolders(userId, socket.id, heldBy,
 event: 'silent_seat_holder_closed'
 socket.emit('seatHeldByOldConnection',
 socketId === namedByPage
