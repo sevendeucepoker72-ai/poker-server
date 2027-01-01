@@ -5,8 +5,10 @@
  * The first F4 rule refunded EVERY folded seat its live investment above the
  * largest all-in, including chips another FOLDED seat had matched (called).
  * That happens when every remaining player is all-in after the last players
- * able to act folded on a later street (the engine still gives the lone
- * non-all-in seat a turn, and he can fold with a free check): each folder got
+ * able to act folded on a later street (the engine still gave the lone
+ * non-all-in seat a turn, and he could fold with a free check; since 2027-01-01
+ * he is not asked: nothingLeftToDecide, so here one of the two LEAVES out of
+ * turn, forceFoldSeat, right before the other folds): each folder got
  * his share back and the history said 'uncalled bet (N) returned' for a bet
  * that was called. The spec is "a pot tier only a FOLDED player contributed
  * to": the part of a folded seat's live bet above BOTH the largest contender
@@ -75,9 +77,9 @@ function sidePotBothFold(): { t: PokerTable; hh: any } {
   expect(t.playerRaise(first, 500)).toBe(true);
   expect(t.playerCall(t.activeSeatIndex)).toBe(true);
   expect(t.currentPhase).toBe(GamePhase.Turn);
+  expect([0, 1]).toContain(t.activeSeatIndex);
+  expect(t.forceFoldSeat(1 - t.activeSeatIndex)).toBe(true);
   expect(t.playerFold(t.activeSeatIndex)).toBe(true);
-  if (t.isHandInProgress() && t.activeSeatIndex >= 0) expect(t.playerFold(t.activeSeatIndex)).toBe(true);
-  for (let g = 0; g < 10 && t.isHandInProgress() && t.activeSeatIndex >= 0; g++) t.playerCheck(t.activeSeatIndex);
   expect(t.isHandInProgress()).toBe(false);
   return { t, hh };
 }
@@ -110,8 +112,8 @@ describe('F4 review fix-up — the insurance quote is priced net of the F4 retur
     expect(t.startNewHand()).toBe(true);
     expect(t.dealerButtonSeat).toBe(0);
     expect(t.playerAllIn(0)).toBe(true);
+    expect(t.forceFoldSeat(2)).toBe(true);      // his big blind is dead: he left while Shorty was on the clock
     expect(t.playerAllIn(1)).toBe(true);
-    expect(t.playerFold(2)).toBe(true);         // folds his big blind with a free check
     expect(t.isRunoutHeld()).toBe(true);
     const exclusive = m.insuranceExclusivePot(t, 0);
     expect(exclusive).toBe(60);                 // HEAD: 80 (the BB's 20 counted as Hero's)
@@ -132,7 +134,8 @@ describe('F4 review fix-up — the insurance quote is priced net of the F4 retur
     t.sitDown(2, 'BigB', 5000, 'p2', false);
     t.runoutHoldDecider = () => true;
     expect(t.startNewHand()).toBe(true);
-    t.playerAllIn(0); t.playerAllIn(1); t.playerFold(2);
+    t.playerAllIn(0); t.forceFoldSeat(2); t.playerAllIn(1);
+    expect(t.isRunoutHeld()).toBe(true);
     expect(t.getCurrentPots().reduce((s, p) => s + p.amount, 0)).toBe(530);
     expect((t as any).getCurrentPotsNetOfReturns().reduce((s: number, p: any) => s + p.amount, 0)).toBe(510);
   });

@@ -16,6 +16,12 @@
  * returned to it, logged `uncalled bet (N) returned`. A live seat that is not
  * all-in can win every tier, so nothing is returned then (the F22 leaver rule:
  * his unmatched bet stays dead money). Chips are conserved.
+ *
+ * 2027-01-01 (nothingLeftToDecide) — a big blind who covers every all-in with a
+ * free check is not asked any more, so he cannot fold that hand away: it is run
+ * out with his cards in it. The rule still holds for one who LEFT the table
+ * while somebody else was on the clock (forceFoldSeat), the way these hands are
+ * played here now.
  */
 import { PokerTable, GamePhase } from '../src/game/PokerTable';
 import { OmahaTable } from '../src/game/variants/OmahaTable';
@@ -56,14 +62,16 @@ function holdem(sb: number, bb: number, ante: number, stacks: Array<[number, num
 const HAND11: Array<[number, number]> = [[0, 1920], [3, 195], [4, 2635], [5, 840], [7, 2415], [8, 995]];
 const total = (t: PokerTable) => t.seats.reduce((s, x) => s + (x.state === 'occupied' ? x.chipCount : 0), 0);
 
-function playHand11(t: PokerTable): any {
+/** `bigBlindLeaves`: he leaves (is folded out of turn) while seat 0 is on the clock. */
+function playHand11(t: PokerTable, bigBlindLeaves = true): any {
   let hh: any = null;
   t.on('handHistory', (h: any) => { hh = h; });
   expect(t.startNewHand()).toBe(true);
   expect(t.dealerButtonSeat).toBe(0);
-  const acts: Array<[number, 'a' | 'f']> = [[5, 'a'], [7, 'f'], [8, 'a'], [0, 'f'], [4, 'f']];
+  const acts: Array<[number, 'a' | 'f']> = [[5, 'a'], [7, 'f'], [8, 'a'], [0, 'f']];
   for (const [seat, a] of acts) {
     expect(t.activeSeatIndex).toBe(seat);
+    if (seat === 0 && bigBlindLeaves) expect(t.forceFoldSeat(4)).toBe(true);
     expect(a === 'a' ? t.playerAllIn(seat) : t.playerFold(seat)).toBe(true);
   }
   expect(t.currentPhase).toBe(GamePhase.HandComplete);
@@ -90,19 +98,28 @@ describe('F4 — the real engine: evidence hand 11 rebuilt', () => {
     expect(total(t)).toBe(9000);
   });
 
-  it('heads-up: the small blind all-in for 150 under a 200 big blind, the big blind folds with a free check → 50 comes back to him', () => {
-    const t = holdem(100, 200, 0, [[0, 150], [1, 1000]]);
-    expect(t.startNewHand()).toBe(true);
-    const sbSeat = t.actionLog.find((a) => a.action.startsWith('posted SB'))!.seatIndex;
-    const bbSeat = t.actionLog.find((a) => a.action.startsWith('posted BB'))!.seatIndex;
-    expect(sbSeat).toBe(0);
-    expect(t.activeSeatIndex).toBe(0);
-    expect(t.playerAllIn(0)).toBe(true);
-    expect(t.activeSeatIndex).toBe(bbSeat);
-    expect(t.playerFold(bbSeat)).toBe(true);
-    expect(t.seats[1].chipCount).toBe(1000 - 150);   // e038f7b: 800
-    expect(t.seats[0].chipCount).toBe(300);          // e038f7b: 350
-    expect(total(t)).toBe(1150);
+  it('2027-01-01 — the same hand with Dominic still there: he is not asked, his cards play, and the 105 comes back to him whoever wins', () => {
+    const t = holdem(500, 1000, 100, HAND11);
+    const hh = playHand11(t, false);
+    expect(hh.actionLog).toContainEqual({ seatIndex: 4, playerName: 'P4', action: 'uncalled bet (105) returned' });
+    expect(hh.actionLog.filter((a: any) => a.seatIndex === 4 && /fold|check/.test(a.action))).toEqual([]);
+    expect(t.seats[4].chipCount).toBeGreaterThanOrEqual(1640);   // 1,640 + what his cards win
+    expect(total(t)).toBe(9000);
+  });
+
+  it('heads-up: the small blind all-in for 150 under a 200 big blind → the big blind is not asked, 50 comes back to him whoever wins', () => {
+    for (let i = 0; i < 20; i++) {
+      const t = holdem(100, 200, 0, [[0, 150], [1, 1000]]);
+      expect(t.startNewHand()).toBe(true);
+      const sbSeat = t.actionLog.find((a) => a.action.startsWith('posted SB'))!.seatIndex;
+      expect(sbSeat).toBe(0);
+      expect(t.activeSeatIndex).toBe(0);
+      expect(t.playerAllIn(0)).toBe(true);
+      expect(t.activeSeatIndex).toBe(-1);
+      expect(t.currentPhase).toBe(GamePhase.HandComplete);
+      // the small blind wins / loses / they split: always 150 against 150 (e038f7b: a fold here cost 200)
+      expect([[300, 850], [0, 1150], [150, 1000]]).toContainEqual([t.seats[0].chipCount, t.seats[1].chipCount]);
+    }
   });
 
   it('control: a live seat that is not all-in still wins a folded seat\'s unmatched bet (nothing returned)', () => {
