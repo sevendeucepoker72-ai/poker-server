@@ -1830,6 +1830,10 @@ export class PokerTable extends EventEmitter {
     if (first !== -1 && !this.canAct(this.seats[first])) {
       first = this.getNextActiveSeat(first);
     }
+    // 2027-01-01 — nor is the last player with chips handed a turn when there is
+    // nothing left for him to decide (nothingLeftToDecide): no clock, no question;
+    // the callers find the round completed and run the board out, as above.
+    if (first !== -1 && this.nothingLeftToDecide()) first = -1;
     this.activeSeatIndex = first;
 
     if (this.activeSeatIndex !== -1) {
@@ -2045,6 +2049,24 @@ export class PokerTable extends EventEmitter {
     this.activeSeatIndex = -1;
     this.accumulateInvestments();
     this.determineWinners();
+    return true;
+  }
+
+  /**
+   * 2027-01-01 — after a seat was folded OUT OF TURN (forceFoldSeat: a leaver), which
+   * never moves the turn on: when that fold left nothing to decide (one player with
+   * chips, everyone else all-in), the round is over and the board runs out now. The
+   * player on the clock used to keep a turn with nothing in it. Never in a draw round
+   * (the draws are still to come) nor while the runout is held (the betting is already
+   * over). Returns true when it moved the hand on.
+   */
+  runOutIfNothingLeftToDecide(): boolean {
+    if (!this.isHandInProgress() || this.currentPhase === GamePhase.Showdown) return false;
+    if (NO_BETTING_PHASES.includes(this.currentPhase) || this.isRunoutHeld()) return false;
+    if (!this.nothingLeftToDecide()) return false;
+    this.activeSeatIndex = -1;
+    this.accumulateInvestments();
+    this.advanceToNextStreet();
     return true;
   }
 
@@ -2540,7 +2562,36 @@ export class PokerTable extends EventEmitter {
   protected owes(seatIndex: number): boolean {
     const s = this.seats[seatIndex];
     if (!this.canAct(s)) return false;
+    if (this.nothingLeftToDecide()) return false;
     return s.currentBet < this.currentBetToMatch || !s.hasActedSinceLastFullRaise;
+  }
+
+  /**
+   * 2027-01-01 (Online League audit; owner: "Fix all") — NOTHING LEFT TO DECIDE: one
+   * player in the hand can still bet, everyone else in it is all-in, and nobody has
+   * more in front of him than that one player. There is nothing for him to call and
+   * nobody he could bet against, so he is never asked: the round is settled and the
+   * board runs out, as a live dealer does. What he has in front above the next
+   * highest bet is his own uncalled bet and goes back to him (refundUncalledBetThisRound).
+   * "Nobody" includes a seat that FOLDED with more in (its bet is dead money he has
+   * to match, as a dead big blind or a folded Stud bring-in): that is still asked.
+   *
+   * Earned: the opening round still asked. 2026-12-30: the big blind was given a turn
+   * against a small blind all-in for less than it. 2026-12-29: the small blind (5,000
+   * in) was asked to call 5,000 more because the big blind was 10,000, though that seat
+   * had posted it all-in for 792. A player who is away is acted for by the clock, and
+   * the clock FOLDS to a bet: he would have handed over a pot he had already covered.
+   *
+   * owes() and roundSettled() both read it (and so do nextActor() and the invariants):
+   * one answer for "who acts next" and for "is the round over".
+   */
+  protected nothingLeftToDecide(): boolean {
+    const acting = this.actingPlayers();
+    if (acting.length !== 1) return false;
+    const last = acting[0];
+    const others = this.playersInHand().filter(s => s !== last);
+    if (others.length === 0 || !others.every(s => s.allIn)) return false;
+    return this.seats.every(s => s.state !== 'occupied' || s.currentBet <= last.currentBet);
   }
 
   /**
@@ -2560,9 +2611,11 @@ export class PokerTable extends EventEmitter {
   /**
    * THE round-complete authority. Settled when NO acting player owes a decision — i.e. every
    * seat that can still act has matched the bet AND acted since the last full raise. 0 acting
-   * players => settled (all-in/folded). isBettingRoundComplete() is a thin alias for this.
+   * players => settled (all-in/folded); 1 with nothing left to decide => settled
+   * (nothingLeftToDecide). isBettingRoundComplete() is a thin alias for this.
    */
   protected roundSettled(): boolean {
+    if (this.nothingLeftToDecide()) return true;   // 2027-01-01 — the last player with chips has nobody to play against
     for (const s of this.actingPlayers()) {
       if (s.currentBet < this.currentBetToMatch) return false;
       if (!s.hasActedSinceLastFullRaise) return false;

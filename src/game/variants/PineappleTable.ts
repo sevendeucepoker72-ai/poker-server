@@ -130,6 +130,17 @@ export class PineappleTable extends PokerTable {
   }
 
   /**
+   * 2027-01-01 — Pineapple's discard comes BEFORE the flop, and the last player's turn is
+   * the only time anybody has to pick it: with the base rule a hand all-in on the blinds
+   * would deal the flop at once and the server would throw a card away for both. So before
+   * the flop the turn stays here. Crazy Pineapple has its own discard window (F16).
+   */
+  protected nothingLeftToDecide(): boolean {
+    if (!this.isCrazyPineapple && this.communityCards.length === 0) return false;
+    return super.nothingLeftToDecide();
+  }
+
+  /**
    * F17 / F18 (2026-10-21) — a new deal starts with no discard picks, no
    * discards and no discard window. A pick from a hand that ended before its
    * discard (a pre-flop walk, a Crazy Pineapple flop fold-out) used to survive

@@ -1807,7 +1807,7 @@ function seatBoughtInBy(seat: { playerId?: string | null }, userId: number): boo
  */
 type SeatTeardownOutcome = 'deferred' | 'stood_up' | 'none';
 // Bots review 2026-11-04 — lastHumanBotStrips: stripBotsIfLastHumanLeft ran (the last human's seat ended outside handlePlayerLeave).
-const seatTeardownStats = { deferred: 0, stoodUp: 0, allInKept: 0, foldedOnClock: 0, foldedOutOfTurn: 0, awardedUncontested: 0, departureKept: 0, lastHumanBotStrips: 0 };
+const seatTeardownStats = { deferred: 0, stoodUp: 0, allInKept: 0, foldedOnClock: 0, foldedOutOfTurn: 0, awardedUncontested: 0, ranOutNothingLeft: 0, departureKept: 0, lastHumanBotStrips: 0 };
 
 /**
  * 2026-10-21 (gameplay F143) — the wallet credits of seats a teardown stood up,
@@ -1853,8 +1853,8 @@ function leaverKeepsAllInHand(tableId: string): boolean {
  * R2 (GAME-15 / GAME-16) — take a seat that still holds cards out of the live
  * hand: on the clock (outside a draw round) by playerFold (the turn moves on),
  * else by forceFoldSeat — then a draw round completes if it was only waiting
- * for him, and a hand left with one player is awarded at once. The caller
- * schedules the next actor.
+ * for him, a hand left with one player is awarded at once, and one left with
+ * nothing to decide runs out. The caller schedules the next actor.
  */
 function foldSeatOutOfHand(table: PokerTable, seatIndex: number): void {
   if (!DrawPhases.includes(table.currentPhase) && table.activeSeatIndex === seatIndex) {
@@ -1866,6 +1866,8 @@ function foldSeatOutOfHand(table: PokerTable, seatIndex: number): void {
   if (table.forceFoldSeat(seatIndex)) seatTeardownStats.foldedOutOfTurn++;
   if (table instanceof FiveCardDrawTable) table.completeDrawRoundIfDone();
   if (table.awardIfUncontested()) seatTeardownStats.awardedUncontested++;
+  // 2027-01-01 — his fold left nothing to decide (one player with chips who covers every all-in): run the board out now.
+  else if (table.runOutIfNothingLeftToDecide()) seatTeardownStats.ranOutNothingLeft++;
 }
 
 function teardownSeat(
@@ -13320,6 +13322,13 @@ function dealAfterJoin(tableId: string, table: PokerTable): boolean {
  */
 function activateBombPotIfPending(tableId: string, table: PokerTable): boolean {
   if (!bombPotPending.get(tableId)) {
+    bombPotActive.delete(tableId);
+    return false;
+  }
+  // 2027-01-01 — the deal itself closed this hand's betting (all-in on the blinds, nothing
+  // left to decide: run out, or held for the insurance window): it can't become a bomb pot.
+  // The request waits for the next deal (it used to be dropped; a HELD hand was re-posted).
+  if (!table.isHandInProgress() || table.isRunoutHeld()) {
     bombPotActive.delete(tableId);
     return false;
   }
