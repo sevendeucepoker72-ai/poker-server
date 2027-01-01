@@ -4044,6 +4044,10 @@ app.get('/api/health', async (_req, res) => {
         },
         quickGames: healthSection('r2Play.quickGames', () => ({ ...quickGameStats, live: quickGames.size })),
         privateTables: { ...privateTableStats },
+        // 2027-01-01 — a sign-in whose seat an older connection of the same account still holds:
+        // noted / adopted (the seat went to the new connection) and the question to the old one
+        // (asked; answered = alive, keeps the seat; closed = silent, closed; errors should stay 0).
+        heldSeatClaims: healthSection('r2Play.heldSeatClaims', () => ({ ...pendingSeatClaimStats, waiting: pendingSeatClaims.size, oldConnection: { ...heldSocketProbeStats } })),
         // Bots review 2026-11-04 — club runtime tables: recreateSkippedNotMember = a
         // getClubTables from a non-member that would have (re)created a table (the list
         // is still answered); idleDealsSkipped = a club table nobody sits at not dealt.
@@ -29167,7 +29171,81 @@ function noteHeldSeatClaim(socket: Socket, userId: number, via: string): boolean
   pendingSeatClaims.set(userId, { socketId: socket.id, until: Date.now() + PENDING_SEAT_CLAIM_MS, heldBy });
   pendingSeatClaimStats.noted++;
   console.log(`[Reserve] ${JSON.stringify({ event: 'pending_seat_claim_noted', via, userId, tableId: heldBy[0].tableId, seatIndex: heldBy[0].seatIndex, heldBy: heldBy.map((h) => h.socketId) })}`);
+  askSeatHolders(userId, socket.id, heldBy);
   return true;
+}
+/**
+ * 2027-01-01 (league audit of five nights, owner: "Fix all") — ASK the old connection, do not wait
+ * for its ping timeout. The claim above only waits: the server notices a dead connection by itself
+ * after up to 65 s (pingInterval 20 s + pingTimeout 45 s). In five league nights players watched
+ * their own seat 57 times that way, for up to 54 s, and 11 times the turn clock ran out meanwhile.
+ * So when a claim is noted every socket it waits for is sent ONE extra engine ping:
+ *   - a live app answers it by itself within one round trip (also in a background tab; any packet
+ *     counts): nothing changes, its seat stays its own (a second device gets "Go to my table");
+ *   - a connection that says nothing for HELD_SOCKET_PROBE_MS is closed. Its ordinary 'disconnect'
+ *     reserves the seat and adoptReservationByPendingClaim hands it to the claiming socket, the very
+ *     path the ping timeout takes, about 3 s after the sign-in instead of up to 65 s.
+ * Asked again right before the close: the claim still stands for the same live, signed-in, unseated
+ * socket and the silent one still holds a seat of the same account. At most
+ * HELD_SOCKET_CLOSES_PER_MINUTE closes an account. Never throws into the sign-in. A socket without an
+ * engine connection (already gone) or of a protocol whose client pings the server is not asked.
+ */
+const HELD_SOCKET_PROBE_MS = 3_000;
+/** A busy server can run the timer above before it has read an answer that already arrived: read those first. */
+const HELD_SOCKET_PROBE_GRACE_MS = 250;
+const HELD_SOCKET_CLOSES_PER_MINUTE = 3;
+const heldSocketCloses = new Map<number, { count: number; until: number }>();
+/** Health r2Play.heldSeatClaims.asked*: asked = pings sent; answered = alive; closed = silent, closed; movedOn = no longer needed; limited; errors. */
+const heldSocketProbeStats = { asked: 0, answered: 0, closed: 0, movedOn: 0, limited: 0, errors: 0 };
+function askSeatHolders(userId: number, claimSocketId: string, holders: PendingSeatClaim['heldBy']): void {
+  for (const { socketId } of holders) {
+    try {
+      const conn: any = io.sockets.sockets.get(socketId)?.conn;
+      if (!conn || conn.protocol !== 4 || typeof conn.sendPacket !== 'function') continue;
+      let answered = false;
+      const heard = () => { answered = true; };
+      conn.on('packet', heard);
+      heldSocketProbeStats.asked++;
+      const decide = () => {
+        try {
+          conn.removeListener('packet', heard);
+          if (answered) { heldSocketProbeStats.answered++; return; }
+          closeSilentSeatHolder(userId, claimSocketId, socketId);
+        } catch (e: any) {
+          heldSocketProbeStats.errors++;
+          console.warn(`[Reserve] held-seat probe failed (user ${userId}):`, e?.message || e);
+        }
+      };
+      setTimeout(() => setTimeout(decide, HELD_SOCKET_PROBE_GRACE_MS), HELD_SOCKET_PROBE_MS);
+      conn.sendPacket('ping');
+    } catch (e: any) {
+      heldSocketProbeStats.errors++;
+      console.warn(`[Reserve] held-seat probe not sent (user ${userId}):`, e?.message || e);
+    }
+  }
+}
+function closeSilentSeatHolder(userId: number, claimSocketId: string, silentSocketId: string): void {
+  const now = Date.now();
+  const claim = pendingSeatClaims.get(userId);
+  const claimer = authSessions.get(claimSocketId);
+  const silent = io.sockets.sockets.get(silentSocketId);
+  const silentAuth = authSessions.get(silentSocketId);
+  const held = playerSessions.get(silentSocketId);
+  if (shutdownFlushActive()
+      || !claim || claim.socketId !== claimSocketId || !(claim.until > now) || !claim.heldBy.some((h) => h.socketId === silentSocketId)
+      || !io.sockets.sockets.get(claimSocketId)?.connected || !claimer || claimer.userId !== userId || claimer.secondary || playerSessions.has(claimSocketId)
+      || !silent || !held || !silentAuth || silentAuth.userId !== userId || silentAuth.secondary) {
+    heldSocketProbeStats.movedOn++;
+    return;
+  }
+  for (const [uid, c] of [...heldSocketCloses]) if (!(c.until > now)) heldSocketCloses.delete(uid);
+  const mine = heldSocketCloses.get(userId) || { count: 0, until: now + 60_000 };
+  if (mine.count >= HELD_SOCKET_CLOSES_PER_MINUTE) { heldSocketProbeStats.limited++; return; }
+  mine.count++;
+  heldSocketCloses.set(userId, mine);
+  heldSocketProbeStats.closed++;
+  console.log(`[Reserve] ${JSON.stringify({ event: 'silent_seat_holder_closed', userId, tableId: held.tableId, seatIndex: held.seatIndex, silentSocket: silentSocketId, claimSocket: claimSocketId })}`);
+  (silent as any).conn.close(true);
 }
 function dropPendingSeatClaimsOf(socketId: string): void {
   for (const [uid, c] of [...pendingSeatClaims]) if (c.socketId === socketId) pendingSeatClaims.delete(uid);

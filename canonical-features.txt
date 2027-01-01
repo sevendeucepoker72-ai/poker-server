@@ -2990,3 +2990,12 @@ tournamentManager.placePendingOf = handForHandBustPending
 seatStackOf(
 tournamentManager.chipsStillIn(tournamentId, tableManager)
 event: 'standings_part_failed'
+# 2027-01-01 (league audit of five nights; owner: "Fix all"; AGENT rules 60 / 61) - the last player with
+# chips is never asked when nothing is left to decide (a pointless call an away player was folded on), and
+# a sign-in ASKS the older connection that still holds its seat: silent = closed and the seat handed over
+# in about 3 s instead of up to 65 s. Health seatTeardown.ranOutNothingLeft, r2Play.heldSeatClaims.
+# Pinned by tests/nothingLeftToDecide, absentSeat ("the old connection is asked") and heldSeatProbeReal.
+first !== -1 && this.nothingLeftToDecide()
+table.runOutIfNothingLeftToDecide()
+askSeatHolders(userId, socket.id, heldBy)
+event: 'silent_seat_holder_closed'
