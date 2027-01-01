@@ -103,7 +103,7 @@ const P = {
   oauth: slice("socket.on('oauthLogin', trackLogin(socket, 'oauthLogin', async", '\n  }));\n'),
   tokenLogin: slice("socket.on('tokenLogin', trackLogin(socket, 'tokenLogin', async", '\n  }));\n'),
   // The main (last-registered) disconnect handler — the one with the seat reserve.
-  disconnect: slice("socket.on('disconnect', async () => {", '\n  });', SRC.lastIndexOf("socket.on('disconnect', async () => {")),
+  disconnect: slice("socket.on('disconnect', async (reason: unknown = '') => {", '\n  });', SRC.lastIndexOf("socket.on('disconnect', async (reason: unknown = '') => {")),
   // P4 (2026-10-10): the disconnect's seat reservation + extra-table cash-out are two
   // functions, shared with the account switch every login now runs first.
   departure: slice('function reserveSeatForDeparture(', '\n}\n')
@@ -410,7 +410,7 @@ function world(opts: WorldOpts = {}) {
     return s;
   };
   /** socket.io order: connected=false and the socket leaves the namespace, THEN 'disconnect' fires. */
-  const drop = async (s: any) => { s.connected = false; sockets.delete(s.id); await s.handlers.disconnect(); };
+  const drop = async (s: any, reason = 'transport close') => { s.connected = false; sockets.delete(s.id); await s.handlers.disconnect(reason); };
   /** A live, signed-in socket seated at (t1, seatIndex). */
   const seatLive = (sid: string, uid: number, seatIndex: number) => {
     const s = mkSocket(sid);
@@ -2495,6 +2495,32 @@ describe('S6 — reconnect, restore and reservations (gameplay 2026-10-21)', () 
         expect(w.m.pendingSeatClaimStats).toMatchObject({ noted: 1, adopted: 1, expired: 0 });
       });
 
+      it('it answered, and later its line died without a word (ping timeout, 65 s silent): no extra wait, the new page has the seat at once', async () => {
+        const { w, s1 } = await signedInAgain('live');
+        await wait(70_000);
+        await w.drop(s1, 'ping timeout');
+        await flush();
+        expect(w.playerSessions.get('S2')).toMatchObject({ tableId: 't1', seatIndex: 0 });
+        expect(w.m.pendingSeatClaimStats).toMatchObject({ noted: 1, adopted: 1 });
+      });
+
+      it('the tournament moves his seat to another table during those seconds: handed over where it is now', async () => {
+        const { w, s1 } = await signedInAgain('live');
+        await wait(ASK_MS + GRACE_MS);
+        await w.drop(s1);
+        await wait(4000);
+        // moveTournamentSeatPointers moves a reservation in place.
+        const t2 = w.mkTable('t2');
+        expect(t2.sitDown(4, 'Alice', 7000, 'user_101', false, true)).toBe(true);
+        w.table.standUp(0);
+        Object.assign(w.reservedSeats.get(ALICE), { tableId: 't2', seatIndex: 4 });
+        await wait(BACK_MS - 4000);
+        expect(w.playerSessions.get('S2')).toMatchObject({ tableId: 't2', seatIndex: 4 });
+        expect(payloadOf(w, 'S2', 'reconnectedToTable')).toMatchObject({ tableId: 't2', seatIndex: 4 });
+        expect(w.reservedSeats.has(ALICE)).toBe(false);
+        expect(w.m.pendingSeatClaims.size).toBe(0);
+      });
+
       it('it answered, dropped, came back and dropped again within those seconds: the first look does not take the NEW reservation', async () => {
         const { w, s1 } = await signedInAgain('live');
         await wait(ASK_MS + GRACE_MS);
@@ -2672,6 +2698,59 @@ describe('S6 — reconnect, restore and reservations (gameplay 2026-10-21)', () 
         const free = world();
         await free.mkSocket('S2').handlers.oauthLogin({ accessToken: 'oidc-alice' });
         expect(evNames(free, 'S2')).not.toContain('seatHeldByOldConnection');
+      });
+
+      describe('a page of an app from before this release says nothing about itself', () => {
+        const from = (s: any, browser: string, auth: unknown = { token: 'x' }) => Object.assign(s, { handshake: { auth, headers: { 'user-agent': browser } } });
+        /** S1 plays on `phone` and is silent for a moment; S2 signs in by itself. */
+        async function old(s2Browser: string, auth?: unknown) {
+          const w = world();
+          const s1 = from(w.seatLive('S1', ALICE, 0), 'phone');
+          const c1 = engineConn(w, s1, 'silent');
+          await from(w.mkSocket('S2'), s2Browser, auth).handlers.oauthLogin({ accessToken: 'oidc-alice' });
+          return { w, s1, c1 };
+        }
+
+        it('on another device (a tab left open on the laptop): the phone he plays on is not asked and not closed, and its own page comes back first', async () => {
+          const { w, s1, c1 } = await old('laptop');
+          await wait(20_000);
+          expect([c1.sent, c1.closes]).toEqual([[], []]);
+          expect(w.playerSessions.get('S1')).toMatchObject({ tableId: 't1', seatIndex: 0 });
+          await w.drop(s1);
+          await wait(BACK_MS - 1);
+          expect(w.playerSessions.has('S2')).toBe(false);
+          await from(w.mkSocket('S3'), 'phone').handlers.oauthLogin({ accessToken: 'oidc-alice' });
+          expect(w.playerSessions.get('S3')).toMatchObject({ tableId: 't1', seatIndex: 0 });
+          await wait(SEAT_RESERVE_MS);
+          expect(w.playerSessions.has('S2')).toBe(false);
+          expect(w.credits).toEqual([]);
+        });
+
+        it('on another device, and the phone is really dead: the seat comes over at its ping timeout, as before this release', async () => {
+          const { w, s1 } = await old('laptop');
+          await wait(60_000);
+          await w.drop(s1, 'ping timeout');
+          await flush();
+          expect(w.playerSessions.get('S2')).toMatchObject({ tableId: 't1', seatIndex: 0 });
+        });
+
+        it('in the same browser (his own old connection after a network change): asked, and the seat is his in about 3 s', async () => {
+          const { w, c1 } = await old('phone');
+          expect(c1.sent).toEqual(['ping']);
+          await wait(ASK_MS + GRACE_MS);
+          expect(c1.closes).toEqual([true]);
+          expect(w.playerSessions.get('S2')).toMatchObject({ tableId: 't1', seatIndex: 0 });
+        });
+
+        it('a page of this release always says something (`previous: []` on a fresh page): it asks the other device too', async () => {
+          for (const auth of [{ token: 'x', previous: [] }, { token: 'x', previous: ['gone'], seated: false }, { token: 'x', seated: true }]) {
+            const { w, c1 } = await old('laptop', auth);
+            const idle = (auth as any).seated === false;                     // (an idle one claims nothing at all)
+            expect(c1.sent).toEqual(idle ? [] : ['ping']);
+            await wait(ASK_MS + GRACE_MS);
+            expect(w.playerSessions.has('S2')).toBe(!idle);
+          }
+        });
       });
 
       describe('the page names the connection it gave up (handshake auth.previous)', () => {

@@ -675,7 +675,7 @@ const DEP = [
   fnSrc('function seatReservedByOtherAccount('), fnSrc('function detachSocketFromOtherTables('),
   fnSrc('function restoreFastModeOnSeatRestore('), fnSrc('function executePendingMove('),
 ].join('\n');
-const DISCONNECT = slice("  socket.on('disconnect', async () => {\n    console.log(`Player disconnected: ${socket.id}`);", '\n  });\n');
+const DISCONNECT = slice("  socket.on('disconnect', async (reason: unknown = '') => {\n    console.log(`Player disconnected: ${socket.id}`);", '\n  });\n');
 const JOIN = handlerSrc('joinTable', '\n    })(); }\n  );');
 const AUTO_START = fnSrc('function autoStartNextHand(tableId: string): void {');
 const ALICE = 9;

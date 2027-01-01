@@ -9,7 +9,9 @@
  *   - a phone that changed networks (here: a client whose TCP socket stops reading) looks
  *     connected to the server, answers nothing, and close(true) ends it at once: its
  *     'disconnect' runs in the same moment, not when the other side hangs up;
- *   - what a page writes into the handshake (`auth.previous`, `auth.seated`) is there to read.
+ *   - what a page writes into the handshake (`auth.previous`, `auth.seated`) is there to read, and so
+ *     is its browser's name, also on a connection that is a WebSocket from the start;
+ *   - a line that died without a word ends with the reason 'ping timeout', a closed one does not.
  */
 import http from 'http';
 import type { AddressInfo } from 'net';
@@ -21,9 +23,9 @@ const WebSocket = require('ws');   // engine.io's own dependency: a bare client,
 interface Client { ws: any; sid: string; pings: number }
 
 /** A socket.io client by hand: engine handshake, namespace connect; answers pings (as engine.io-client does) unless `mute`. */
-function connect(port: number, mute = false, auth?: unknown): Promise<Client> {
+function connect(port: number, mute = false, auth?: unknown, browser?: string): Promise<Client> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/socket.io/?EIO=4&transport=websocket`);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/socket.io/?EIO=4&transport=websocket`, browser ? { headers: { 'User-Agent': browser } } : {});
     const c: Client = { ws, sid: '', pings: 0 };
     ws.on('error', reject);
     ws.on('message', (raw: unknown) => {
@@ -127,5 +129,31 @@ describe('the question to the old connection, on real sockets', () => {
     expect(io.sockets.sockets.get(alive.sid)?.connected).toBe(true);
     expect([...stubbed]).toEqual([]);
     for (const c of [claimer, alive, silent]) c.ws.terminate();
+  }, 15_000);
+
+  it('a line that died without a word ends with the reason "ping timeout", one that was closed does not; the browser says its name', async () => {
+    const own = http.createServer();
+    const quick = new Server(own, { pingInterval: 100, pingTimeout: 150 });   // the live 20 s + 45 s, only faster
+    const ended: Record<string, string> = {};
+    const browser: Record<string, unknown> = {};
+    quick.on('connection', (s) => {
+      browser[s.id] = s.handshake.headers['user-agent'];
+      s.on('disconnect', (reason) => { ended[s.id] = reason; });
+    });
+    await new Promise<void>((r) => own.listen(0, '127.0.0.1', r));
+    const at = (own.address() as AddressInfo).port;
+    const dead = await connect(at, true, undefined, 'Phone/1');
+    const closed = await connect(at, false, undefined, 'Laptop/2');
+    closed.ws.close();
+    const killed = await connect(at);
+    killed.ws.terminate();
+    await new Promise((r) => setTimeout(r, 600));
+    expect(ended).toEqual({ [dead.sid]: 'ping timeout', [closed.sid]: 'transport close', [killed.sid]: 'transport close' });
+    expect(browser).toEqual({ [dead.sid]: 'Phone/1', [closed.sid]: 'Laptop/2', [killed.sid]: undefined });
+    const live = fnSrc('function noteHeldSeatClaim(');
+    expect(live).toContain("s?.handshake?.headers?.['user-agent']");
+    expect(slice("socket.on('disconnect', async (reason: unknown = '') => {", '\n  });')).toContain("timedOut: reason === 'ping timeout'");
+    dead.ws.terminate();
+    await new Promise<void>((r) => quick.close(() => r()));
   }, 15_000);
 });

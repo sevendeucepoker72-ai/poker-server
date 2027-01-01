@@ -130,13 +130,13 @@ export class PineappleTable extends PokerTable {
   }
 
   /**
-   * 2027-01-01 — Pineapple's discard comes BEFORE the flop, and the last player's turn is
-   * the only time anybody has to pick it: with the base rule a hand all-in on the blinds
-   * would deal the flop at once and the server would throw a card away for both. So before
-   * the flop the turn stays here. Crazy Pineapple has its own discard window (F16).
+   * 2027-01-01 — a turn is also the only time to pick the discard: Pineapple's comes BEFORE
+   * the flop, Crazy Pineapple's on it. With the base rule the board would be dealt on at once
+   * and the server would throw a card away for him. So in that round the turn stays here.
+   * (Crazy Pineapple all in before the flop has its own discard window, F16.)
    */
   protected nothingLeftToDecide(): boolean {
-    if (!this.isCrazyPineapple && this.communityCards.length === 0) return false;
+    if (this.communityCards.length === (this.isCrazyPineapple ? 3 : 0)) return false;
     return super.nothingLeftToDecide();
   }
 

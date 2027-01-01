@@ -42,7 +42,7 @@ const P = {
   disconnect: slice('function otherSessionHoldsSeat(', '\n}\n')
     + slice('function reserveSeatForDeparture(', '\n}\n')
     + slice('function cashOutAdditionalSeatsOnDeparture(', '\n}\n')
-    + slice("socket.on('disconnect', async () => {", '\n  });', SRC.lastIndexOf("socket.on('disconnect', async () => {")),
+    + slice("socket.on('disconnect', async (reason: unknown = '') => {", '\n  });', SRC.lastIndexOf("socket.on('disconnect', async (reason: unknown = '') => {")),
 };
 
 function world(over: Partial<typeof P> = {}) {

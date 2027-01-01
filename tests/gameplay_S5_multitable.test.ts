@@ -627,7 +627,7 @@ describe('F156 — an EXTRA seat that sits out SIT_OUT_HANDS_LIMIT hands is stoo
 
 // ═══════════════════════════════════════════════════ F73 / F85 harness ══
 /** The LAST 'disconnect' handler (the seat one; the first is the socket guard's IP / rate-limit cleanup). */
-const DISCONNECT = slice("socket.on('disconnect', async () => {", '\n  });', SRC.lastIndexOf("socket.on('disconnect', async () => {"));
+const DISCONNECT = slice("socket.on('disconnect', async (reason: unknown = '') => {", '\n  });', SRC.lastIndexOf("socket.on('disconnect', async (reason: unknown = '') => {"));
 const DEPARTURE = fnSrc('function cashOutAdditionalSeatsOnDeparture(');
 
 function departureWorld(code: string, extra: Record<string, unknown> = {}, exportsExpr = '{ wire, cashOutAdditionalSeatsOnDeparture, processPendingSeatRemovals }') {

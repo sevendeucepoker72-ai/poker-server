@@ -260,6 +260,27 @@ describe('the other games', () => {
     expect(t.currentPhase).toBe(GamePhase.HandComplete);
   });
 
+  it('Crazy Pineapple keeps the turn ON the flop: the discard is picked there', () => {
+    const probe = new PokerTable(cfg()); seat(probe, [90000, 90000, 90000]); probe.startNewHand();
+    const s = sbOf(probe), b = bbOf(probe), d = 3 - s - b;
+    const t = new PineappleTable(cfg(), true);
+    const chips = [0, 0, 0]; chips[d] = 90000; chips[s] = 90000; chips[b] = 10000;
+    seat(t, chips);                                               // the big blind is all-in with his blind
+    t.startNewHand();
+    expect(t.playerCall(d)).toBe(true);
+    expect(t.playerCall(s)).toBe(true);
+    expect([t.currentPhase, t.activeSeatIndex]).toEqual([GamePhase.Flop, s]);
+    expect(t.playerFold(s)).toBe(true);
+    expect([t.currentPhase, t.activeSeatIndex]).toEqual([GamePhase.Flop, d]);   // the plain rule ran the board out here ...
+    const held = t.seats[d].holeCards.slice();
+    expect(held).toHaveLength(3);
+    expect(t.selectPineappleDiscard(d, 1)).toBe(true);
+    expect(t.playerCheck(d)).toBe(true);
+    expect(t.currentPhase).toBe(GamePhase.HandComplete);
+    expect(t.discardOf(d)).toEqual(held[1]);                      // ... and threw a card of the server's choice away
+    expect(stacks(t)).toBe(190000);
+  });
+
   it('the insurance window still holds a hand that closed on the blinds; nobody is on the clock while it does', () => {
     const t = new PokerTable(cfg());
     let asked = 0;
@@ -382,8 +403,8 @@ describe('random hands, the same cards and actions with and without the rule: ev
           t.startNewHand();
           return play(t, rng(n * 104729 + 7), rule);
         });
-        // Pineapple (not Crazy) keeps its pre-flop turn on purpose.
-        if (name !== 'Pineapple') expect(out[0]).toBe(0);
+        // Pineapple keeps the turn of the round its discard is picked in on purpose (before the flop; Crazy: on it).
+        if (!/Pineapple/.test(name)) expect(out[0]).toBe(0);
         asked += out[1];
         const end = (t: any) => t.seats.slice(0, seats).map((s: any) => s.chipCount);
         expect({ n, chips, end: end(now) }).toEqual({ n, chips, end: end(before) });

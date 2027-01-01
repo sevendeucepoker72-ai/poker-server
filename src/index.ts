@@ -28443,7 +28443,7 @@ Keep it direct and encouraging. No headers, just 3 paragraphs separated by newli
   // Leaving an unauthenticated, client-amount payout path wired up is a
   // latent chip-mint, so it's deleted rather than left dormant.
 
-  socket.on('disconnect', async () => {
+  socket.on('disconnect', async (reason: unknown = '') => {
     console.log(`Player disconnected: ${socket.id}`);
 
     const authSession = authSessions.get(socket.id);
@@ -28558,7 +28558,7 @@ Keep it direct and encouraging. No headers, just 3 paragraphs separated by newli
           // when THIS socket is the one the claim waits for (S6 fix-up: a
           // Multi-Table View socket or another device reaped first used the
           // claim up and stranded him).
-          if (reservedNow) adoptReservationByPendingClaim(authSession.userId, socket.id, session.tableId, session.seatIndex);
+          if (reservedNow) adoptReservationByPendingClaim(authSession.userId, socket.id, session.tableId, session.seatIndex, { timedOut: reason === 'ping timeout' });
           return;
         }
       }
@@ -29182,13 +29182,20 @@ function noteHeldSeatClaim(socket: Socket, userId: number, via: string): boolean
     console.log(`[Reserve] ${JSON.stringify({ event: 'idle_page_claims_no_seat', via, userId, tableId: heldBy[0].tableId, seatIndex: heldBy[0].seatIndex })}`);
     return false;
   }
+  // A page of an app from before this release says nothing about itself: a tab left open on the laptop, back after
+  // a blip, looks like a phone that changed networks. It asks only an old connection of the SAME browser (its own);
+  // any other device is taken to be alive, as it always was: the seat comes over when that line has ended.
+  if (page?.previous === undefined && page?.seated === undefined) {
+    const browser = (s: any) => String(s?.handshake?.headers?.['user-agent'] || '');
+    for (const h of heldBy) if (browser(io.sockets.sockets.get(h.socketId)) !== browser(socket)) h.answered = true;
+  }
   pendingSeatClaims.set(userId, { socketId: socket.id, until: Date.now() + PENDING_SEAT_CLAIM_MS, heldBy });
   pendingSeatClaimStats.noted++;
   console.log(`[Reserve] ${JSON.stringify({ event: 'pending_seat_claim_noted', via, userId, tableId: heldBy[0].tableId, seatIndex: heldBy[0].seatIndex, heldBy: heldBy.map((h) => h.socketId) })}`);
   // To the page, before its sign-in is answered: the seat is his and on its way (poker-3d keeps a
   // tap made meanwhile until 'reconnectedToTable' instead of dropping it with the sign-in's answer).
   socket.emit('seatHeldByOldConnection', { tableId: heldBy[0].tableId, seatIndex: heldBy[0].seatIndex });
-  askSeatHolders(userId, socket.id, heldBy, own);
+  askSeatHolders(userId, socket.id, heldBy.filter((h) => !h.answered), own);
   return true;
 }
 /**
@@ -29200,7 +29207,8 @@ function noteHeldSeatClaim(socket: Socket, userId: number, via: string): boolean
  *   - a live app answers it by itself within one round trip (also in a background tab; any packet
  *     counts): its seat stays its own (a second device gets "Go to my table"). When that connection
  *     ends while the claim still stands, its own page has ANSWERED_HOLDER_GRACE_MS to come back
- *     first: a one-second drop of the phone he plays on used to give the seat to the other page;
+ *     first: a one-second drop of the phone he plays on used to give the seat to the other page
+ *     (not after a ping timeout: that page was silent for 65 s already);
  *   - a connection that says nothing for HELD_SOCKET_PROBE_MS is closed. Its ordinary 'disconnect'
  *     reserves the seat and adoptReservationByPendingClaim hands it to the claiming socket, the very
  *     path the ping timeout takes, about 3 s after the sign-in instead of up to 65 s.
@@ -29299,9 +29307,13 @@ function dropPendingSeatClaimsOf(socketId: string): void {
  * claiming socket — only when the claim waits for THIS socket and the
  * reservation is the one just made for its seat. 2027-01-01 — a socket that was
  * alive when it was asked: looked at again after ANSWERED_HOLDER_GRACE_MS
- * (`made` = that very reservation), so the page it belonged to comes first.
+ * (`made` = that very reservation, wherever the tournament has moved its seat
+ * meanwhile), so the page it belonged to comes first; not when its line ended
+ * by a ping timeout (`timedOut`): that page had its time.
  */
-function adoptReservationByPendingClaim(userId: number, reapedSocketId: string, tableId: string, seatIndex: number, made?: unknown): void {
+function adoptReservationByPendingClaim(
+  userId: number, reapedSocketId: string, tableId: string, seatIndex: number, opts: { timedOut?: boolean; made?: unknown } = {},
+): void {
   const claim = pendingSeatClaims.get(userId);
   if (!claim) return;
   if (!(claim.until > Date.now())) { pendingSeatClaims.delete(userId); pendingSeatClaimStats.expired++; return; }
@@ -29312,18 +29324,20 @@ function adoptReservationByPendingClaim(userId: number, reapedSocketId: string, 
     return;
   }
   const r = reservedSeats.get(userId);
-  if (held.answered && !made && r) {
+  const his = !!r && !r.voluntary && !r.secondary
+    && (opts.made ? r === opts.made : r.tableId === tableId && r.seatIndex === seatIndex);
+  if (his && held.answered && !opts.made && !opts.timedOut) {
     claim.until = Math.max(claim.until, Date.now() + 2 * ANSWERED_HOLDER_GRACE_MS);
     setTimeout(() => {
       try {
-        if (!shutdownFlushActive()) adoptReservationByPendingClaim(userId, reapedSocketId, tableId, seatIndex, r);
+        if (!shutdownFlushActive()) adoptReservationByPendingClaim(userId, reapedSocketId, tableId, seatIndex, { made: r });
       } catch (e: any) {   // a throw in a timer would be an uncaughtException
         console.warn(`[Reserve] reaped-claim second look failed (user ${userId}):`, e?.message || e);
       }
     }, ANSWERED_HOLDER_GRACE_MS);
     return;
   }
-  if (!r || (made && made !== r) || r.voluntary || r.secondary || r.tableId !== tableId || r.seatIndex !== seatIndex) {
+  if (!his) {
     // Nothing of this holder's to adopt: it leaves the list; the claim waits for the others.
     claim.heldBy = claim.heldBy.filter((h) => h !== held);
     claim.closing = false;
@@ -29339,7 +29353,7 @@ function adoptReservationByPendingClaim(userId: number, reapedSocketId: string, 
     const refusal = await refuseSeatRestoreIfBarred(sock, userId, auth.username, 'reaped_claim', auth);
     if (!sock.connected || authSessions.get(claim.socketId) !== auth || playerSessions.has(claim.socketId)) return;
     if (refusal) { pendingSeatClaimStats.refused++; emitPlayRefusal(sock, refusal); return; }
-    const res = restoreSeatReservation(sock, userId, 'reaped_claim', { clearGhosts: true, onlyTableId: tableId });
+    const res = restoreSeatReservation(sock, userId, 'reaped_claim', { clearGhosts: true, onlyTableId: r.tableId });
     if (res.outcome === 'restored') {
       pendingSeatClaimStats.adopted++;
       return;

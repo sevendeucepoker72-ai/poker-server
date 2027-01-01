@@ -111,7 +111,7 @@ const P = {
   // R3 (K1-6): restoreAbsentTournamentSeat gives the session its fast-mode choice back and tells the socket.
   fastModeRestore: fnSrc('function restoreFastModeOnSeatRestore('),
   // Z1 (2026-10-10): the main (last-registered) disconnect handler — its seat reserve runs after the save await.
-  disconnect: slice("  socket.on('disconnect', async () => {\n    console.log(`Player disconnected: ${socket.id}`);", '\n  });\n'),
+  disconnect: slice("  socket.on('disconnect', async (reason: unknown = '') => {\n    console.log(`Player disconnected: ${socket.id}`);", '\n  });\n'),
 };
 
 /** The pre-P1 planning: no capacity check (every table "has room"), no "not enough seats" abort. */

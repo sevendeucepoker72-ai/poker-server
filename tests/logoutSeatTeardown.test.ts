@@ -73,7 +73,7 @@ const CREDIT_SEAT = slice('function creditSeatStackToWallet(', '\n}\n');
 const DISCONNECT_HANDLER = slice('function otherSessionHoldsSeat(', '\n}\n') // round-7 review: the disconnect re-validates the seat with it
     + slice('function reserveSeatForDeparture(', '\n}\n')
     + slice('function cashOutAdditionalSeatsOnDeparture(', '\n}\n')
-  + slice("socket.on('disconnect', async () => {", '\n  });', SRC.lastIndexOf("socket.on('disconnect', async () => {"));
+  + slice("socket.on('disconnect', async (reason: unknown = '') => {", '\n  });', SRC.lastIndexOf("socket.on('disconnect', async (reason: unknown = '') => {"));
 // handleHandComplete's tournament bust check (runs after tickReservedSeatHands). S1 (2026-10-10):
 // extracted — captured when the hand ends (captureTournamentBustCheck) and run after the awaits
 // (runTournamentBustCheck); the helpers it reads come along. Q1: the id resolves through the
