@@ -29183,11 +29183,16 @@ function noteHeldSeatClaim(socket: Socket, userId: number, via: string): boolean
     return false;
   }
   // A page of an app from before this release says nothing about itself: a tab left open on the laptop, back after
-  // a blip, looks like a phone that changed networks. It asks only an old connection of the SAME browser (its own);
-  // any other device is taken to be alive, as it always was: the seat comes over when that line has ended.
-  if (page?.previous === undefined && page?.seated === undefined) {
+  // a blip, looks just like a phone that changed networks (so do two windows of one browser). For such a page nobody
+  // is asked, as before: the seat comes over when that line has ended by itself. Another device (another browser) is
+  // taken to be alive: its own page comes back first.
+  const olderApp = page?.previous === undefined && page?.seated === undefined;
+  if (olderApp) {
     const browser = (s: any) => String(s?.handshake?.headers?.['user-agent'] || '');
-    for (const h of heldBy) if (browser(io.sockets.sockets.get(h.socketId)) !== browser(socket)) h.answered = true;
+    for (const h of heldBy) {
+      const old = io.sockets.sockets.get(h.socketId);   // (gone: its line has ended, the seat is being reserved this moment)
+      if (old && browser(old) !== browser(socket)) h.answered = true;
+    }
   }
   pendingSeatClaims.set(userId, { socketId: socket.id, until: Date.now() + PENDING_SEAT_CLAIM_MS, heldBy });
   pendingSeatClaimStats.noted++;
@@ -29195,7 +29200,7 @@ function noteHeldSeatClaim(socket: Socket, userId: number, via: string): boolean
   // To the page, before its sign-in is answered: the seat is his and on its way (poker-3d keeps a
   // tap made meanwhile until 'reconnectedToTable' instead of dropping it with the sign-in's answer).
   socket.emit('seatHeldByOldConnection', { tableId: heldBy[0].tableId, seatIndex: heldBy[0].seatIndex });
-  askSeatHolders(userId, socket.id, heldBy.filter((h) => !h.answered), own);
+  if (!olderApp) askSeatHolders(userId, socket.id, heldBy, own);
   return true;
 }
 /**

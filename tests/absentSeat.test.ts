@@ -404,6 +404,8 @@ function world(opts: WorldOpts = {}) {
       on: (ev: string, fn: any) => { handlers[ev] = fn; },
       emit: (ev: string, payload: any) => { if (!emitted.has(id)) emitted.set(id, []); emitted.get(id)!.push([ev, payload]); },
       join() {}, leave() {},
+      // (a page of today's app always says which connections it had: poker-3d socketService prepareHandshake)
+      handshake: { auth: { token: 'x', previous: [] }, headers: {} },
     };
     sockets.set(id, s);
     m.wire(s);
@@ -2734,12 +2736,32 @@ describe('S6 — reconnect, restore and reservations (gameplay 2026-10-21)', () 
           expect(w.playerSessions.get('S2')).toMatchObject({ tableId: 't1', seatIndex: 0 });
         });
 
-        it('in the same browser (his own old connection after a network change): asked, and the seat is his in about 3 s', async () => {
-          const { w, c1 } = await old('phone');
-          expect(c1.sent).toEqual(['ping']);
-          await wait(ASK_MS + GRACE_MS);
-          expect(c1.closes).toEqual([true]);
+        it('in the same browser (his own old connection, or a second window of it: it looks the same): nobody is asked, the seat is his the moment that line ends, as before this release', async () => {
+          const { w, s1, c1 } = await old('phone');
+          await wait(20_000);
+          expect([c1.sent, c1.closes]).toEqual([[], []]);
+          expect(w.playerSessions.get('S1')).toMatchObject({ tableId: 't1', seatIndex: 0 });
+          await w.drop(s1);
+          await flush();
           expect(w.playerSessions.get('S2')).toMatchObject({ tableId: 't1', seatIndex: 0 });
+        });
+
+        it('back while the server still saves his progress after the drop: the seat is his when the save ends, not 10 s later', async () => {
+          const save = deferred();
+          (globalThis as any).__saveHeld = save.p;
+          try {
+            const w = world({ over: { disconnect: P.disconnect.replace('await saveProgress(authSession.userId, {', 'await (globalThis as any).__saveHeld; await saveProgress(authSession.userId, {') } });
+            const s1 = from(w.seatLive('S1', ALICE, 0), 'phone');
+            engineConn(w, s1, 'live');
+            const dropping = w.drop(s1);
+            await flush();
+            await from(w.mkSocket('S2'), 'phone').handlers.oauthLogin({ accessToken: 'oidc-alice' });
+            expect(w.playerSessions.has('S2')).toBe(false);                     // (S1's session still stands)
+            save.resolve();
+            await dropping;
+            await flush();
+            expect(w.playerSessions.get('S2')).toMatchObject({ tableId: 't1', seatIndex: 0 });
+          } finally { delete (globalThis as any).__saveHeld; }
         });
 
         it('a page of this release always says something (`previous: []` on a fresh page): it asks the other device too', async () => {
@@ -2788,7 +2810,7 @@ describe('S6 — reconnect, restore and reservations (gameplay 2026-10-21)', () 
 
         it('somebody else\'s connection, or nonsense: nobody is closed by it; his own old one is asked as always', async () => {
           const tooOld = ['S1', ...Array.from({ length: 12 }, (_, i) => 'later-' + i)];
-          for (const previous of ['SB', 'nobody', '', 0, null, { id: 'S1' }, undefined, [], ['SB'], [['S1']], [{ id: 'S1' }, 7, null], ['S1'.padEnd(65, 'x')], tooOld]) {
+          for (const previous of ['SB', 'nobody', '', 0, null, { id: 'S1' }, [], ['SB'], [['S1']], [{ id: 'S1' }, 7, null], ['S1'.padEnd(65, 'x')], tooOld]) {
             const w = world();
             const c1 = engineConn(w, w.seatLive('S1', ALICE, 0), 'live');
             const cb = engineConn(w, seatAt(w, 'SB', 102, 't1', 1), 'live');

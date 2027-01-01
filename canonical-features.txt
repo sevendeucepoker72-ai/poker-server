@@ -2997,7 +2997,7 @@ event: 'standings_part_failed'
 # Pinned by tests/nothingLeftToDecide, absentSeat ("the old connection is asked") and heldSeatProbeReal.
 first !== -1 && this.nothingLeftToDecide()
 table.runOutIfNothingLeftToDecide()
-askSeatHolders(userId, socket.id, heldBy.filter((h) => !h.answered), own)
+if (!olderApp)
 event: 'silent_seat_holder_closed'
 socket.emit('seatHeldByOldConnection',
 namedByPage.has(socketId)
@@ -3005,5 +3005,6 @@ namedByPage.has(socketId)
 event: 'idle_page_claims_no_seat'
 claim.closing = true
 if (his && held.answered && !opts.made && !opts.timedOut)
-# A page of an app from before this release asks only its own browser's old connection (AGENT rule 61).
-if (page?.previous === undefined && page?.seated === undefined)
+# For a page of an app from before this release nobody is asked (AGENT rule 61).
+const olderApp = page?.previous === undefined && page?.seated === undefined
+askSeatHolders(userId, socket.id, heldBy, own)
