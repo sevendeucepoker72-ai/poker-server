@@ -11,9 +11,12 @@
  *     'disconnect' runs in the same moment, not when the other side hangs up;
  *   - what a page writes into the handshake (`auth.previous`, `auth.seated`) is there to read, and so
  *     is its browser's name, also on a connection that is a WebSocket from the start;
- *   - a line that died without a word ends with the reason 'ping timeout', a closed one does not.
+ *   - a line that died without a word ends with the reason 'ping timeout', a closed one does not;
+ *   - the app's own question to the server is always answered.
  */
+import fs from 'fs';
 import http from 'http';
+import path from 'path';
 import type { AddressInfo } from 'net';
 import { Server } from 'socket.io';
 import { fnSrc, load, slice } from './helpers/indexSource';
@@ -155,5 +158,26 @@ describe('the question to the old connection, on real sockets', () => {
     expect(slice("socket.on('disconnect', async (reason: unknown = '') => {", '\n  });')).toContain("timedOut: reason === 'ping timeout'");
     dead.ws.terminate();
     await new Promise<void>((r) => quick.close(() => r()));
+  }, 15_000);
+
+  it('the app asks the same from its side (poker-3d reconnectNow.js askServer): a room nobody made is refused at once, by socket.io itself, and the connection goes on', async () => {
+    const c = await connect(port);
+    const answers: string[] = [];
+    c.ws.on('message', (raw: unknown) => { if (String(raw).startsWith('44')) answers.push(String(raw)); });
+    for (let i = 1; i <= 20; i++) {
+      c.ws.send('40/are-you-there,');
+      for (let n = 0; n < 50 && answers.length < i; n++) await new Promise((r) => setTimeout(r, 10));
+      expect(answers).toHaveLength(i);
+    }
+    expect(new Set(answers)).toEqual(new Set(['44/are-you-there,{"message":"Invalid namespace"}']));
+    c.ws.send('42["hello"]');
+    await new Promise((r) => setTimeout(r, 100));
+    expect(said.filter((x) => x.sid === c.sid)).toEqual([{ sid: c.sid, what: 'hello' }]);
+    expect(io.sockets.sockets.get(c.sid)?.connected).toBe(true);
+    c.ws.terminate();
+    // A second request for a namespace that EXISTS closes the connection: nobody may ever make this one,
+    // nor one that is made on demand (io.of with a pattern or a function). The names this server has:
+    const made = ['src/index.ts', 'src/broadcast/wire.ts'].flatMap((f) => [...fs.readFileSync(path.join(__dirname, '..', f), 'utf8').matchAll(/\bio\.of\(([^)]*)\)/g)].map((m) => m[1]));
+    expect(made).toEqual(['BROADCAST_NAMESPACE']);
   }, 15_000);
 });
